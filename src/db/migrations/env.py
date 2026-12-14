@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from src.core.config import get_settings
 from src.db.base import Base
-from src.models import audit, identity  # noqa: F401
+from src.models import audit, identity, profiles  # noqa: F401
 
 target_metadata = Base.metadata
 

@@ -1,23 +1,13 @@
 from datetime import datetime
 from uuid import UUID, uuid7
 
-from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, Index, LargeBinary, String, func, text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, LargeBinary, String, text
 from sqlalchemy.dialects.postgresql import CITEXT, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from src.db.base import Base
+from src.models.columns import TimestampMixin, enum_column
 from src.models.enums import OneTimeTokenPurpose, Role, UserStatus
-
-
-def _values(enum_cls: type[Role] | type[UserStatus] | type[OneTimeTokenPurpose]) -> list[str]:
-    return [member.value for member in enum_cls]
-
-
-class TimestampMixin:
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
-    )
 
 
 class User(TimestampMixin, Base):
@@ -28,26 +18,8 @@ class User(TimestampMixin, Base):
     email: Mapped[str] = mapped_column(CITEXT, unique=True)
     username: Mapped[str | None] = mapped_column(CITEXT, unique=True)
     password_hash: Mapped[str] = mapped_column(String(255))
-    role: Mapped[Role] = mapped_column(
-        Enum(
-            Role,
-            name="role",
-            native_enum=False,
-            length=32,
-            values_callable=_values,
-            create_constraint=True,
-        )
-    )
-    status: Mapped[UserStatus] = mapped_column(
-        Enum(
-            UserStatus,
-            name="status",
-            native_enum=False,
-            length=32,
-            values_callable=_values,
-            create_constraint=True,
-        )
-    )
+    role: Mapped[Role] = mapped_column(enum_column(Role, "role"))
+    status: Mapped[UserStatus] = mapped_column(enum_column(UserStatus, "status"))
     is_email_verified: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     must_change_password: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -105,14 +77,7 @@ class OneTimeToken(TimestampMixin, Base):
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid7)
     user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"))
     purpose: Mapped[OneTimeTokenPurpose] = mapped_column(
-        Enum(
-            OneTimeTokenPurpose,
-            name="purpose",
-            native_enum=False,
-            length=32,
-            values_callable=_values,
-            create_constraint=True,
-        )
+        enum_column(OneTimeTokenPurpose, "purpose")
     )
     token_hash: Mapped[str] = mapped_column(String(64), unique=True)
     payload: Mapped[dict[str, str] | None] = mapped_column(JSONB)
