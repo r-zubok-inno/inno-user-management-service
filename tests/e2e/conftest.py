@@ -1,4 +1,5 @@
 from collections.abc import AsyncIterator
+from http import HTTPStatus
 
 from fakeredis import FakeAsyncRedis
 from httpx import ASGITransport, AsyncClient
@@ -10,6 +11,7 @@ from src.core.config import Settings
 from src.core.ports import JobQueue
 from src.core.security import AccessTokenCodec, PasswordHasher
 from src.main import create_app
+from tests.conftest import STRONG_PASSWORD
 from tests.fakes.clock import FrozenClock
 from tests.fakes.queue import InMemoryJobQueue
 from tests.fakes.session import borrow
@@ -70,3 +72,15 @@ async def client(app_state: AppState) -> AsyncIterator[AsyncClient]:
 
 def bearer(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
+
+
+async def login(
+    client: AsyncClient, identifier: str, password: str = STRONG_PASSWORD
+) -> dict[str, str]:
+    """POST /auth/login and return the AuthResponse JSON (access_token, refresh_token, ...)."""
+    response = await client.post(
+        "/api/v1/auth/login", json={"identifier": identifier, "password": password}
+    )
+    assert response.status_code == HTTPStatus.OK, response.text
+    tokens: dict[str, str] = response.json()
+    return tokens
