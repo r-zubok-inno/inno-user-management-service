@@ -7,7 +7,24 @@ authors = [
     { name = "Roman Zubok", email = "raman.zubok@innowise.com" }
 ]
 requires-python = ">=3.14"
-dependencies = []
+dependencies = [
+    "alembic>=1.20.1",
+    "anyio>=4.16.0",
+    "argon2-cffi>=25.1.0",
+    "arq>=0.28.0",
+    "asyncpg>=0.32.0",
+    "cryptography>=51.0.1",
+    "fastapi>=0.168.0",
+    "pydantic-settings>=2.16.4",
+    "pydantic[email]>=2.14.4",
+    "pyjwt>=2.15.1",
+    "redis>=5.3.1",
+    "sqlalchemy[asyncio]>=2.1.10",
+    "structlog>=26.1.0",
+    "tzdata>=2026.6",
+    "uvicorn[standard]>=0.57.0",
+    "zxcvbn>=4.5.0",
+]
 
 [build-system]
 requires = ["uv_build>=0.13.15,<0.14.0"]
@@ -16,3 +33,52 @@ build-backend = "uv_build"
 [tool.uv.build-backend]
 module-name = "src"
 module-root = ""
+
+[dependency-groups]
+dev = [
+    "fakeredis>=2.41.0",
+    "httpx>=0.29.0",
+    "mypy>=2.4.1",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "pytest-cov>=7.1.0",
+    "pytest-mock>=3.17.0",
+    "ruff>=0.17.7",
+    "testcontainers[postgres]>=4.15.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+addopts = "-ra --strict-markers"
+markers = ["integration: needs Docker (Postgres via testcontainers)"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+extend-exclude = [".claude", "specs", "tasks", "README.md"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "ASYNC", "S", "N"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106"]
+# Enum members named after tokens/passwords are labels, not credentials.
+"src/core/errors.py" = ["S105"]
+"src/core/ports.py" = ["S105"]
+"src/models/enums.py" = ["S105"]
+
+[tool.mypy]
+python_version = "3.14"
+strict = true
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = ["zxcvbn"]
+ignore_missing_imports = true
+
+[tool.coverage.run]
+source = ["src"]
+omit = ["src/api/lifespan.py", "src/jobs/worker.py"]

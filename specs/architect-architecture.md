@@ -50,7 +50,7 @@ It fixes the five areas below and changes three brainstorm details (marked **ADR
 | Unit of work + after-commit hooks | `src/db/session.py` |
 | One-time tokens | `src/models/identity.py` (`OneTimeToken`), `src/repositories/one_time_tokens.py`, used by `AuthService`/`ProfileService` |
 | Audit | `src/models/audit.py`, `src/repositories/audit.py`, `src/services/audit.py` (`AuditService`) |
-| Jobs | `src/jobs/identity_jobs.py` (job functions + `WorkerSettings`); jobs call services, never repositories directly |
+| Jobs | `src/jobs/identity_jobs.py` (job functions) and `src/jobs/worker.py` (`WorkerSettings`) |
 
 #### 1. Token-based tenant switching (D-01, G-01)
 
@@ -63,12 +63,15 @@ It fixes the five areas below and changes three brainstorm details (marked **ADR
   1. switch-context: the link must be `active` (player: `trainer_player_links`; coach: `coach_profiles.is_active`;
      child: a link on the child's own profile only) and the trainer user must be `active`. Otherwise `404 CONTEXT_NOT_LINKED`.
   2. Every request: `current_principal` loads user status **and** link validity in one indexed query. The result
-     goes into the D-12 Redis cache (30 s) under `principal:{user_id}:{trainer_id}`. Link deactivation, coach
+     goes into the D-12 Redis cache (30 s) as one Redis hash `principal:{user_id}` with one field per tenant context; `DEL` invalidates every context (same 30 s TTL). Link deactivation, coach
      deactivation and trainer deactivation delete the affected keys after commit. This puts a hard upper bound of 30 s on stale tenant access.
      Checking only at refresh would allow up to 15 min, which NFR-006 does not accept.
 - **Default context at login:** the most recently linked active trainer. Trainers: their own id. super_admin: `null` +
   `SuperAdminScope`.
 - **Trade-off:** one extra query (or cache hit) per request in exchange for not having to revoke tokens on link changes. Measured against NFR-002.
+- **Cache write race:** `invalidate` also bumps `principal_gen:{user_id}`. The reader takes the generation before the DB load and `set` is refused (WATCH on the generation key) if it moved, so a read that raced a committed writer is never written back.
+- **Accepted gap (access-token revocation):** access JWTs are stateless and `get_principal` does not check the refresh `family_id`. After logout, password change/reset or reuse detection the already issued access token stays valid until it expires (`access_ttl_seconds`, 15 min). Status, role and tenant-link changes are not affected: they are re-read per request with the 30 s cache bound above. If this gap becomes unacceptable, add a Redis "revoked family" set with TTL = access TTL and check it in `get_principal`.
+- **Client IP:** the app installs uvicorn `ProxyHeadersMiddleware` with `FORWARDED_ALLOW_IPS` (default `127.0.0.1`), so `request.client` is the real client only when the peer is a trusted proxy. Rate limits and `ip_hash` depend on it; never set `*` in production.
 
 #### 2. One-time tokens table (D-02, G-03, G-07)
 
@@ -105,6 +108,7 @@ class JobQueue(Protocol):
     def enqueue_after_commit(self, job: JobName, *, job_id: str, **kwargs: str | int) -> None: ...
 ```
 
+- **Token delivery (decision A2):** `one_time_tokens.delivery_ciphertext` holds the raw token, AES-GCM encrypted (HKDF key from `DELIVERY_ENCRYPTION_KEY`, row id as associated data). Email jobs receive only `ott_id`, load the row, decrypt, send, then null the column. The column is also nulled when the token is consumed or superseded. No secret is placed in Redis; ARQ `keep_result=0`.
 - `JobName` is a `StrEnum`. Arguments are ids or scalars only (BR-015), never PII and never ORM objects.
 - `job_id` is deterministic (for example `send_verification_email:{ott_id}`). ARQ ignores a duplicate `_job_id` while one with the same id is queued or running,
   and every job also checks an idempotency guard in state (`one_time_tokens.used_at`, `purchase_approvals.status`).
@@ -115,7 +119,7 @@ class JobQueue(Protocol):
   behind the same Protocol, with no service changes.
 - **Isolation of ARQ:** only `integrations/arq_queue.py` and `jobs/identity_jobs.py` import `arq`. Retry policy: 5 tries,
   exponential backoff, then a `job.dead_letter` log record. Crons live in `WorkerSettings.cron_jobs`.
-- **Deployment:** a separate worker process (`arq src.jobs.identity_jobs.WorkerSettings`) using the same image. The worker scales separately from the API.
+- **Deployment:** a separate worker process (`arq src.jobs.worker.WorkerSettings`) using the same image. The worker scales separately from the API.
 
 #### 5. Refresh rotation with grace window (D-09, FR-002, BR-004)
 
@@ -137,6 +141,7 @@ class JobQueue(Protocol):
 - **Accepted risk:** an attacker who holds a stolen token and presents it within 5 s of the legitimate rotation gets the same successor
   without triggering reuse detection. The window is short and the token is bound to the same family, so a later reuse still
   revokes everything.
+- `refresh_tokens.successor_id` links the consumed row to its successor so the grace path can check the successor is still unconsumed and unrevoked. Access tokens carry the refresh family id as claim `fid`.
 - **Indexes:** `token_hash UNIQUE`; `ix_refresh_family_open (family_id) WHERE revoked_at IS NULL`.
 
 **Security checklist**
@@ -157,5 +162,5 @@ class JobQueue(Protocol):
 
 **Open items handed forward**
 
-- Resend-trainer-invite endpoint (mitigates the lost-job gap) → `/api-designer`.
-- G-16 cp314 wheel check for `asyncpg`, `argon2-cffi`, `zxcvbn`, `arq`, `cryptography` → P0 of the plan.
+- ~~Resend-trainer-invite endpoint~~ resolved: `POST /admin/users/{id}/resend-invite` exists in the API spec.
+- ~~G-16 cp314 wheel check~~ resolved 2026-12-14 (wheels resolve and install on 3.14).

@@ -1,0 +1,190 @@
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from uuid import UUID, uuid4, uuid7
+
+from src.core.context import RequestContext
+from src.core.ports import Clock
+from src.core.security import (
+    AccessTokenCodec,
+    decrypt_grace,
+    encrypt_grace,
+    generate_opaque_token,
+    hash_token,
+)
+from src.models.identity import RefreshToken, User
+from src.repositories.refresh_tokens import RefreshTokenRepository
+from src.services.audit import AuditService
+
+RefreshGuard = Callable[[RefreshToken], Awaitable[bool]]
+
+
+@dataclass(frozen=True)
+class IssuedTokens:
+    access_token: str
+    refresh_token: str
+    expires_in: int
+    trainer_id: UUID | None
+
+
+@dataclass(frozen=True)
+class Rotated:
+    user_id: UUID
+    family_id: UUID
+    trainer_id: UUID | None
+    refresh_token: str
+
+
+@dataclass(frozen=True)
+class Replayed:
+    user_id: UUID
+    family_id: UUID
+    trainer_id: UUID | None
+    refresh_token: str
+
+
+@dataclass(frozen=True)
+class RotationInvalid:
+    pass
+
+
+@dataclass(frozen=True)
+class RotationReuse:
+    user_id: UUID
+
+
+RotationOutcome = Rotated | Replayed | RotationInvalid | RotationReuse
+
+
+class SessionService:
+    """Refresh-token lifecycle. Never opens a transaction; the caller owns it."""
+
+    def __init__(
+        self,
+        *,
+        tokens: RefreshTokenRepository,
+        audit: AuditService,
+        codec: AccessTokenCodec,
+        clock: Clock,
+        refresh_ttl: timedelta,
+        grace: timedelta,
+    ) -> None:
+        self._tokens = tokens
+        self._audit = audit
+        self._codec = codec
+        self._clock = clock
+        self._refresh_ttl = refresh_ttl
+        self._grace = grace
+
+    async def issue_pair(
+        self,
+        user: User,
+        *,
+        trainer_id: UUID | None,
+        ctx: RequestContext,
+        family_id: UUID | None = None,
+    ) -> IssuedTokens:
+        family = family_id or uuid4()
+        _, plaintext = self._new_refresh_row(user.id, family, trainer_id, ctx)
+        await self._tokens.flush()
+        return self.access_for(
+            user, family_id=family, trainer_id=trainer_id, refresh_token=plaintext
+        )
+
+    def access_for(
+        self, user: User, *, family_id: UUID, trainer_id: UUID | None, refresh_token: str
+    ) -> IssuedTokens:
+        access = self._codec.issue(
+            user_id=user.id, role=user.role, trainer_id=trainer_id, family_id=family_id
+        )
+        return IssuedTokens(access, refresh_token, self._codec.expires_in, trainer_id)
+
+    async def rotate(
+        self, presented: str, *, ctx: RequestContext, guard: RefreshGuard
+    ) -> RotationOutcome:
+        now = self._clock.now()
+        row = await self._tokens.get_by_hash_for_update(hash_token(presented))
+        if row is None or row.revoked_at is not None or row.expires_at <= now:
+            return RotationInvalid()
+        if row.consumed_at is not None:
+            return await self._handle_consumed(row, presented, now, ctx, guard)
+        if not await guard(row):
+            return RotationInvalid()
+        successor_id, successor_plaintext = self._new_refresh_row(
+            row.user_id, row.family_id, row.trainer_id, ctx
+        )
+        await self._tokens.flush()
+        row.consumed_at = now
+        row.successor_id = successor_id
+        row.grace_ciphertext = encrypt_grace(presented, successor_plaintext)
+        return Rotated(row.user_id, row.family_id, row.trainer_id, successor_plaintext)
+
+    async def revoke_family(self, family_id: UUID) -> None:
+        await self._tokens.revoke_family(family_id, self._clock.now())
+
+    async def _handle_consumed(
+        self,
+        row: RefreshToken,
+        presented: str,
+        now: datetime,
+        ctx: RequestContext,
+        guard: RefreshGuard,
+    ) -> RotationOutcome:
+        replay = await self._try_replay(row, presented, now)
+        if replay is not None:
+            if await guard(row):
+                return replay
+            # A legitimate retry the guard refuses (user disabled, link removed) is not theft:
+            # revoke, but do not raise a reuse signal for security monitoring.
+            await self._tokens.revoke_family(row.family_id, now)
+            return RotationInvalid()
+        await self._tokens.revoke_family(row.family_id, now)
+        self._audit.record(
+            "refresh.reuse_detected",
+            actor_user_id=row.user_id,
+            target_type="refresh_family",
+            target_id=row.family_id,
+            ctx=ctx,
+        )
+        return RotationReuse(row.user_id)
+
+    async def _try_replay(
+        self, row: RefreshToken, presented: str, now: datetime
+    ) -> Replayed | None:
+        if (
+            row.consumed_at is None
+            or now - row.consumed_at > self._grace
+            or row.grace_ciphertext is None
+            or row.successor_id is None
+        ):
+            return None
+        successor = await self._tokens.get_by_id(row.successor_id)
+        plaintext = decrypt_grace(presented, row.grace_ciphertext)
+        if (
+            successor is None
+            or plaintext is None
+            or successor.consumed_at is not None
+            or successor.revoked_at is not None
+            or successor.expires_at <= now
+        ):
+            return None
+        return Replayed(row.user_id, row.family_id, row.trainer_id, plaintext)
+
+    def _new_refresh_row(
+        self, user_id: UUID, family_id: UUID, trainer_id: UUID | None, ctx: RequestContext
+    ) -> tuple[UUID, str]:
+        plaintext = generate_opaque_token()
+        token_id = uuid7()
+        self._tokens.add(
+            RefreshToken(
+                id=token_id,
+                user_id=user_id,
+                family_id=family_id,
+                trainer_id=trainer_id,
+                token_hash=hash_token(plaintext),
+                expires_at=self._clock.now() + self._refresh_ttl,
+                ip_hash=ctx.ip_hash,
+                ua_hash=ctx.ua_hash,
+            )
+        )
+        return token_id, plaintext

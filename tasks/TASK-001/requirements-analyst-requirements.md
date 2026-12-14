@@ -93,7 +93,7 @@ that starts with `app/` should be read as `src/`.
 ### Own profile
 
 36. **FR-060 (US-01.11): Profile.** `GET/PATCH /me`. Editable fields: names, phone, school, timezone. Role, status and email cannot be patched. Unknown fields return `422` (`extra="forbid"`). — High (P1)
-37. **FR-061: Avatar.** `PUT /me/avatar` returns a presigned URL and `avatar_key`. `POST /me/avatar/confirm` validates the object (≤ 5 MB, jpeg/png/webp) before saving the key. — Medium (P2)
+37. **FR-061: Avatar.** `POST /me/avatar/upload-url` returns a presigned URL and `avatar_key`. `POST /me/avatar/confirm` validates the object (≤ 5 MB, jpeg/png/webp) before saving the key. — Medium (P2)
 38. **FR-062: Email change.** `POST /me/email-change` starts re-verification. The old email stays active until the new one is confirmed. — Medium (P2)
 
 ---
@@ -200,9 +200,17 @@ Repositories are one per aggregate in `src/repositories/`. Tenant-scoped reposit
 | Resource | Endpoints | Purpose | Phase |
 |:---|:---|:---|:---|
 | auth | POST `/auth/login`, `/refresh`, `/logout`, `/password-reset/request`, `/password-reset/confirm`, `/verify-email`, `/verify-email/resend` | Session | P1 |
+| auth | POST `/auth/switch-context`, `/auth/setup`, `/auth/email-change/confirm` | Context, trainer setup, email change | P1/P2 |
 | auth | POST `/auth/register` | ShareLink / camp registration | P2/P4 |
 | auth | POST `/auth/impersonation/exit` | End impersonation | P3 |
-| me | GET/PATCH `/me`; PUT `/me/avatar`, POST `/me/avatar/confirm`; POST `/me/email-change`; GET `/me/contexts` | Own profile | P1/P2 |
+| me | GET/PATCH `/me`; POST `/me/password`, `/me/email-change`; POST `/me/avatar/upload-url`, `/me/avatar/confirm`; GET `/me/contexts` | Own profile | P1/P2 |
+| me | GET/PATCH `/me/coach-profile`; POST `/me/players/{id}/login` | Coach profile, child login | P2/P4 |
+| trainer | GET `/trainer/coaches`, `/trainer/coaches/{id}/availability`; POST `/trainer/coaches/{id}/deactivate` | Coach organisation (D-08) | P2 |
+| trainer | POST `/trainer/branding/logo/upload-url`, `/trainer/branding/logo/confirm` | Logo upload | P4 |
+| public | GET `/public/coaches/{id}` | Public coach profile | P2 |
+| admin | POST `/admin/users/{id}/resend-invite` | Re-issue trainer invite | P3 |
+
+Authoritative HTTP contract: `specs/api-designer-spec.md`.
 | me | GET/PUT `/me/availability` | Own availability | P2 |
 | me/players | GET/POST `/me/players`; GET/PATCH/DELETE `/me/players/{id}`; PUT `/me/players/{id}/availability`; POST/DELETE `/me/players/{id}/trainers[/{trainer_id}]` | Dependents | P2 |
 | me/approvals | GET `/me/approvals`; POST `/me/approvals/{id}/approve`, `/deny` | Approvals | P4 |
@@ -263,7 +271,7 @@ Idempotency keys follow §12.
 - [ ] **G-13: zxcvbn ≠ breach list.** Decide between a zxcvbn score only, or a HIBP k-anonymity check as well (an external call with its own latency, failure and privacy questions).
 - [ ] **G-14: Refresh token transport.** The spec does not say whether the refresh token travels in the JSON body or in an `HttpOnly` cookie. This affects CSRF posture and the contract.
 - [ ] **G-15: `X-Impersonated-By` header** exposes the admin's UUID to the impersonated session's client. Confirm this is acceptable, or send a boolean flag instead.
-- [ ] **G-16: Python 3.14 compatibility.** Check that `asyncpg`, `argon2-cffi`, `zxcvbn` and `arq` have 3.14 wheels before P0. `arq` maintenance status should also be checked.
+- [x] **G-16: Python 3.14 compatibility.** Check that `asyncpg`, `argon2-cffi`, `zxcvbn` and `arq` have 3.14 wheels before P0. `arq` maintenance status should also be checked. Resolved 2026-12-14: wheels resolve and install on 3.14 for fastapi, sqlalchemy, asyncpg, argon2-cffi, pyjwt, zxcvbn 4.5.0, cryptography, arq 0.28.0 (pins redis<6), alembic, structlog. `arq` is maintenance-only (#510), kept behind `JobQueue`.
 - [ ] **G-17: Audit trail before Epic-07.** `AuditService` writes to an Epic-07 table that does not exist yet. Decide whether this epic creates a minimal `audit_log` table (the ownership then moves to Epic-07), or whether audit calls are no-ops until then. The latter would fail NFR-007.
 
 **Open questions inherited from §14**
