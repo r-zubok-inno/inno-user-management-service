@@ -1,6 +1,9 @@
-from datetime import datetime
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Protocol
+from uuid import UUID
 
 
 class Clock(Protocol):
@@ -10,6 +13,8 @@ class Clock(Protocol):
 class JobName(StrEnum):
     SEND_PASSWORD_RESET = "send_password_reset"
     SEND_VERIFICATION_EMAIL = "send_verification_email"
+    SEND_WELCOME_EMAIL = "send_welcome_email"
+    SEND_EMAIL_CHANGE = "send_email_change"
 
 
 class JobQueue(Protocol):
@@ -25,6 +30,8 @@ class JobQueue(Protocol):
 class EmailTemplate(StrEnum):
     PASSWORD_RESET = "password_reset"
     EMAIL_VERIFICATION = "email_verification"
+    WELCOME = "welcome"
+    EMAIL_CHANGE = "email_change"
 
 
 class EmailDeliveryError(Exception):
@@ -33,3 +40,42 @@ class EmailDeliveryError(Exception):
 
 class EmailSender(Protocol):
     async def send(self, *, to: str, template: EmailTemplate, link: str) -> None: ...
+
+
+class RsvpGateway(Protocol):
+    """Epic-02 boundary (decision P2-D6): blocks removing a dependent from a trainer."""
+
+    async def has_future_paid_commitments(
+        self, *, player_profile_id: UUID, trainer_id: UUID
+    ) -> bool: ...
+
+
+@dataclass(frozen=True)
+class PresignedUpload:
+    url: str
+    headers: Mapping[str, str]
+    expires_at: datetime
+
+
+@dataclass(frozen=True)
+class StoredObject:
+    size_bytes: int
+    head: bytes  # first bytes of the object, enough for a magic-number check
+
+
+class ObjectStorage(Protocol):
+    """File bytes never pass through this API (api spec, content type)."""
+
+    async def presign_upload(
+        self, *, key: str, content_type: str, size_bytes: int, expires_in: timedelta
+    ) -> PresignedUpload: ...
+
+    async def describe(self, key: str) -> StoredObject | None: ...
+
+    async def scan(self, key: str) -> bool:
+        """Virus-scan hook point (SEC-03). True means clean."""
+        ...
+
+    async def delete(self, key: str) -> None: ...
+
+    def url_for(self, key: str) -> str | None: ...

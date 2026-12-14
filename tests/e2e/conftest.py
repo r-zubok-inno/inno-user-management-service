@@ -14,29 +14,9 @@ from src.main import create_app
 from tests.conftest import STRONG_PASSWORD
 from tests.fakes.clock import FrozenClock
 from tests.fakes.queue import InMemoryJobQueue
+from tests.fakes.rsvp import FakeRsvpGateway
 from tests.fakes.session import borrow
-
-
-@fixture
-def codec(settings: Settings, clock: FrozenClock) -> AccessTokenCodec:
-    return AccessTokenCodec(
-        signing_key=settings.jwt_signing_key.get_secret_value(),
-        kid=settings.jwt_kid,
-        ttl=settings.access_ttl,
-        clock=clock,
-    )
-
-
-@fixture
-async def redis() -> AsyncIterator[FakeAsyncRedis]:
-    client = FakeAsyncRedis()
-    yield client
-    await client.aclose()
-
-
-@fixture
-def job_queue() -> InMemoryJobQueue:
-    return InMemoryJobQueue()
+from tests.fakes.storage import InMemoryObjectStorage
 
 
 @fixture
@@ -47,6 +27,8 @@ def app_state(
     codec: AccessTokenCodec,
     redis: FakeAsyncRedis,
     job_queue: InMemoryJobQueue,
+    object_storage: InMemoryObjectStorage,
+    rsvp: FakeRsvpGateway,
     db_session: AsyncSession,
 ) -> AppState:
     def _queue() -> JobQueue:
@@ -60,6 +42,8 @@ def app_state(
         hasher=hasher,
         codec=codec,
         job_queue_factory=_queue,
+        object_storage=object_storage,
+        rsvp=rsvp,
     )
 
 

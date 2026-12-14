@@ -3,16 +3,20 @@ from datetime import UTC, datetime
 
 from alembic.command import upgrade
 from alembic.config import Config
+from fakeredis import FakeAsyncRedis
 from pytest import MonkeyPatch, fixture
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, create_async_engine
 from testcontainers.community.postgres import PostgresContainer
 
 from src.core.config import Settings
-from src.core.security import PasswordHasher
+from src.core.security import AccessTokenCodec, PasswordHasher
 from src.db.session import SessionFactory
 from tests.fakes.clock import FrozenClock
+from tests.fakes.queue import InMemoryJobQueue
+from tests.fakes.rsvp import FakeRsvpGateway
 from tests.fakes.session import borrow
+from tests.fakes.storage import InMemoryObjectStorage
 
 APP_ROLE = "app_rw"
 STRONG_PASSWORD = "correct-horse-battery-staple-91"
@@ -47,6 +51,38 @@ def hasher(settings: Settings) -> PasswordHasher:
 @fixture
 def clock() -> FrozenClock:
     return FrozenClock(START)
+
+
+@fixture
+def codec(settings: Settings, clock: FrozenClock) -> AccessTokenCodec:
+    return AccessTokenCodec(
+        signing_key=settings.jwt_signing_key.get_secret_value(),
+        kid=settings.jwt_kid,
+        ttl=settings.access_ttl,
+        clock=clock,
+    )
+
+
+@fixture
+async def redis() -> AsyncIterator[FakeAsyncRedis]:
+    client = FakeAsyncRedis()
+    yield client
+    await client.aclose()
+
+
+@fixture
+def job_queue() -> InMemoryJobQueue:
+    return InMemoryJobQueue()
+
+
+@fixture
+def object_storage(clock: FrozenClock) -> InMemoryObjectStorage:
+    return InMemoryObjectStorage(clock)
+
+
+@fixture
+def rsvp() -> FakeRsvpGateway:
+    return FakeRsvpGateway()
 
 
 @fixture(scope="session")
