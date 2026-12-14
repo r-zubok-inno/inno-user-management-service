@@ -40,13 +40,9 @@ class UnitOfWork:
         try:
             async with self._session.begin():
                 yield self._session
-        except IntegrityError as exc:
+        except BaseException as exc:
             self._queue.discard()
-            translated = translate_integrity_error(exc)
-            if translated is None:
-                raise
-            raise translated from exc
-        except BaseException:
-            self._queue.discard()
+            if isinstance(exc, IntegrityError) and (translated := translate_integrity_error(exc)):
+                raise translated from exc
             raise
         await self._queue.flush()

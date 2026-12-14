@@ -43,3 +43,15 @@ def test__translate_integrity_error__message_never_echoes_row_values() -> None:
 
     assert error is not None
     assert "someone@example.com" not in error.message
+
+
+def test__translate_integrity_error__prefers_structured_constraint_name() -> None:
+    driver_error = Exception("message in another locale")
+    driver_error.constraint_name = "uq_users_email"  # type: ignore[attr-defined]
+    original = Exception("localised text without the quoted name")
+    original.__cause__ = driver_error
+
+    error = translate_integrity_error(IntegrityError("INSERT", {}, original))
+
+    assert error is not None
+    assert error.code is ErrorCode.EMAIL_TAKEN

@@ -49,7 +49,7 @@ def _trainer_fk(table: str) -> sa.ForeignKeyConstraint:
 
 def _in_check(column: str, values: tuple[str, ...], table: str, name: str) -> sa.CheckConstraint:
     quoted = ",".join(f"'{value}'" for value in values)
-    return sa.CheckConstraint(f"{column} IN ({quoted})", name=f"ck_{table}_{name}")
+    return sa.CheckConstraint(f"{column} IN ({quoted})", name=op.f(f"ck_{table}_{name}"))
 
 
 def upgrade() -> None:
@@ -130,7 +130,7 @@ def upgrade() -> None:
         _in_check("gender", ("male", "female", "other"), "player_profiles", "gender"),
         sa.CheckConstraint(
             "jersey_number IS NULL OR jersey_number BETWEEN 0 AND 99",
-            name="ck_player_profiles_jersey",
+            name=op.f("ck_player_profiles_jersey"),
         ),
     )
     op.create_index("ix_player_profiles_owner", "player_profiles", ["owner_user_id"])
@@ -165,11 +165,11 @@ def upgrade() -> None:
             "AND target_email IS NULL) OR "
             "(kind = 'coach_unique' AND expires_at IS NOT NULL AND max_uses = 1 "
             "AND target_email IS NOT NULL)",
-            name="ck_share_links_kind_shape",
+            name=op.f("ck_share_links_kind_shape"),
         ),
         sa.CheckConstraint(
             "use_count >= 0 AND (max_uses IS NULL OR use_count <= max_uses)",
-            name="ck_share_links_use_count",
+            name=op.f("ck_share_links_use_count"),
         ),
     )
     op.create_index("ix_share_links_trainer", "share_links", ["trainer_id", "created_at"])
@@ -238,8 +238,10 @@ def upgrade() -> None:
         *_timestamps(),
         sa.PrimaryKeyConstraint("id", name="pk_availability_windows"),
         _in_check("subject_type", ("player", "coach"), "availability_windows", "subject_type"),
-        sa.CheckConstraint("weekday BETWEEN 0 AND 6", name="ck_availability_windows_weekday"),
-        sa.CheckConstraint("start_time < end_time", name="ck_availability_windows_time_order"),
+        sa.CheckConstraint("weekday BETWEEN 0 AND 6", name=op.f("ck_availability_windows_weekday")),
+        sa.CheckConstraint(
+            "start_time < end_time", name=op.f("ck_availability_windows_time_order")
+        ),
     )
     op.execute(
         "ALTER TABLE availability_windows ADD CONSTRAINT ex_availability_no_overlap "

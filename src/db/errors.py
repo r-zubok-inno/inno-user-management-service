@@ -26,9 +26,19 @@ _BY_CONSTRAINT: dict[str, tuple[ErrorCode, str]] = {
 
 def translate_integrity_error(exc: IntegrityError) -> DomainError | None:
     """Only the constraint NAME is read; the DETAIL line carries row values (PII) and is dropped."""
-    found = _CONSTRAINT_NAME.search(str(exc.orig))
-    mapped = _BY_CONSTRAINT.get(found.group(1)) if found else None
+    name = _constraint_name(exc)
+    mapped = _BY_CONSTRAINT.get(name) if name else None
     if mapped is None:
         return None
     code, message = mapped
     return DomainError(code, message)
+
+
+def _constraint_name(exc: IntegrityError) -> str | None:
+    """Structured field first (locale-independent); the message regex is only a fallback."""
+    driver_error = getattr(exc.orig, "__cause__", None)  # asyncpg error behind the SA adapter
+    structured = getattr(driver_error, "constraint_name", None)
+    if isinstance(structured, str) and structured:
+        return structured
+    found = _CONSTRAINT_NAME.search(str(exc.orig))
+    return found.group(1) if found else None
