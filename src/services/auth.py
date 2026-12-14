@@ -115,6 +115,24 @@ class AuthService:
                     ctx=ctx,
                 )
 
+    async def switch_context(
+        self,
+        *,
+        user_id: UUID,
+        family_id: UUID,
+        presented: str,
+        trainer_id: UUID,
+        ctx: RequestContext,
+    ) -> IssuedTokens:
+        async with self._uow.begin():
+            result = await self._switch_in_transaction(
+                user_id, family_id, presented, trainer_id, ctx
+            )
+        # Raise only after commit so a reuse-triggered family revocation is persisted.
+        if isinstance(result, DomainError):
+            raise result
+        return result
+
     async def request_password_reset(self, email: str) -> None:
         """Always succeeds from the caller's view. Decision A10: unknown emails skip two INSERTs."""
         await self._limiter.hit(PASSWORD_RESET_PER_EMAIL, email)
@@ -227,6 +245,33 @@ class AuthService:
                 target_id=user_id,
             )
         await self._cache.invalidate(user_id)
+
+    async def _switch_in_transaction(
+        self, user_id: UUID, family_id: UUID, presented: str, trainer_id: UUID, ctx: RequestContext
+    ) -> IssuedTokens | DomainError:
+        user = await self._users.get_by_id(user_id)
+        if user is None or user.status is not UserStatus.ACTIVE:
+            return DomainError(ErrorCode.UNAUTHENTICATED, "Authentication required.")
+        if not await self._tenancy.is_valid(user, trainer_id):
+            return DomainError(ErrorCode.CONTEXT_NOT_LINKED, "No active link to this trainer.")
+
+        async def may_switch(_: RefreshToken) -> bool:
+            return await self._tenancy.is_valid(user, trainer_id)  # re-checked on a grace replay
+
+        outcome = await self._sessions.rotate(
+            presented, ctx=ctx, guard=may_switch, family_id=family_id, switch_to=trainer_id
+        )
+        if isinstance(outcome, RotationReuse):
+            return DomainError(ErrorCode.REFRESH_REUSE_DETECTED, "Session revoked. Sign in again.")
+        # A replay that holds a different tenant is a different request, not a retry.
+        if isinstance(outcome, RotationInvalid) or outcome.trainer_id != trainer_id:
+            return DomainError(ErrorCode.REFRESH_INVALID, "Invalid refresh token.")
+        return self._sessions.access_for(
+            user,
+            family_id=outcome.family_id,
+            trainer_id=outcome.trainer_id,
+            refresh_token=outcome.refresh_token,
+        )
 
     async def _refresh_in_transaction(
         self, presented: str, ctx: RequestContext

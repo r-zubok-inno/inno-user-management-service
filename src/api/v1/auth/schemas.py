@@ -43,6 +43,11 @@ class SetupRequest(StrictRequest):
     new_password: Password
 
 
+class SwitchContextRequest(StrictRequest):
+    trainer_id: UUID
+    refresh_token: str = _TOKEN
+
+
 class AcceptedResponse(BaseModel):
     status: Literal["accepted"] = "accepted"
 

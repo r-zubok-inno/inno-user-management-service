@@ -10,6 +10,7 @@ from src.api.deps import (
     get_gated_principal,
     get_principal,
     ip_rate_limit,
+    require_role,
 )
 from src.api.v1.auth.schemas import (
     AcceptedResponse,
@@ -20,6 +21,7 @@ from src.api.v1.auth.schemas import (
     PasswordResetRequest,
     RefreshRequest,
     SetupRequest,
+    SwitchContextRequest,
     TokenPair,
     VerifyEmailRequest,
     to_auth_response,
@@ -27,6 +29,7 @@ from src.api.v1.auth.schemas import (
 )
 from src.api.v1.common.responses import error_responses
 from src.core.errors import ErrorCode
+from src.models.enums import Role
 from src.services.auth import AuthService
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -84,6 +87,36 @@ async def logout(
 ) -> Response:
     await service.logout(principal.user_id, body.refresh_token, ctx)
     return Response(status_code=HTTPStatus.NO_CONTENT)
+
+
+@router.post(
+    "/switch-context",
+    response_model=TokenPair,
+    summary="Act under another linked trainer",
+    operation_id="auth_switch_context",
+    description="Replaces BOTH tokens. The presented refresh token must belong to this session.",
+    responses=error_responses(
+        ErrorCode.UNAUTHENTICATED,
+        ErrorCode.REFRESH_INVALID,
+        ErrorCode.REFRESH_REUSE_DETECTED,
+        ErrorCode.FORBIDDEN,
+        ErrorCode.CONTEXT_NOT_LINKED,
+    ),
+)
+async def switch_context(
+    body: SwitchContextRequest,
+    principal: Annotated[Principal, Depends(require_role(Role.PLAYER, Role.COACH))],
+    ctx: RequestContextDep,
+    service: _AuthServiceDep,
+) -> TokenPair:
+    tokens = await service.switch_context(
+        user_id=principal.user_id,
+        family_id=principal.family_id,
+        presented=body.refresh_token,
+        trainer_id=body.trainer_id,
+        ctx=ctx,
+    )
+    return to_token_pair(tokens)
 
 
 @router.post(
