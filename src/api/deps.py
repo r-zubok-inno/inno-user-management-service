@@ -13,10 +13,12 @@ from src.core.errors import DomainError, ErrorCode
 from src.core.ports import JobQueue
 from src.core.rate_limit import DEFAULT_PER_IP, DEFAULT_PER_PRINCIPAL, RateLimiter
 from src.core.security import hmac_hash
+from src.db.session import UnitOfWork
 from src.models.enums import Role, UserStatus
 from src.repositories.tenancy import TenancyRepository
 from src.repositories.users import UserRepository
 from src.services.auth import AuthService
+from src.services.contexts import ContextService
 from src.services.factory import build_auth_service, build_profile_service
 from src.services.principal_cache import PrincipalCache, PrincipalState
 from src.services.profile import ProfileService
@@ -106,6 +108,14 @@ async def get_profile_service(
     session: SessionDep, queue: Annotated[JobQueue, Depends(get_job_queue)]
 ) -> ProfileService:
     return build_profile_service(session=session, queue=queue)
+
+
+async def get_context_service(state: StateDep, session: SessionDep) -> ContextService:
+    return ContextService(
+        uow=UnitOfWork(session, state.job_queue_factory()),
+        tenancy=TenancyRepository(session),
+        storage=state.object_storage,
+    )
 
 
 async def get_principal(

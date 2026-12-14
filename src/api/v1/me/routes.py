@@ -1,3 +1,4 @@
+from dataclasses import asdict
 from http import HTTPStatus
 from typing import Annotated
 
@@ -6,16 +7,27 @@ from fastapi import APIRouter, Depends, Response
 from src.api.deps import (
     Principal,
     get_auth_service,
+    get_context_service,
     get_gated_principal,
     get_principal,
     get_profile_service,
+    require_role,
 )
 from src.api.v1.auth.schemas import to_user_brief
 from src.api.v1.common.responses import error_responses
-from src.api.v1.me.schemas import ChangePasswordRequest, MeResponse, ProfileResponse, UpdateMe
+from src.api.v1.me.schemas import (
+    ChangePasswordRequest,
+    ContextItem,
+    ContextsResponse,
+    MeResponse,
+    ProfileResponse,
+    UpdateMe,
+)
 from src.core.errors import ErrorCode
+from src.models.enums import Role
 from src.models.identity import Profile, User
 from src.services.auth import AuthService
+from src.services.contexts import ContextService
 from src.services.profile import ProfileService
 
 router = APIRouter(prefix="/me", tags=["me"])
@@ -53,6 +65,23 @@ async def update_me(
 ) -> MeResponse:
     user, profile = await service.update_me(principal.user_id, body.model_dump(exclude_unset=True))
     return _to_me(user, profile, principal)
+
+
+@router.get(
+    "/contexts",
+    response_model=ContextsResponse,
+    summary="Trainer contexts the caller can switch to",
+    operation_id="me_contexts",
+    responses=error_responses(ErrorCode.UNAUTHENTICATED, ErrorCode.FORBIDDEN),
+)
+async def list_contexts(
+    principal: Annotated[Principal, Depends(require_role(Role.PLAYER, Role.COACH))],
+    service: Annotated[ContextService, Depends(get_context_service)],
+) -> ContextsResponse:
+    views = await service.list_contexts(
+        user_id=principal.user_id, role=principal.role, current_trainer_id=principal.trainer_id
+    )
+    return ContextsResponse(items=[ContextItem(**asdict(view)) for view in views])
 
 
 @router.post(
