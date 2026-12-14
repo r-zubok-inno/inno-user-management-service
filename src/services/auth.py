@@ -1,0 +1,325 @@
+from dataclasses import dataclass
+from datetime import timedelta
+from uuid import UUID, uuid7
+
+from src.core.config import Settings
+from src.core.context import RequestContext
+from src.core.errors import DomainError, ErrorCode
+from src.core.ports import Clock, JobName, JobQueue
+from src.core.rate_limit import (
+    LOGIN_PER_IDENTIFIER,
+    LOGIN_PER_IP,
+    LOGIN_PER_USER,
+    PASSWORD_RESET_PER_EMAIL,
+    VERIFY_RESEND_PER_USER,
+    RateLimiter,
+)
+from src.core.security import (
+    PasswordHasher,
+    encrypt_delivery,
+    generate_opaque_token,
+    hash_token,
+)
+from src.db.session import UnitOfWork
+from src.models.enums import OneTimeTokenPurpose, UserStatus
+from src.models.identity import OneTimeToken, RefreshToken, User
+from src.repositories.one_time_tokens import OneTimeTokenRepository
+from src.repositories.refresh_tokens import RefreshTokenRepository
+from src.repositories.users import UserRepository
+from src.services.audit import AuditService
+from src.services.principal_cache import PrincipalCache
+from src.services.sessions import IssuedTokens, RotationInvalid, RotationReuse, SessionService
+from src.services.tenancy import TenantContextService
+
+
+@dataclass(frozen=True)
+class AuthResult:
+    user: User
+    tokens: IssuedTokens
+
+
+class AuthService:
+    """Entrypoint service: owns transactions. Collaborators never begin one."""
+
+    def __init__(
+        self,
+        *,
+        uow: UnitOfWork,
+        queue: JobQueue,
+        users: UserRepository,
+        refresh_tokens: RefreshTokenRepository,
+        one_time_tokens: OneTimeTokenRepository,
+        audit: AuditService,
+        sessions: SessionService,
+        tenancy: TenantContextService,
+        hasher: PasswordHasher,
+        limiter: RateLimiter,
+        principal_cache: PrincipalCache,
+        clock: Clock,
+        settings: Settings,
+    ) -> None:
+        self._uow = uow
+        self._queue = queue
+        self._users = users
+        self._refresh_tokens = refresh_tokens
+        self._otts = one_time_tokens
+        self._audit = audit
+        self._sessions = sessions
+        self._tenancy = tenancy
+        self._hasher = hasher
+        self._limiter = limiter
+        self._cache = principal_cache
+        self._clock = clock
+        self._settings = settings
+
+    async def login(self, identifier: str, password: str, ctx: RequestContext) -> AuthResult:
+        await self._limiter.hit(LOGIN_PER_IP, ctx.ip)
+        await self._limiter.hit(LOGIN_PER_IDENTIFIER, identifier)
+        async with self._uow.begin():
+            user = await self._users.find_by_login(identifier)
+        password_ok = await self._verify_or_dummy(user, password)  # outside any transaction
+        if user is None or not password_ok or user.status is not UserStatus.ACTIVE:
+            await self._record_login_failure(user, password_ok, ctx)
+            raise DomainError(ErrorCode.INVALID_CREDENTIALS, "Invalid credentials.")
+        async with self._uow.begin():
+            user.last_login_at = self._clock.now()
+            trainer_id = await self._tenancy.default_trainer_id(user)
+            tokens = await self._sessions.issue_pair(user, trainer_id=trainer_id, ctx=ctx)
+            self._audit.record(
+                "auth.login_succeeded",
+                actor_user_id=user.id,
+                target_type="user",
+                target_id=user.id,
+                ctx=ctx,
+            )
+        return AuthResult(user, tokens)
+
+    async def refresh(self, presented: str, ctx: RequestContext) -> IssuedTokens:
+        async with self._uow.begin():
+            result = await self._refresh_in_transaction(presented, ctx)
+        # Raise only after commit, otherwise the family revocation would roll back.
+        if isinstance(result, DomainError):
+            raise result
+        return result
+
+    async def logout(self, user_id: UUID, presented: str, ctx: RequestContext) -> None:
+        async with self._uow.begin():
+            row = await self._refresh_tokens.get_by_hash(hash_token(presented))
+            if row is not None and row.user_id == user_id:
+                await self._sessions.revoke_family(row.family_id)
+                self._audit.record(
+                    "auth.logout",
+                    actor_user_id=user_id,
+                    target_type="refresh_family",
+                    target_id=row.family_id,
+                    ctx=ctx,
+                )
+
+    async def request_password_reset(self, email: str) -> None:
+        """Always succeeds from the caller's view. Decision A10: unknown emails skip two INSERTs."""
+        await self._limiter.hit(PASSWORD_RESET_PER_EMAIL, email)
+        async with self._uow.begin():
+            user = await self._users.find_by_email(email)
+            if user is None or user.status is not UserStatus.ACTIVE:
+                return
+            await self._issue_token(
+                user,
+                OneTimeTokenPurpose.PASSWORD_RESET,
+                self._settings.password_reset_ttl_minutes * 60,
+                JobName.SEND_PASSWORD_RESET,
+            )
+
+    async def confirm_password_reset(self, token: str, new_password: str) -> None:
+        new_hash = await self._prepare_password(
+            token, OneTimeTokenPurpose.PASSWORD_RESET, new_password
+        )
+        async with self._uow.begin():
+            now = self._clock.now()
+            ott = await self._otts.consume(
+                hash_token(token), OneTimeTokenPurpose.PASSWORD_RESET, now
+            )
+            user = await self._users.get_for_update(ott.user_id) if ott else None
+            if user is None or user.status is not UserStatus.ACTIVE:
+                raise _token_invalid()  # raising rolls the consume back
+            user.password_hash = new_hash
+            user.must_change_password = False
+            await self._refresh_tokens.revoke_user_families(user.id, now)
+            self._audit.record(
+                "user.password_reset", actor_user_id=user.id, target_type="user", target_id=user.id
+            )
+        await self._cache.invalidate(user.id)
+
+    async def verify_email(self, token: str) -> None:
+        async with self._uow.begin():
+            now = self._clock.now()
+            ott = await self._otts.consume(hash_token(token), OneTimeTokenPurpose.EMAIL_VERIFY, now)
+            user = await self._users.get_for_update(ott.user_id) if ott else None
+            if user is None or user.status is not UserStatus.ACTIVE:
+                raise _token_invalid()
+            user.is_email_verified = True
+        await self._cache.invalidate(user.id)
+
+    async def resend_verification(self, user_id: UUID) -> None:
+        await self._limiter.hit(VERIFY_RESEND_PER_USER, str(user_id))
+        async with self._uow.begin():
+            user = await self._users.get_by_id(user_id)
+            if user is None or user.is_email_verified:
+                return  # already verified: still 202, nothing sent
+            await self._issue_token(
+                user,
+                OneTimeTokenPurpose.EMAIL_VERIFY,
+                self._settings.email_verify_ttl_hours * 3600,
+                JobName.SEND_VERIFICATION_EMAIL,
+            )
+
+    async def setup(self, token: str, new_password: str, ctx: RequestContext) -> AuthResult:
+        new_hash = await self._prepare_password(
+            token, OneTimeTokenPurpose.TRAINER_SETUP, new_password
+        )
+        async with self._uow.begin():
+            now = self._clock.now()
+            ott = await self._otts.consume(
+                hash_token(token), OneTimeTokenPurpose.TRAINER_SETUP, now
+            )
+            user = await self._users.get_for_update(ott.user_id) if ott else None
+            if user is None or user.status not in (UserStatus.PENDING, UserStatus.ACTIVE):
+                raise _token_invalid()
+            user.password_hash = new_hash
+            user.is_email_verified = True
+            user.must_change_password = False
+            user.status = UserStatus.ACTIVE
+            trainer_id = await self._tenancy.default_trainer_id(user)
+            tokens = await self._sessions.issue_pair(user, trainer_id=trainer_id, ctx=ctx)
+            self._audit.record(
+                "trainer.setup_completed",
+                actor_user_id=user.id,
+                target_type="user",
+                target_id=user.id,
+                ctx=ctx,
+            )
+        await self._cache.invalidate(user.id)
+        return AuthResult(user, tokens)
+
+    async def change_password(
+        self, *, user_id: UUID, family_id: UUID, current_password: str, new_password: str
+    ) -> None:
+        await self._limiter.check(LOGIN_PER_USER, str(user_id))
+        async with self._uow.begin():
+            user = await self._users.get_by_id(user_id)
+        if user is None or not await self._hasher.verify(user.password_hash, current_password):
+            await self._limiter.hit(LOGIN_PER_USER, str(user_id))  # only wrong guesses count: 5/min
+            raise DomainError(ErrorCode.INVALID_CREDENTIALS, "Invalid credentials.")
+        await self._hasher.validate_policy(new_password, user_inputs=[user.email])
+        new_hash = await self._hasher.hash(new_password)
+        async with self._uow.begin():
+            locked = await self._users.get_for_update(user_id)
+            if locked is None:
+                raise DomainError(ErrorCode.NOT_FOUND, "User not found.")
+            locked.password_hash = new_hash
+            locked.must_change_password = False
+            await self._refresh_tokens.revoke_user_families(
+                user_id, self._clock.now(), except_family_id=family_id
+            )
+            self._audit.record(
+                "user.password_changed",
+                actor_user_id=user_id,
+                target_type="user",
+                target_id=user_id,
+            )
+        await self._cache.invalidate(user_id)
+
+    async def _refresh_in_transaction(
+        self, presented: str, ctx: RequestContext
+    ) -> IssuedTokens | DomainError:
+        outcome = await self._sessions.rotate(presented, ctx=ctx, guard=self._may_refresh)
+        if isinstance(outcome, RotationInvalid):
+            return DomainError(ErrorCode.REFRESH_INVALID, "Invalid refresh token.")
+        if isinstance(outcome, RotationReuse):
+            return DomainError(ErrorCode.REFRESH_REUSE_DETECTED, "Session revoked. Sign in again.")
+        user = await self._users.get_by_id(outcome.user_id)
+        if user is None:
+            return DomainError(ErrorCode.REFRESH_INVALID, "Invalid refresh token.")
+        return self._sessions.access_for(
+            user,
+            family_id=outcome.family_id,
+            trainer_id=outcome.trainer_id,
+            refresh_token=outcome.refresh_token,
+        )
+
+    async def _may_refresh(self, token: RefreshToken) -> bool:
+        """Checked before a token is consumed, so a refused refresh leaves it usable."""
+        user = await self._users.get_by_id(token.user_id)
+        return (
+            user is not None
+            and user.status is UserStatus.ACTIVE
+            and await self._tenancy.is_valid(user, token.trainer_id)
+        )
+
+    async def _prepare_password(
+        self, token: str, purpose: OneTimeTokenPurpose, new_password: str
+    ) -> str:
+        """Policy check aware of the token owner's email, then hash, both outside a transaction.
+
+        The lookup does not consume the token; `consume` in the caller stays authoritative.
+        """
+        async with self._uow.begin():
+            ott = await self._otts.find_open(hash_token(token), purpose, self._clock.now())
+            owner = await self._users.get_by_id(ott.user_id) if ott else None
+        if owner is None:
+            raise _token_invalid()
+        await self._hasher.validate_policy(new_password, user_inputs=[owner.email])
+        return await self._hasher.hash(new_password)
+
+    async def _record_login_failure(
+        self, user: User | None, password_ok: bool, ctx: RequestContext
+    ) -> None:
+        """Own transaction: the caller raises afterwards, which must not roll the audit back."""
+        if user is None:
+            reason = "unknown_account"
+        elif not password_ok:
+            reason = "bad_password"
+        else:
+            reason = "inactive_account"
+        async with self._uow.begin():
+            self._audit.record(
+                "auth.login_failed",
+                actor_user_id=user.id if user else None,
+                target_type="user",
+                target_id=user.id if user else None,
+                metadata={"reason": reason},
+                ctx=ctx,
+            )
+
+    async def _verify_or_dummy(self, user: User | None, password: str) -> bool:
+        if user is None:
+            await self._hasher.dummy_verify(password)
+            return False
+        return await self._hasher.verify(user.password_hash, password)
+
+    async def _issue_token(
+        self, user: User, purpose: OneTimeTokenPurpose, ttl_seconds: int, job: JobName
+    ) -> None:
+        now = self._clock.now()
+        raw_token = generate_opaque_token()
+        ott_id = uuid7()
+        await self._otts.supersede_open(user.id, purpose, now)
+        self._otts.add(
+            OneTimeToken(
+                id=ott_id,
+                user_id=user.id,
+                purpose=purpose,
+                token_hash=hash_token(raw_token),
+                delivery_ciphertext=encrypt_delivery(
+                    self._settings.delivery_encryption_key.get_secret_value(),
+                    raw_token,
+                    row_id=ott_id,
+                ),
+                expires_at=now + timedelta(seconds=ttl_seconds),
+            )
+        )
+        # Decision A2: the job gets the row id only; the encrypted token stays on the row.
+        self._queue.enqueue_after_commit(job, job_id=f"{job.value}:{ott_id}", ott_id=str(ott_id))
+
+
+def _token_invalid() -> DomainError:
+    return DomainError(ErrorCode.TOKEN_INVALID, "Token is invalid or expired.")

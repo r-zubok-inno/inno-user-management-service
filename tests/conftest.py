@@ -1,0 +1,117 @@
+from collections.abc import AsyncIterator, Iterator
+from datetime import UTC, datetime
+
+from alembic.command import upgrade
+from alembic.config import Config
+from pytest import MonkeyPatch, fixture
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, create_async_engine
+from testcontainers.community.postgres import PostgresContainer
+
+from src.core.config import Settings
+from src.core.security import PasswordHasher
+from src.db.session import SessionFactory
+from tests.fakes.clock import FrozenClock
+from tests.fakes.session import borrow
+
+APP_ROLE = "app_rw"
+STRONG_PASSWORD = "correct-horse-battery-staple-91"
+START = datetime(2026, 12, 14, 12, 0, tzinfo=UTC)
+
+
+@fixture
+def settings() -> Settings:
+    return Settings(
+        _env_file=None,
+        environment="test",
+        database_url="postgresql+asyncpg://unused:unused@localhost/unused",
+        redis_url="redis://localhost:6379/0",
+        jwt_signing_key="k" * 32,
+        hash_salt="s" * 16,
+        delivery_encryption_key="d" * 32,
+        argon2_time_cost=1,
+        argon2_memory_cost_kib=8,
+        argon2_parallelism=1,
+    )
+
+
+@fixture
+def hasher(settings: Settings) -> PasswordHasher:
+    return PasswordHasher(
+        time_cost=settings.argon2_time_cost,
+        memory_cost_kib=settings.argon2_memory_cost_kib,
+        parallelism=settings.argon2_parallelism,
+    )
+
+
+@fixture
+def clock() -> FrozenClock:
+    return FrozenClock(START)
+
+
+@fixture(scope="session")
+def postgres_url() -> Iterator[str]:
+    # driver=None returns a plain `postgresql://` URL; asyncpg is selected below.
+    with PostgresContainer("postgres:16", driver=None) as container:
+        yield container.get_connection_url().replace("postgresql://", "postgresql+asyncpg://", 1)
+
+
+@fixture(scope="session")
+async def raw_engine(postgres_url: str) -> AsyncIterator[AsyncEngine]:
+    engine = create_async_engine(postgres_url)
+    yield engine
+    await engine.dispose()
+
+
+@fixture(scope="session")
+async def migrated_engine(raw_engine: AsyncEngine) -> AsyncIterator[AsyncEngine]:
+    async with raw_engine.begin() as connection:
+        await connection.execute(text(f"CREATE ROLE {APP_ROLE} NOLOGIN"))
+    with MonkeyPatch.context() as patch:
+        patch.setenv("APP_DB_ROLE", APP_ROLE)
+        async with raw_engine.begin() as connection:
+            await connection.run_sync(_upgrade_to_head)
+    yield raw_engine
+
+
+@fixture
+async def db_session(migrated_engine: AsyncEngine) -> AsyncIterator[AsyncSession]:
+    """A session joined to an outer transaction that is rolled back after the test.
+
+    Rule for tests: touch this session only inside `async with session.begin()` (services do),
+    or through tests.helpers.read(), so autobegin never collides with a later begin().
+    """
+    async with migrated_engine.connect() as connection:
+        outer = await connection.begin()
+        session = AsyncSession(
+            bind=connection, join_transaction_mode="create_savepoint", expire_on_commit=False
+        )
+        try:
+            yield session
+        finally:
+            await session.close()
+            await outer.rollback()
+
+
+@fixture
+def session_factory_for_jobs(db_session: AsyncSession) -> SessionFactory:
+    return borrow(db_session)
+
+
+@fixture
+async def clean_committed_data(migrated_engine: AsyncEngine) -> AsyncIterator[None]:
+    yield
+    async with migrated_engine.begin() as connection:
+        await _truncate(connection)
+
+
+async def _truncate(connection: AsyncConnection) -> None:
+    await connection.execute(
+        text("TRUNCATE audit_log, one_time_tokens, refresh_tokens, profiles, users CASCADE")
+    )
+
+
+def _upgrade_to_head(sync_connection: object) -> None:
+    config = Config("alembic.ini")
+    config.attributes["connection"] = sync_connection
+    upgrade(config, "head")

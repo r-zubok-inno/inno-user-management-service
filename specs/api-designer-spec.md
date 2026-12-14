@@ -10,14 +10,14 @@
 |:---|:---|
 | Base path | `/api/v1`. Paths below omit the prefix. OpenAPI at `/api/v1/openapi.json`, docs only outside production |
 | Naming | Plural nouns, kebab-case, verbs only for non-CRUD actions (`/deactivate`, `/switch-context`) |
-| Auth | `Authorization: Bearer <ACCESS_TOKEN>` (JWT, 15 min, pinned alg, `kid`). Refresh token is opaque, travels in the JSON body (D-04), never in a cookie |
+| Auth | `Authorization: Bearer <ACCESS_TOKEN>` (JWT, 15 min, pinned alg, `kid`; claims `sub, role, trainer_id, fid, act?, jti`, where `fid` = refresh family id, used by `POST /me/password`). Refresh token is opaque, travels in the JSON body (D-04), never in a cookie |
 | Tenant | Tenant is the JWT `trainer_id` claim only (D-01). No `X-Trainer-Id` header. Cross-tenant access returns `404`, never `403` (FR-012) |
 | Schemas | Every request model: `ConfigDict(extra="forbid")` (unknown field returns `422`). Responses never contain `password_hash`, `token_hash`, `grace_ciphertext`, `ip_hash`, `ua_hash` |
 | IDs | UUIDv7 strings |
 | Timestamps | ISO 8601 UTC, `YYYY-MM-DDTHH:MM:SSZ`. Availability times are local wall-clock `HH:MM` plus the profile timezone |
 | Pagination | Keyset on `(created_at, id)`. Query: `cursor` (opaque base64), `limit` (default 50, 1-200). Response `CursorPage[T]` |
 | Idempotency | `Idempotency-Key` header (required on approvals approve/deny; accepted on `POST /me/players`). Same key + same body replays the stored response; same key + different body returns `422 IDEMPOTENCY_KEY_REUSED` |
-| Rate limit | Redis fixed window. `429` + `Retry-After` (seconds). Classes: login 10/min per IP and 5/min per email; password-reset request 5/hour per email; verify-resend 3/hour per user; all other routes 300/min per principal |
+| Rate limit | Redis fixed window. `429` + `Retry-After` (seconds). Classes: login 10/min per IP and 5/min per email; password-reset request 5/hour per email; verify-resend 3/hour per user; all other routes 300/min per principal (per IP on unauthenticated routes) |
 | Request id | Every response carries `X-Request-Id`. Error bodies echo it as `request_id` |
 | Impersonation | A response to a request whose token carries `act` has `X-Impersonated-By: <ADMIN_USER_ID>` (D-11). Admin routes reject any principal with `act` (`403 IMPERSONATION_FORBIDDEN`) |
 | Forced password change | While `must_change_password=true`, every route except `POST /me/password`, `POST /auth/setup`, `POST /auth/logout`, `GET /me` returns `403 PASSWORD_CHANGE_REQUIRED` |
@@ -307,8 +307,8 @@ class VerifyEmailRequest(StrictRequest):
 
 ### [TASK-001] POST /auth/verify-email/resend (2026-12-14)
 
-**Auth:** Bearer. **Request:** none. **Response:** 202 `{"status": "accepted"}`. Supersedes the previous open `email_verify` token. Already verified: still `202`, nothing sent.
-**Status codes:** 202, 401, 429 (3/hour per user).
+**Auth:** Bearer. **Request:** none. **Response:** 202 `{"status": "accepted"}`. Supersedes the previous open `email_verify` token. Already verified: still `202`, nothing sent. Under forced password change this route returns `403 PASSWORD_CHANGE_REQUIRED` (it is not in the exempt list).
+**Status codes:** 202, 401, 403, 429 (3/hour per user).
 
 ### [TASK-001] POST /auth/setup (2026-12-14)
 
@@ -397,7 +397,7 @@ class UpdateMe(StrictRequest):
     timezone: Timezone | None = None
 ```
 
-Role, status and email are absent, so supplying them returns `422` (`extra="forbid"`). Fields omitted are unchanged; explicit `null` clears `phone` and `school` only.
+Role, status and email are absent, so supplying them returns `422` (`extra="forbid"`). Omitted fields are unchanged. Explicit `null` clears `phone` and `school`; `null` for `first_name`, `last_name` or `timezone` returns `422 VALIDATION_ERROR`. Implementation rule: distinguish omitted from `null` with `model_fields_set`, never `is None`. Test obligation: PATCH `{"phone": null}` clears it, PATCH `{}` changes nothing.
 **Response:** `200 MeResponse`. **Status codes:** 200, 401, 403 `PASSWORD_CHANGE_REQUIRED`, 422.
 
 ### [TASK-001] POST /me/password (2026-12-14)
@@ -961,7 +961,5 @@ Access token claims: `sub=target`, `act=admin`, `exp <= 60 min`, `jti`. The refr
 
 ## Open Items
 
-- `PATCH /me` explicit `null` semantics for `phone` and `school` (clear) needs a test: use `model_fields_set`, not `is None`.
-- Conv §5 and spec §9 error catalogue were not in the repo; codes above are derived from the requirements and must be reconciled with spec §9 in P0 (`core/errors.py`).
-- `POST /me/players/{id}/login` is listed in P4 by phase but the Players CRUD it depends on is P2; the plan may pull it into P2.
-- G-16 (cp314 wheels) remains a P0 item and is not an API concern.
+- Conv §5 and spec §9 were not available in the repository. `ErrorCode` in `src/core/errors.py` is the executable source of the catalogue above (39 codes). Reconcile with spec §9 when the source document is available.
+- `POST /me/players/{id}/login` is listed in P4 by phase, but the Players CRUD it depends on is P2. Kept in P4; revisit when planning P2.

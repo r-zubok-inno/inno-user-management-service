@@ -1,0 +1,37 @@
+from collections.abc import Mapping
+from typing import Any
+
+from arq.connections import RedisSettings
+
+from src.core.clock import SystemClock
+from src.core.config import get_settings
+from src.core.logging import configure_logging
+from src.db.session import create_engine, create_session_factory
+from src.integrations.console_email import ConsoleEmailSender
+from src.jobs.identity_jobs import send_password_reset, send_verification_email
+
+
+async def on_startup(ctx: dict[str, Any]) -> None:
+    settings = get_settings()
+    configure_logging()
+    engine = create_engine(settings.database_url)
+    ctx.update(
+        settings=settings,
+        clock=SystemClock(),
+        engine=engine,
+        session_factory=create_session_factory(engine),
+        email_sender=ConsoleEmailSender(settings),
+    )
+
+
+async def on_shutdown(ctx: Mapping[str, Any]) -> None:
+    await ctx["engine"].dispose()
+
+
+class WorkerSettings:
+    functions = [send_password_reset, send_verification_email]
+    on_startup = on_startup
+    on_shutdown = on_shutdown
+    redis_settings = RedisSettings.from_dsn(get_settings().redis_url)
+    max_tries = 5
+    keep_result = 0  # job results are not retained

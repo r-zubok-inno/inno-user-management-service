@@ -18,6 +18,7 @@ Identity, authentication, RBAC and trainer-tenancy service (Epic-01). It issues 
 - Append-only `audit_log` (no FKs, INSERT/SELECT grant only); impersonation audit is fail-closed
 - Jobs: ARQ behind the `JobQueue` Protocol, enqueued after commit with a deterministic job_id; outbox is the upgrade path
 - Refresh grace (5 s): encrypted successor kept on the consumed row in Postgres (not Redis)
+- Access JWT carries `fid` (refresh family id); principal cache is one Redis hash per user; email jobs get only the one-time-token row id, the raw token is AES-GCM encrypted on the row until sent (decision A2)
 - API: `/api/v1`, tenant only via JWT claim, refresh token in JSON body, one error envelope with `error_code` catalogue; `switch-context` returns a token pair; `POST /admin/users/{id}/resend-invite` closes the lost-job gap
 
 ## Tech Stack

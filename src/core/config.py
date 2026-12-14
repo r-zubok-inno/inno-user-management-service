@@ -1,0 +1,70 @@
+from datetime import timedelta
+from functools import lru_cache
+
+from pydantic import SecretStr, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_MIN_SECRET_LENGTH = 32
+_MIN_SALT_LENGTH = 16
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    environment: str = "local"
+    database_url: str
+    redis_url: str
+    frontend_base_url: str = "http://localhost:3000"
+    # Proxies whose X-Forwarded-For is trusted for the client IP (rate limits, ip_hash). Comma list
+    # of IPs/CIDRs. Never "*" in production: any caller could then spoof its IP.
+    forwarded_allow_ips: str = "127.0.0.1"
+
+    jwt_signing_key: SecretStr
+    jwt_kid: str = "k1"
+    hash_salt: SecretStr
+    # Encrypts the raw one-time token kept on one_time_tokens until the email is sent (decision A2).
+    delivery_encryption_key: SecretStr
+
+    access_ttl_seconds: int = 900
+    refresh_ttl_days: int = 30
+    refresh_grace_seconds: int = 5
+    password_reset_ttl_minutes: int = 60
+    email_verify_ttl_hours: int = 24
+    trainer_setup_ttl_hours: int = 24
+    principal_cache_ttl_seconds: int = 30
+
+    argon2_time_cost: int = 3
+    argon2_memory_cost_kib: int = 65536
+    argon2_parallelism: int = 4
+    hashing_concurrency: int = 4
+
+    @field_validator("jwt_signing_key", "delivery_encryption_key")
+    @classmethod
+    def _check_secret_length(cls, secret: SecretStr) -> SecretStr:
+        if len(secret.get_secret_value()) < _MIN_SECRET_LENGTH:
+            raise ValueError(f"must be at least {_MIN_SECRET_LENGTH} characters")
+        return secret
+
+    @field_validator("hash_salt")
+    @classmethod
+    def _check_salt(cls, secret: SecretStr) -> SecretStr:
+        if len(secret.get_secret_value()) < _MIN_SALT_LENGTH:
+            raise ValueError(f"must be at least {_MIN_SALT_LENGTH} characters")
+        return secret
+
+    @property
+    def access_ttl(self) -> timedelta:
+        return timedelta(seconds=self.access_ttl_seconds)
+
+    @property
+    def refresh_ttl(self) -> timedelta:
+        return timedelta(days=self.refresh_ttl_days)
+
+    @property
+    def docs_enabled(self) -> bool:
+        return self.environment != "production"
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

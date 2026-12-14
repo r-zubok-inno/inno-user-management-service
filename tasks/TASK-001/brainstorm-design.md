@@ -1,5 +1,7 @@
 # Epic-01 — User Management & Authentication: Design
 
+> Superseded where it conflicts with specs/architect-architecture.md (ADR changes: switch-context token pair, grace entry in Postgres).
+
 > Requirements: [requirements-analyst-requirements.md](requirements-analyst-requirements.md) (FR/NFR/BR/G-ids referenced below).
 > Conventions: `python-accelerator/Task/Epics/00_Backend_Conventions.md` (Conv §N). This design records **deltas and decisions** only and does not restate them.
 
@@ -16,7 +18,7 @@ This is a layered FastAPI service under `src/` (Python ≥ 3.14, uv). The decisi
 
 | # | Decision | Closes |
 |:---|:---|:---|
-| D-01 | Tenant context comes only from the JWT `trainer_id`. Players and coaches switch context with `POST /auth/switch-context`, which re-issues the access token after checking for an active link | G-01 |
+| D-01 | Tenant context comes only from the JWT `trainer_id`. Players and coaches switch context with `POST /auth/switch-context`, which re-issues the token pair (see ADR change in `specs/architect-architecture.md`) after checking for an active link | G-01 |
 | D-02 | One-time tokens (reset, verify, setup, email-change) live in a Postgres `one_time_tokens` table and are consumed with an atomic conditional UPDATE | G-03, G-07 |
 | D-03 | This epic creates a minimal `audit_log` table written through `AuditService`. Ownership moves to Epic-07 later | G-17 |
 | D-04 | Refresh tokens travel in the JSON body, not in cookies | G-14 |
@@ -105,7 +107,7 @@ The endpoints in spec §8 apply, with these changes and additions:
 - **ShareLink redemption:** `SELECT … FOR UPDATE` on the `share_links` row, then validate it, insert the graph, and run `UPDATE … SET use_count=use_count+1 WHERE … AND (max_uses IS NULL OR use_count<max_uses)` → event → commit → enqueue welcome and verification jobs. The lock makes concurrent redemptions of one link run one at a time.
 - **Refresh:** hash the token and `SELECT … FOR UPDATE`.
   - Expired or revoked: `401`.
-  - Consumed less than 5 s ago, with a grace entry in Redis: return that cached successor (D-09).
+  - Consumed less than 5 s ago, with a grace entry in Postgres (`refresh_tokens.grace_ciphertext`, ADR change): return that stored successor (D-09).
   - Consumed, otherwise: revoke the family, write an audit row and return `401 REFRESH_REUSE_DETECTED`.
   - Unused: stamp `consumed_at`, insert the successor, write the grace entry, return the pair.
 - **Impersonation:** start = check the target is not a super_admin, insert the session, issue an access token (`sub=target, act=admin, exp≤60m`) and a refresh token. Admin routes reject any principal that carries `act`. Exit, or the expiry cron, closes the session and marks the `jti` revoked; `deps` checks the session on every `act` request.
@@ -139,7 +141,7 @@ The endpoints in spec §8 apply, with these changes and additions:
 
 - **JWT:** signed with `JWT_SIGNING_KEY` from the environment (`pydantic-settings`); `algorithms` pinned on decode; `kid` header for key rotation; access TTL 15 min.
 - **Stored secrets:** refresh and one-time tokens are stored only as SHA-256 hashes and compared with `hmac.compare_digest`. Refresh tokens are 256-bit (`secrets.token_urlsafe(32)`).
-- **Refresh grace entry:** the successor is encrypted with AES-GCM under a key derived (HKDF) from the consumed token. The Redis TTL is 5 s, so Redis never holds a usable plaintext token.
+- **Refresh grace entry:** the successor is encrypted with AES-GCM under a key derived (HKDF) from the consumed token. The 5 s limit is enforced at decrypt time.
 - **Hashing input:** IP and user-agent are stored only as HMAC-SHA-256 with a salt from the environment.
 - **Login:** constant-time failure path; no enumeration on login, reset, or registration except the specified `ACCOUNT_EXISTS`.
 - **Logs:** structlog redacts `email, phone, password, token, birth_date, first_name, last_name`.
@@ -154,6 +156,6 @@ The endpoints in spec §8 apply, with these changes and additions:
 - Q-01.05 Verification gating. Assumed: it gates purchases and ShareLink redemption, not login.
 - Q-01.06 Coach notification on an override (Epic-02). Q-01.07 Refresh TTL; assumed 30 d.
 - FR-031 camp conversion: the Epic-08 payload shape is unknown; it stays behind the `CampSubmissionReader` stub in P4.
-- G-16: P0 must confirm cp314 wheels for `asyncpg`, `argon2-cffi`, `zxcvbn` (tested only to 3.13) and `arq`.
+- G-16 (resolved 2026-12-14, see requirements G-16): P0 must confirm cp314 wheels for `asyncpg`, `argon2-cffi`, `zxcvbn` (tested only to 3.13) and `arq`.
 - SVG sanitiser: `defusedxml` with a custom allowlist versus a dedicated library. To be settled in the plan.
 - What happens when a dependent turns 18 (conversion to an independent account) is post-MVP.
