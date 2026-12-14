@@ -7,12 +7,12 @@ from fastapi import APIRouter, Depends, Response
 from src.api.deps import (
     Principal,
     get_auth_service,
-    get_context_service,
     get_gated_principal,
     get_principal,
     get_profile_service,
     require_role,
 )
+from src.api.providers import get_context_service
 from src.api.v1.auth.schemas import to_user_brief
 from src.api.v1.common.responses import error_responses
 from src.api.v1.me.schemas import (

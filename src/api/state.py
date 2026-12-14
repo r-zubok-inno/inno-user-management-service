@@ -8,6 +8,7 @@ from src.core.config import Settings
 from src.core.ports import Clock, JobQueue, ObjectStorage, RsvpGateway
 from src.core.security import AccessTokenCodec, PasswordHasher
 from src.db.session import SessionFactory
+from src.services.factory import ServiceDeps
 
 
 @dataclass
@@ -22,3 +23,14 @@ class AppState:
     object_storage: ObjectStorage
     rsvp: RsvpGateway
     engine: AsyncEngine | None = None
+
+    def service_deps(self) -> ServiceDeps:
+        return ServiceDeps(
+            clock=self.clock,
+            settings=self.settings,
+            hasher=self.hasher,
+            codec=self.codec,
+            redis=self.redis,
+            storage=self.object_storage,
+            rsvp=self.rsvp,
+        )

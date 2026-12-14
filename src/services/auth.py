@@ -1,11 +1,11 @@
 from dataclasses import dataclass
 from datetime import timedelta
-from uuid import UUID, uuid7
+from uuid import UUID
 
 from src.core.config import Settings
 from src.core.context import RequestContext
 from src.core.errors import DomainError, ErrorCode
-from src.core.ports import Clock, JobName, JobQueue
+from src.core.ports import Clock, JobName
 from src.core.rate_limit import (
     LOGIN_PER_IDENTIFIER,
     LOGIN_PER_IP,
@@ -14,15 +14,10 @@ from src.core.rate_limit import (
     VERIFY_RESEND_PER_USER,
     RateLimiter,
 )
-from src.core.security import (
-    PasswordHasher,
-    encrypt_delivery,
-    generate_opaque_token,
-    hash_token,
-)
+from src.core.security import PasswordHasher, hash_token
 from src.db.session import UnitOfWork
 from src.models.enums import OneTimeTokenPurpose, UserStatus
-from src.models.identity import OneTimeToken, RefreshToken, User
+from src.models.identity import RefreshToken, User
 from src.repositories.one_time_tokens import OneTimeTokenRepository
 from src.repositories.refresh_tokens import RefreshTokenRepository
 from src.repositories.users import UserRepository
@@ -36,6 +31,7 @@ from src.services.sessions import (
     SessionService,
 )
 from src.services.tenancy import TenantContextService
+from src.services.token_issuer import OneTimeTokenIssuer
 
 
 @dataclass(frozen=True)
@@ -51,7 +47,7 @@ class AuthService:
         self,
         *,
         uow: UnitOfWork,
-        queue: JobQueue,
+        issuer: OneTimeTokenIssuer,
         users: UserRepository,
         refresh_tokens: RefreshTokenRepository,
         one_time_tokens: OneTimeTokenRepository,
@@ -65,7 +61,7 @@ class AuthService:
         settings: Settings,
     ) -> None:
         self._uow = uow
-        self._queue = queue
+        self._issuer = issuer
         self._users = users
         self._refresh_tokens = refresh_tokens
         self._otts = one_time_tokens
@@ -146,10 +142,10 @@ class AuthService:
             user = await self._users.find_by_email(email)
             if user is None or user.status is not UserStatus.ACTIVE:
                 return
-            await self._issue_token(
-                user,
+            await self._issuer.issue(
+                user.id,
                 OneTimeTokenPurpose.PASSWORD_RESET,
-                self._settings.password_reset_ttl_minutes * 60,
+                timedelta(minutes=self._settings.password_reset_ttl_minutes),
                 JobName.SEND_PASSWORD_RESET,
             )
 
@@ -189,10 +185,10 @@ class AuthService:
             user = await self._users.get_by_id(user_id)
             if user is None or user.is_email_verified:
                 return  # already verified: still 202, nothing sent
-            await self._issue_token(
-                user,
+            await self._issuer.issue(
+                user.id,
                 OneTimeTokenPurpose.EMAIL_VERIFY,
-                self._settings.email_verify_ttl_hours * 3600,
+                timedelta(hours=self._settings.email_verify_ttl_hours),
                 JobName.SEND_VERIFICATION_EMAIL,
             )
 
@@ -358,30 +354,6 @@ class AuthService:
             await self._hasher.dummy_verify(password)
             return False
         return await self._hasher.verify(user.password_hash, password)
-
-    async def _issue_token(
-        self, user: User, purpose: OneTimeTokenPurpose, ttl_seconds: int, job: JobName
-    ) -> None:
-        now = self._clock.now()
-        raw_token = generate_opaque_token()
-        ott_id = uuid7()
-        await self._otts.supersede_open(user.id, purpose, now)
-        self._otts.add(
-            OneTimeToken(
-                id=ott_id,
-                user_id=user.id,
-                purpose=purpose,
-                token_hash=hash_token(raw_token),
-                delivery_ciphertext=encrypt_delivery(
-                    self._settings.delivery_encryption_key.get_secret_value(),
-                    raw_token,
-                    row_id=ott_id,
-                ),
-                expires_at=now + timedelta(seconds=ttl_seconds),
-            )
-        )
-        # Decision A2: the job gets the row id only; the encrypted token stays on the row.
-        self._queue.enqueue_after_commit(job, job_id=f"{job.value}:{ott_id}", ott_id=str(ott_id))
 
 
 async def _allow_switch(_successor: RefreshToken) -> bool:
