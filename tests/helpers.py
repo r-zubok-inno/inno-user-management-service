@@ -1,5 +1,5 @@
 from collections.abc import Awaitable, Callable
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from secrets import token_urlsafe
 from uuid import UUID, uuid7
 
@@ -177,6 +177,10 @@ async def create_share_link(
     is_active: bool = True,
 ) -> ShareLink:
     coach_only = kind is ShareLinkKind.COACH_UNIQUE
+    if coach_only:
+        # ck_share_links_kind_shape: a coach link needs a target and an expiry.
+        target_email = target_email or "invitee@example.com"
+        expires_at = expires_at or datetime.now(UTC) + timedelta(days=7)
     link = ShareLink(
         id=uuid7(),
         code=token_urlsafe(16),

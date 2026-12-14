@@ -146,7 +146,7 @@ async def test__share_links__check_constraint_enforces_kind_shape(
     }
     async with migrated_engine.connect() as connection:
         transaction = await connection.begin()
-        params["uid"] = await _insert_user(connection, "t@example.com")
+        params["uid"] = await _insert_trainer(connection, "t@example.com")
         params["code"] = "c" * 22
         if valid:
             await connection.execute(_INSERT_LINK, params)
@@ -159,8 +159,8 @@ async def test__share_links__check_constraint_enforces_kind_shape(
 async def test__coach_profiles__one_active_row_per_user(migrated_engine: AsyncEngine) -> None:
     async with migrated_engine.connect() as connection:
         transaction = await connection.begin()
-        trainer_a = await _insert_user(connection, "ta@example.com")
-        trainer_b = await _insert_user(connection, "tb@example.com")
+        trainer_a = await _insert_trainer(connection, "ta@example.com", slug="ta")
+        trainer_b = await _insert_trainer(connection, "tb@example.com", slug="tb")
         coach = await _insert_user(connection, "coach@example.com")
         await connection.execute(
             _INSERT_COACH, {"coach": coach, "trainer": trainer_a, "active": False}
@@ -227,6 +227,111 @@ async def test__availability_windows__start_must_precede_end(migrated_engine: As
         with raises(IntegrityError):
             await connection.execute(_INSERT_WINDOW, row)
         await transaction.rollback()
+
+
+async def test__availability_windows__exclusion_constraint_exists_in_catalog(
+    migrated_engine: AsyncEngine,
+) -> None:
+    # compare_metadata does not reliably diff exclusion constraints, so pin it explicitly.
+    async with migrated_engine.connect() as connection:
+        row = await connection.execute(
+            text(
+                "SELECT contype::text FROM pg_constraint "
+                "WHERE conname = 'ex_availability_no_overlap' "
+                "AND conrelid = 'availability_windows'::regclass"
+            )
+        )
+        assert row.scalar_one() == "x"
+
+
+_INSERT_PLAYER_PROFILE = text(
+    "INSERT INTO player_profiles (id, owner_user_id, display_name, is_dependent) "
+    "VALUES (gen_random_uuid(), :owner, 'Alex', :dependent)"
+)
+_INSERT_TPL = text(
+    "INSERT INTO trainer_player_links (id, trainer_id, player_profile_id, source, linked_at, "
+    "status) VALUES (gen_random_uuid(), :trainer, :profile, 'parent', now(), 'active')"
+)
+
+
+@mark.parametrize("table", ["coach_profiles", "trainer_player_links", "share_links"])
+async def test__tenant_fk__rejects_user_without_trainer_profile(
+    migrated_engine: AsyncEngine, table: str
+) -> None:
+    async with migrated_engine.connect() as connection:
+        transaction = await connection.begin()
+        not_a_trainer = await _insert_user(connection, "plain@example.com")
+        other = await _insert_user(connection, "other@example.com")
+        with raises(IntegrityError, match="trainer_id"):
+            if table == "coach_profiles":
+                await connection.execute(
+                    _INSERT_COACH, {"coach": other, "trainer": not_a_trainer, "active": True}
+                )
+            elif table == "trainer_player_links":
+                profile = await _insert_player_profile(connection, other, dependent=False)
+                await connection.execute(
+                    _INSERT_TPL, {"trainer": not_a_trainer, "profile": profile}
+                )
+            else:
+                await connection.execute(
+                    _INSERT_LINK,
+                    {
+                        "code": "c" * 22,
+                        "uid": not_a_trainer,
+                        "kind": "player_static",
+                        "email": None,
+                        "expires": None,
+                        "max_uses": None,
+                    },
+                )
+        await transaction.rollback()
+
+
+async def test__player_profiles__second_own_profile_is_rejected(
+    migrated_engine: AsyncEngine,
+) -> None:
+    async with migrated_engine.connect() as connection:
+        transaction = await connection.begin()
+        owner = await _insert_user(connection, "owner@example.com")
+        await _insert_player_profile(connection, owner, dependent=False)
+        with raises(IntegrityError, match="uq_player_own_profile"):
+            await _insert_player_profile(connection, owner, dependent=False)
+        await transaction.rollback()
+
+
+async def test__player_profiles__own_profile_coexists_with_many_dependents(
+    migrated_engine: AsyncEngine,
+) -> None:
+    async with migrated_engine.connect() as connection:
+        transaction = await connection.begin()
+        owner = await _insert_user(connection, "parent@example.com")
+        await _insert_player_profile(connection, owner, dependent=False)
+        await _insert_player_profile(connection, owner, dependent=True)
+        await _insert_player_profile(connection, owner, dependent=True)
+        await transaction.rollback()
+
+
+async def _insert_player_profile(
+    connection: AsyncConnection, owner: UUID, *, dependent: bool
+) -> UUID:
+    result = await connection.execute(
+        text(f"{_INSERT_PLAYER_PROFILE.text} RETURNING id"),
+        {"owner": owner, "dependent": dependent},
+    )
+    profile_id: UUID = result.scalar_one()
+    return profile_id
+
+
+async def _insert_trainer(connection: AsyncConnection, email: str, *, slug: str = "acme") -> UUID:
+    user_id = await _insert_user(connection, email)
+    await connection.execute(
+        text(
+            "INSERT INTO trainer_profiles (user_id, business_name, slug) "
+            "VALUES (:uid, 'Acme', :slug)"
+        ),
+        {"uid": user_id, "slug": slug},
+    )
+    return user_id
 
 
 async def _insert_user(connection: AsyncConnection, email: str) -> UUID:

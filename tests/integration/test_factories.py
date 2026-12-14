@@ -2,7 +2,7 @@ from pytest import mark
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.security import PasswordHasher
-from src.models.enums import LinkStatus, Role
+from src.models.enums import LinkStatus, Role, ShareLinkKind
 from tests.fakes.clock import FrozenClock
 from tests.helpers import (
     create_coach,
@@ -32,3 +32,17 @@ async def test__factories__build_a_linked_graph(
         trainer.id,
     )
     assert share.trainer_id == trainer.id
+
+
+async def test__factories__coach_unique_share_link_defaults_satisfy_kind_shape(
+    db_session: AsyncSession, hasher: PasswordHasher
+) -> None:
+    trainer = await create_trainer(db_session, hasher)
+
+    share = await create_share_link(db_session, trainer, kind=ShareLinkKind.COACH_UNIQUE)
+
+    assert (share.max_uses, share.target_email is not None, share.expires_at is not None) == (
+        1,
+        True,
+        True,
+    )

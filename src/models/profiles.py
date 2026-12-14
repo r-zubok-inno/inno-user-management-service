@@ -37,6 +37,10 @@ def _user_fk() -> ForeignKey:
     return ForeignKey("users.id", ondelete="RESTRICT")
 
 
+def _trainer_fk() -> ForeignKey:
+    return ForeignKey("trainer_profiles.user_id", ondelete="RESTRICT")
+
+
 class TrainerProfile(TimestampMixin, Base):
     """The tenant root. Created by admin provisioning in P3; tests create it directly."""
 
@@ -62,7 +66,7 @@ class CoachProfile(TimestampMixin, Base):
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid7)
     user_id: Mapped[UUID] = mapped_column(_user_fk())
-    trainer_id: Mapped[UUID] = mapped_column(_user_fk())
+    trainer_id: Mapped[UUID] = mapped_column(_trainer_fk())
     bio: Mapped[str | None] = mapped_column(Text)
     credentials: Mapped[str | None] = mapped_column(Text)
     certifications: Mapped[list[dict[str, str | int | None]]] = mapped_column(
@@ -77,6 +81,13 @@ class PlayerProfile(TimestampMixin, Base):
     __tablename__ = "player_profiles"
     __table_args__ = (
         Index("ix_player_profiles_owner", "owner_user_id"),
+        # One own (non-dependent) profile per user: tenant-context lookup must be unambiguous.
+        Index(
+            "uq_player_own_profile",
+            "owner_user_id",
+            unique=True,
+            postgresql_where=text("NOT is_dependent"),
+        ),
         CheckConstraint("jersey_number IS NULL OR jersey_number BETWEEN 0 AND 99", name="jersey"),
     )
 
@@ -106,7 +117,7 @@ class TrainerPlayerLink(TimestampMixin, Base):
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid7)
-    trainer_id: Mapped[UUID] = mapped_column(_user_fk())
+    trainer_id: Mapped[UUID] = mapped_column(_trainer_fk())
     player_profile_id: Mapped[UUID] = mapped_column(
         ForeignKey("player_profiles.id", ondelete="RESTRICT")
     )
@@ -138,7 +149,7 @@ class ShareLink(TimestampMixin, Base):
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid7)
     code: Mapped[str] = mapped_column(String(32), unique=True)
-    trainer_id: Mapped[UUID] = mapped_column(_user_fk())
+    trainer_id: Mapped[UUID] = mapped_column(_trainer_fk())
     created_by: Mapped[UUID] = mapped_column(_user_fk())
     kind: Mapped[ShareLinkKind] = mapped_column(enum_column(ShareLinkKind, "kind"))
     target_email: Mapped[str | None] = mapped_column(CITEXT)

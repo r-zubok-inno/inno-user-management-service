@@ -37,6 +37,16 @@ def _user_fk(table: str, column: str) -> sa.ForeignKeyConstraint:
     )
 
 
+def _trainer_fk(table: str) -> sa.ForeignKeyConstraint:
+    # Tenant root: only users with a trainer profile may own tenant data.
+    return sa.ForeignKeyConstraint(
+        ["trainer_id"],
+        ["trainer_profiles.user_id"],
+        name=f"fk_{table}_trainer_id_trainer_profiles",
+        ondelete="RESTRICT",
+    )
+
+
 def _in_check(column: str, values: tuple[str, ...], table: str, name: str) -> sa.CheckConstraint:
     quoted = ",".join(f"'{value}'" for value in values)
     return sa.CheckConstraint(f"{column} IN ({quoted})", name=f"ck_{table}_{name}")
@@ -79,7 +89,7 @@ def upgrade() -> None:
         *_timestamps(),
         sa.PrimaryKeyConstraint("id", name="pk_coach_profiles"),
         _user_fk("coach_profiles", "user_id"),
-        _user_fk("coach_profiles", "trainer_id"),
+        _trainer_fk("coach_profiles"),
     )
     op.create_index(
         "uq_coach_one_active_trainer",
@@ -124,6 +134,13 @@ def upgrade() -> None:
         ),
     )
     op.create_index("ix_player_profiles_owner", "player_profiles", ["owner_user_id"])
+    op.create_index(
+        "uq_player_own_profile",
+        "player_profiles",
+        ["owner_user_id"],
+        unique=True,
+        postgresql_where=sa.text("NOT is_dependent"),
+    )
 
     op.create_table(
         "share_links",
@@ -139,7 +156,7 @@ def upgrade() -> None:
         sa.Column("is_active", sa.Boolean(), server_default=sa.text("true"), nullable=False),
         *_timestamps(),
         sa.PrimaryKeyConstraint("id", name="pk_share_links"),
-        _user_fk("share_links", "trainer_id"),
+        _trainer_fk("share_links"),
         _user_fk("share_links", "created_by"),
         sa.UniqueConstraint("code", name="uq_share_links_code"),
         _in_check("kind", ("player_static", "coach_unique"), "share_links", "kind"),
@@ -168,7 +185,7 @@ def upgrade() -> None:
         sa.Column("status", sa.String(32), nullable=False),
         *_timestamps(),
         sa.PrimaryKeyConstraint("id", name="pk_trainer_player_links"),
-        _user_fk("trainer_player_links", "trainer_id"),
+        _trainer_fk("trainer_player_links"),
         sa.ForeignKeyConstraint(
             ["player_profile_id"],
             ["player_profiles.id"],
