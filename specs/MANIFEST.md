@@ -1,0 +1,30 @@
+# Project: inno-user-management-service
+
+Identity, authentication, RBAC and trainer-tenancy service (Epic-01). It issues JWT/refresh tokens and owns the user/profile graph, ShareLink onboarding, availability, admin impersonation and GDPR erasure. Epics 02-08 use its `deps.py` for caller identity and tenant scope.
+
+## Specs Index
+
+| File | Purpose | Depends On | Last Updated |
+|------|---------|------------|--------------|
+| architect-architecture.md | System design, components, data flow | - | 2026-12-14 (TASK-001) |
+| api-designer-spec.md | Endpoints, schemas, authentication | architect-architecture | 2026-12-14 (TASK-001) |
+| docs-generator-implementation.md | Build process, deployment, tooling | - | - |
+
+## Key Decisions
+
+- Layered, layer-first `src/` (api -> services -> repositories -> models); services own transactions
+- Tenant = JWT `trainer_id` claim, also stored on the refresh row; switch-context rotates the pair; link validity is checked per request (30 s cache)
+- One-time tokens in Postgres `one_time_tokens`, consumed with an atomic conditional UPDATE; issuing a new one supersedes the previous one
+- Append-only `audit_log` (no FKs, INSERT/SELECT grant only); impersonation audit is fail-closed
+- Jobs: ARQ behind the `JobQueue` Protocol, enqueued after commit with a deterministic job_id; outbox is the upgrade path
+- Refresh grace (5 s): encrypted successor kept on the consumed row in Postgres (not Redis)
+- API: `/api/v1`, tenant only via JWT claim, refresh token in JSON body, one error envelope with `error_code` catalogue; `switch-context` returns a token pair; `POST /admin/users/{id}/resend-invite` closes the lost-job gap
+
+## Tech Stack
+
+Python >= 3.14, uv, FastAPI, SQLAlchemy 2 async + asyncpg, Alembic, PostgreSQL 16, Redis 7, ARQ, argon2-cffi, PyJWT, zxcvbn, cryptography (AES-GCM/HKDF), structlog, OpenTelemetry, pytest + testcontainers
+
+---
+
+*This manifest is updated automatically by architect, api-designer, and docs-generator skills.*
+*See `../spec-desc.md` for specification structure guidelines.*
