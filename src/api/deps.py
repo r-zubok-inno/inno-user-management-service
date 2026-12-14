@@ -14,6 +14,7 @@ from src.core.ports import JobQueue
 from src.core.rate_limit import DEFAULT_PER_IP, DEFAULT_PER_PRINCIPAL, RateLimiter
 from src.core.security import hmac_hash
 from src.models.enums import Role, UserStatus
+from src.repositories.tenancy import TenancyRepository
 from src.repositories.users import UserRepository
 from src.services.auth import AuthService
 from src.services.factory import build_auth_service, build_profile_service
@@ -192,7 +193,9 @@ async def _load_state(
             status=user.status,
             must_change_password=user.must_change_password,
             email_verified=user.is_email_verified,
-            context_valid=await TenantContextService().is_valid(user, trainer_id),
+            context_valid=await TenantContextService(TenancyRepository(session)).is_valid(
+                user, trainer_id
+            ),
         )
     await cache.set(user_id, trainer_id, loaded, generation=generation)
     return loaded

@@ -11,6 +11,7 @@ from src.db.session import UnitOfWork
 from src.repositories.audit import AuditRepository
 from src.repositories.one_time_tokens import OneTimeTokenRepository
 from src.repositories.refresh_tokens import RefreshTokenRepository
+from src.repositories.tenancy import TenancyRepository
 from src.repositories.users import UserRepository
 from src.services.audit import AuditService
 from src.services.auth import AuthService
@@ -49,7 +50,7 @@ def build_auth_service(
         one_time_tokens=OneTimeTokenRepository(session),
         audit=audit,
         sessions=sessions,
-        tenancy=TenantContextService(),
+        tenancy=TenantContextService(TenancyRepository(session)),
         hasher=hasher,
         limiter=RateLimiter(redis, clock),
         principal_cache=PrincipalCache(redis, ttl_seconds=settings.principal_cache_ttl_seconds),
