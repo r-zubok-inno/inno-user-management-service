@@ -38,6 +38,12 @@ Accept the gap for MVP. Bound it to the access TTL (15 min) and keep the other s
 - Deactivation and erasure rely on the principal cache for tenant access (30 s), but the family revocation itself
   does not cut access tokens.
 
+- A tenant switch (`POST /auth/switch-context`) rotates the refresh token but does not invalidate the access token
+  issued before it. The previous access token keeps its old `trainer_id` claim until expiry (15 min), and stays valid
+  for that tenant while the link exists, because `get_principal` re-checks the link per request. Intentional under
+  stateless access tokens. A client must discard the old access token after a switch. If the link is removed, the
+  30 s principal cache bound applies. The switch is audited as `auth.context_switched` (`from`, `to`).
+
 ### Neutral
 - The bound is a configuration value (`access_ttl_seconds`). Reducing it shrinks the window at the cost of more refreshes.
 

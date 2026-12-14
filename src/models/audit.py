@@ -26,7 +26,7 @@ class AuditLog(Base):
     action: Mapped[str] = mapped_column(String(64))
     target_type: Mapped[str] = mapped_column(String(64))
     target_id: Mapped[UUID | None]
-    metadata_: Mapped[dict[str, str] | None] = mapped_column("metadata", JSONB)
+    metadata_: Mapped[dict[str, str | None] | None] = mapped_column("metadata", JSONB)
     request_id: Mapped[str | None] = mapped_column(String(64))
     ip_hash: Mapped[str | None] = mapped_column(String(64))
     occurred_at: Mapped[datetime] = mapped_column(

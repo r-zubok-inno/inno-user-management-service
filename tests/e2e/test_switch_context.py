@@ -2,9 +2,11 @@ from http import HTTPStatus
 
 from httpx import AsyncClient
 from pytest import mark
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.security import AccessTokenCodec, PasswordHasher
+from src.models.audit import AuditLog
 from src.models.enums import LinkStatus, Role
 from src.models.identity import User
 from tests.e2e.conftest import bearer, login
@@ -165,3 +167,42 @@ async def test__switch_context__coach_can_switch_to_own_trainer(
 
     assert response.status_code == HTTPStatus.OK
     assert coach.role is Role.COACH
+
+
+async def test__switch_context__audits_once_even_when_retried_within_grace(
+    client: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher, clock: FrozenClock
+) -> None:
+    first, second = await _player_with_two_trainers(db_session, hasher, clock)
+    tokens = await login(client, "p@example.com")
+    payload = {"trainer_id": str(first.id), "refresh_token": tokens["refresh_token"]}
+
+    first_response = await client.post(
+        _SWITCH, json=payload, headers=bearer(tokens["access_token"])
+    )
+    retry_response = await client.post(
+        _SWITCH, json=payload, headers=bearer(tokens["access_token"])
+    )
+
+    assert first_response.status_code == HTTPStatus.OK
+    assert retry_response.status_code == HTTPStatus.OK
+    assert retry_response.json()["refresh_token"] == first_response.json()["refresh_token"]
+    rows = (
+        await db_session.scalars(select(AuditLog).where(AuditLog.action == "auth.context_switched"))
+    ).all()
+    assert [row.metadata_ for row in rows] == [{"from": str(second.id), "to": str(first.id)}]
+
+
+async def test__switch_context__does_not_audit_switch_to_current_tenant(
+    client: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher, clock: FrozenClock
+) -> None:
+    _, current = await _player_with_two_trainers(db_session, hasher, clock)
+    tokens = await login(client, "p@example.com")
+    payload = {"trainer_id": str(current.id), "refresh_token": tokens["refresh_token"]}
+
+    response = await client.post(_SWITCH, json=payload, headers=bearer(tokens["access_token"]))
+
+    rows = (
+        await db_session.scalars(select(AuditLog).where(AuditLog.action == "auth.context_switched"))
+    ).all()
+    assert response.status_code == HTTPStatus.OK
+    assert rows == []

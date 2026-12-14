@@ -25,7 +25,7 @@ class TenancyRepository:
                 TrainerPlayerLink.status == LinkStatus.ACTIVE,
                 PlayerProfile.is_active.is_(True),
                 User.status == UserStatus.ACTIVE,
-                own_profile_clause(user_id),
+                _own_profile_clause(user_id),
             )
             .group_by(TrainerPlayerLink.trainer_id)
             .order_by(func.max(TrainerPlayerLink.linked_at).desc())
@@ -45,7 +45,7 @@ class TenancyRepository:
         return result.scalar_one_or_none()
 
 
-def own_profile_clause(user_id: UUID) -> ColumnElement[bool]:
+def _own_profile_clause(user_id: UUID) -> ColumnElement[bool]:
     """Decision P2-D11: the adult's own profile, or the profile a child logs in as."""
     return or_(
         and_(PlayerProfile.owner_user_id == user_id, PlayerProfile.is_dependent.is_(False)),

@@ -21,7 +21,7 @@ class AuditService:
         actor_user_id: UUID | None,
         target_type: str,
         target_id: UUID | None,
-        metadata: Mapping[str, str] | None = None,
+        metadata: Mapping[str, str | None] | None = None,
         act_user_id: UUID | None = None,
         ctx: RequestContext | None = None,
     ) -> None:

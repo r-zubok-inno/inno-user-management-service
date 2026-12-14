@@ -28,7 +28,13 @@ from src.repositories.refresh_tokens import RefreshTokenRepository
 from src.repositories.users import UserRepository
 from src.services.audit import AuditService
 from src.services.principal_cache import PrincipalCache
-from src.services.sessions import IssuedTokens, RotationInvalid, RotationReuse, SessionService
+from src.services.sessions import (
+    IssuedTokens,
+    Rotated,
+    RotationInvalid,
+    RotationReuse,
+    SessionService,
+)
 from src.services.tenancy import TenantContextService
 
 
@@ -255,17 +261,29 @@ class AuthService:
         if not await self._tenancy.is_valid(user, trainer_id):
             return DomainError(ErrorCode.CONTEXT_NOT_LINKED, "No active link to this trainer.")
 
-        async def may_switch(_: RefreshToken) -> bool:
-            return await self._tenancy.is_valid(user, trainer_id)  # re-checked on a grace replay
-
+        # The link was validated above, in this same transaction, so the guard has nothing to add.
         outcome = await self._sessions.rotate(
-            presented, ctx=ctx, guard=may_switch, family_id=family_id, switch_to=trainer_id
+            presented, ctx=ctx, guard=_allow_switch, family_id=family_id, switch_to=trainer_id
         )
         if isinstance(outcome, RotationReuse):
             return DomainError(ErrorCode.REFRESH_REUSE_DETECTED, "Session revoked. Sign in again.")
         # A replay that holds a different tenant is a different request, not a retry.
         if isinstance(outcome, RotationInvalid) or outcome.trainer_id != trainer_id:
             return DomainError(ErrorCode.REFRESH_INVALID, "Invalid refresh token.")
+        # A replay is a retry, and a switch to the tenant already in use changes nothing: no audit.
+        if isinstance(outcome, Rotated) and outcome.previous_trainer_id != trainer_id:
+            previous = outcome.previous_trainer_id
+            self._audit.record(
+                "auth.context_switched",
+                actor_user_id=user.id,
+                target_type="refresh_family",
+                target_id=outcome.family_id,
+                metadata={
+                    "from": str(previous) if previous is not None else None,
+                    "to": str(outcome.trainer_id),
+                },
+                ctx=ctx,
+            )
         return self._sessions.access_for(
             user,
             family_id=outcome.family_id,
@@ -364,6 +382,11 @@ class AuthService:
         )
         # Decision A2: the job gets the row id only; the encrypted token stays on the row.
         self._queue.enqueue_after_commit(job, job_id=f"{job.value}:{ott_id}", ott_id=str(ott_id))
+
+
+async def _allow_switch(_successor: RefreshToken) -> bool:
+    """Guard for a switch; receives the successor on a grace replay. Link already validated."""
+    return True
 
 
 def _token_invalid() -> DomainError:

@@ -33,6 +33,7 @@ class Rotated:
     family_id: UUID
     trainer_id: UUID | None
     refresh_token: str
+    previous_trainer_id: UUID | None
 
 
 @dataclass(frozen=True)
@@ -126,7 +127,13 @@ class SessionService:
         row.consumed_at = now
         row.successor_id = successor_id
         row.grace_ciphertext = encrypt_grace(presented, successor_plaintext)
-        return Rotated(row.user_id, row.family_id, trainer_id, successor_plaintext)
+        return Rotated(
+            user_id=row.user_id,
+            family_id=row.family_id,
+            trainer_id=trainer_id,
+            refresh_token=successor_plaintext,
+            previous_trainer_id=row.trainer_id,
+        )
 
     async def revoke_family(self, family_id: UUID) -> None:
         await self._tokens.revoke_family(family_id, self._clock.now())
