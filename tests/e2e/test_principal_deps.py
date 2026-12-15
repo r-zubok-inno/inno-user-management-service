@@ -1,7 +1,7 @@
 from datetime import timedelta
 from http import HTTPStatus
 from typing import Annotated
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid7
 
 from fastapi import APIRouter, Depends, FastAPI
 from httpx import ASGITransport, AsyncClient
@@ -18,7 +18,9 @@ from src.api.deps import (
     require_super_admin_scope,
     require_tenant_scope,
 )
+from src.api.errors import register_exception_handlers
 from src.api.state import AppState
+from src.core.errors import ErrorCode
 from src.core.security import AccessTokenCodec, PasswordHasher
 from src.main import create_app
 from src.models.enums import Role, UserStatus
@@ -224,3 +226,28 @@ async def test__principal__default_rate_limit_is_300_per_minute(
 
     assert statuses[:300] == [HTTPStatus.OK] * 300
     assert statuses[300] == HTTPStatus.TOO_MANY_REQUESTS
+
+
+async def test__require_role__super_admin_is_not_a_player_bypass() -> None:
+    app = FastAPI()
+    register_exception_handlers(app)
+
+    @app.get("/probe", dependencies=[Depends(require_role(Role.PLAYER))])
+    async def probe_route() -> dict[str, str]:
+        return {"ok": "true"}
+
+    app.dependency_overrides[get_gated_principal] = lambda: Principal(
+        user_id=uuid7(),
+        role=Role.SUPER_ADMIN,
+        trainer_id=None,
+        family_id=uuid7(),
+        act=None,
+        must_change_password=False,
+        email_verified=True,
+        context_valid=True,
+    )
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+        response = await http.get("/probe")
+
+    assert response.status_code == HTTPStatus.FORBIDDEN
+    assert response.json()["error_code"] == ErrorCode.FORBIDDEN

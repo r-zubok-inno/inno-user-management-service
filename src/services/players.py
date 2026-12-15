@@ -1,4 +1,3 @@
-from asyncio import timeout
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -12,10 +11,10 @@ from src.models.enums import Gender, LinkSource, LinkStatus
 from src.models.profiles import PlayerProfile, TrainerPlayerLink
 from src.repositories.players import LinkRow, PlayerRepository
 from src.repositories.tenancy import TenancyRepository
+from src.services.commitments import CommitmentGuard
 from src.services.principal_cache import PrincipalCache
 
 MIN_AGE = 1
-_RSVP_TIMEOUT_SECONDS = 3.0
 _DELETE_ATTEMPTS = 3
 MAX_AGE = 18
 _EDITABLE = frozenset(
@@ -72,7 +71,7 @@ class PlayerService:
         self._uow = uow
         self._players = players
         self._tenancy = tenancy
-        self._rsvp = rsvp
+        self._commitments = CommitmentGuard(rsvp)
         self._cache = principal_cache
         self._clock = clock
 
@@ -167,7 +166,7 @@ class PlayerService:
                 await self.forbid_child(owner_id)
                 profile = await self._owned(owner_id, player_id)
                 checked = {link.trainer_id for link in await self._players.active_links(profile.id)}
-            await self._ensure_no_commitments(player_id, sorted(checked))
+            await self._commitments.ensure_none(player_id, sorted(checked))
             async with self._uow.begin():
                 profile = await self._owned(owner_id, player_id, for_update=True)
                 links = await self._players.active_links(profile.id, for_update=True)
@@ -200,19 +199,6 @@ class PlayerService:
     async def _view(self, profile: PlayerProfile) -> PlayerView:
         links = await self._players.links_for([profile.id])
         return PlayerView(profile, links.get(profile.id, []))
-
-    async def _ensure_no_commitments(self, player_id: UUID, trainer_ids: Sequence[UUID]) -> None:
-        if not trainer_ids:
-            return
-        try:
-            async with timeout(_RSVP_TIMEOUT_SECONDS):
-                blocked = await self._rsvp.has_future_paid_commitments(
-                    player_profile_id=player_id, trainer_ids=trainer_ids
-                )
-        except TimeoutError as exc:
-            raise DomainError(ErrorCode.NOT_AVAILABLE, "Booking service did not respond.") from exc
-        if blocked:
-            raise DomainError(ErrorCode.ACTIVE_COMMITMENTS, "A paid booking blocks this change.")
 
     async def _ensure_not_duplicate(
         self, owner_id: UUID, display_name: str, birth_date: date, player_id: UUID

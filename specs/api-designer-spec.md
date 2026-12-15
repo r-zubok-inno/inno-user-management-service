@@ -84,8 +84,10 @@ Token failures (`401`) never say which check failed, except the specified codes.
 | `WRONG_LINK_KIND` | 409 | coach_unique used by a non-coach |
 | `COACH_ALREADY_ASSIGNED` | 409 | coach active under another trainer |
 | `DUPLICATE_PLAYER` | 409 | same name + birth date under the same owner |
-| `ACTIVE_COMMITMENTS` | 409 | remove child-trainer link with a future paid RSVP |
-| `APPROVAL_NOT_PENDING` | 409 | approve/deny a non-pending approval |
+| `ACTIVE_COMMITMENTS` | 409 | end a trainer-player link (parent `DELETE /me/players/{id}/trainers/{trainer_id}` or trainer `DELETE /trainer/players/{player_id}`) with a future paid RSVP; `details` = count only (TASK-002 OI-02.1) |
+| `APPROVAL_NOT_PENDING` | 409 | approve/deny a non-pending approval, including one past `expires_at` (lazily flipped to `expired` and committed; TASK-002 R-03) |
+| `TENANT_NOT_EMPTY` | 409 | erase a trainer who still has active player links, active coaches or redeemable share links; `details` = counts only (TASK-002 R-02) |
+| `TARGET_NOT_ACTIVE` | 409 | impersonate a target whose status is `pending`, `inactive` or `deleted` (TASK-002 R-04) |
 | `USERNAME_TAKEN` | 409 | child login username |
 | `USER_ERASED` | 409 | reactivate a deleted user |
 | `ALREADY_ERASED` | 409 | second erasure |
@@ -538,7 +540,7 @@ class UpdateCoachProfile(StrictRequest):
 
 ### [TASK-001] GET/POST /me/players, GET/PATCH/DELETE /me/players/{player_id} (2026-12-14)
 
-**Roles:** player (parent). Child login users get `403 CHILD_FORBIDDEN` on create/delete. A profile the caller does not own returns `404`. **FR:** FR-032, FR-033.
+**Roles:** player (parent). A direct super_admin token gets `403 FORBIDDEN` (no bypass; admin acts only through impersonation, TASK-002 R-01). Child login users get `403 CHILD_FORBIDDEN` on create/delete. A profile the caller does not own returns `404`. **FR:** FR-032, FR-033.
 
 ```python
 class Gender(StrEnum):
@@ -630,7 +632,7 @@ class CreateChildLogin(StrictRequest):
 ```
 
 **Response:** `201 ChildLoginResponse {player_profile_id: UUID, user_id: UUID, username: str}`. The child logs in through `POST /auth/login` with `identifier=username`; the child token carries only trainers linked to that profile.
-**Status codes:** 201; 403 `CHILD_FORBIDDEN`; 404; 409 `USERNAME_TAKEN`, `EMAIL_TAKEN`; 422.
+**Status codes:** 201; 403 `CHILD_FORBIDDEN`, `FORBIDDEN` (direct super_admin token, TASK-002 R-01); 404; 409 `USERNAME_TAKEN`, `EMAIL_TAKEN`; 422.
 
 ### [TASK-001] GET /me/approvals, POST /me/approvals/{approval_id}/approve|deny (2026-12-14)
 
@@ -663,7 +665,8 @@ class DenyApprovalRequest(StrictRequest):
 ```
 
 `GET`: query `status` (default `pending`), `cursor`, `limit`; `CursorPage[ApprovalResponse]`. `approve` has no body; calls the owning service (Epic-02/05 Protocol) in the same transaction; 10 parallel calls yield one effect.
-**Status codes:** GET 200. POST 200 `ApprovalResponse`; 400/422 missing `Idempotency-Key`; 404 (other parent's row); 409 `APPROVAL_NOT_PENDING`; 502 `NOT_AVAILABLE`.
+**Status codes:** GET 200. POST 200 `ApprovalResponse`; 400/422 missing `Idempotency-Key`; 403 `FORBIDDEN` (direct super_admin token, TASK-002 R-01); 404 (other parent's row); 409 `APPROVAL_NOT_PENDING` (also past `expires_at`, TASK-002 R-03); 502 `NOT_AVAILABLE`.
+`GET` with `status=pending` excludes rows past `expires_at`; `status=expired` includes them (TASK-002 R-03, see `architect-architecture.md`).
 
 ---
 
@@ -720,6 +723,47 @@ class CoachSummary(BaseModel):
 
 `GET /trainer/coaches`: query `is_active`, `cursor`, `limit`; `CursorPage[CoachSummary]`. `GET …/availability`: `AvailabilityResponse`. `POST …/deactivate`: sets `coach_profiles.is_active=false`, writes audit `coach.deactivated` in the same transaction, invalidates the coach's `principal:{user_id}:{trainer_id}` cache after commit (stale tenant access bounded to 30 s even without invalidation); returns `200 CoachSummary`.
 **Status codes:** 200; 404 (coach of another tenant); 409 `INVALID_STATE_TRANSITION` (already inactive).
+
+### [TASK-002] DELETE /trainer/players/{player_id} (2026-12-15)
+
+**Roles:** trainer (tenant from token; usable by a super_admin only through an impersonated trainer token, so every call is audited, TASK-002 R-01/R-04). **FR:** FR-034, FR-024 (resolves OI-02.1, the missing trainer-side link-end action needed by the R-02 erasure runbook). **Domain:** Trainer.
+
+No request body. `player_id` is the `player_profiles.id`, the same identifier as in `GET /trainer/players/{player_id}/availability`.
+
+**Behaviour (one service call, `TrainerPlayersService.end_link`):**
+1. Look up the link `(trainer_id = token.trainer_id, player_profile_id = player_id)`. No row means `404 NOT_FOUND`. A profile linked only to another tenant is indistinguishable from a missing one (FR-012).
+2. Link already `inactive`: return `204` with no write (idempotent, same as `DELETE /trainer/share-links/{link_id}`).
+3. Commitment check outside the locking transaction through the Epic-02 gateway Protocol, the same port and rule as the parent unlink (TASK-001 P2). A future paid RSVP of this player with this tenant returns `409 ACTIVE_COMMITMENTS`. A gateway failure returns `502 NOT_AVAILABLE`.
+4. In one transaction: set `status = inactive`, write audit `trainer_link.ended` with `actor_role = trainer` and `metadata.initiator = "trainer"` (`act` is recorded when impersonated). Other trainers' links of the same profile are untouched.
+5. After commit: invalidate `principal:{user_id}:{trainer_id}` for the parent and the child login user, if any. Staleness is bounded by the 30 s cache even without invalidation.
+
+Ending the link does not delete data and does not cancel anything itself. The player's account, profile and other links stay intact. Re-linking is a new redemption or a parent `POST /me/players/{player_id}/trainers`.
+
+**Response:** `204`, no body.
+**Status codes:** 204; 401; 403 `FORBIDDEN` (non-trainer role); 404 `NOT_FOUND`; 409 `ACTIVE_COMMITMENTS`; 502 `NOT_AVAILABLE`.
+
+```python
+@router.delete(
+    "/players/{player_id}",
+    status_code=204,
+    summary="End the trainer's link with a player",
+    responses={
+        404: {"model": ErrorResponse, "description": "No link in this tenant"},
+        409: {"model": ErrorResponse, "description": "ACTIVE_COMMITMENTS"},
+        502: {"model": ErrorResponse, "description": "NOT_AVAILABLE"},
+    },
+    dependencies=[Depends(require_role(Role.TRAINER))],
+)
+async def end_player_link(
+    player_id: UUID,
+    principal: Principal = Depends(get_tenant_principal),
+    controller: TrainerPlayersController = Depends(get_trainer_players_controller),
+) -> Response:
+    await controller.end_link(principal=principal, player_profile_id=player_id)
+    return Response(status_code=204)
+```
+
+**Erasure runbook (R-02) with this endpoint:** impersonate the trainer, revoke share links, deactivate coaches, end every player link with this endpoint, exit impersonation, deactivate the trainer, erase. The occupancy counts in `TENANT_NOT_EMPTY.details` show what is left. Links blocked by `ACTIVE_COMMITMENTS` stay a manual case (see Open Items).
 
 ### [TASK-001] GET/PATCH /trainer/branding, POST /trainer/branding/logo/upload-url, POST /trainer/branding/logo/confirm (2026-12-14)
 
@@ -903,7 +947,7 @@ class ErasureResponse(BaseModel):
 ```
 
 One transaction: anonymise user, profile, owned dependents and child login users; clear `one_time_tokens.payload`; revoke families; insert `user_erasures` (hashed email); audit. No `DELETE FROM users`. Response never contains the original email.
-**Status codes:** 200; 404; 409 `ALREADY_ERASED`; 403 (target is super_admin or self).
+**Status codes:** 200; 404; 409 `ALREADY_ERASED`; 403 (target is super_admin or self); 409 `TENANT_NOT_EMPTY` (trainer targets only, TASK-002 R-02).
 
 ### [TASK-001] POST /admin/users/{user_id}/impersonate (2026-12-14)
 
@@ -920,7 +964,7 @@ class ImpersonationResponse(TokenPair):
 ```
 
 Access token claims: `sub=target`, `act=admin`, `exp <= 60 min`, `jti`. The refresh row stores the target's default `trainer_id`. Requests made with this token: audit row inserted **before** the handler in its own transaction; a write failure returns `503 AUDIT_UNAVAILABLE` and the handler does not run; response header `X-Impersonated-By`.
-**Status codes:** 200; 403 `CANNOT_IMPERSONATE_ADMIN`, `IMPERSONATION_FORBIDDEN` (admin is already impersonating); 404; 409 `INVALID_STATE_TRANSITION` (target inactive/deleted).
+**Status codes:** 200; 403 `CANNOT_IMPERSONATE_ADMIN`, `IMPERSONATION_FORBIDDEN` (admin is already impersonating); 404; 409 `TARGET_NOT_ACTIVE` (target pending/inactive/deleted; replaces `INVALID_STATE_TRANSITION`, TASK-002 R-04).
 
 ---
 
@@ -951,6 +995,7 @@ Access token claims: `sub=target`, `act=admin`, `exp <= 60 min`, `jti`. The refr
 | P2 | GET, POST, DELETE | `/trainer/share-links[/{link_id}]` | trainer |
 | P2 | GET | `/trainer/players/{player_id}/availability`, `/trainer/coaches`, `/trainer/coaches/{coach_id}/availability` | trainer |
 | P2 | POST | `/trainer/coaches/{coach_id}/deactivate` | trainer |
+| P3 | DELETE | `/trainer/players/{player_id}` (TASK-002) | trainer |
 | P2 | GET | `/public/share-links/{code}`, `/public/coaches/{coach_id}` | public |
 | P3 | GET | `/admin/users`, `/admin/users/{user_id}` | super_admin |
 | P3 | POST | `/admin/users/trainers`, `/admin/users/{user_id}/resend-invite`, `/deactivate`, `/reactivate`, `/impersonate` | super_admin |
@@ -963,5 +1008,6 @@ Access token claims: `sub=target`, `act=admin`, `exp <= 60 min`, `jti`. The refr
 
 ## Open Items
 
-- Conv §5 and spec §9 were not available in the repository. `ErrorCode` in `src/core/errors.py` is the executable source of the catalogue above (39 codes). Reconcile with spec §9 when the source document is available.
+- Conv §5 and spec §9 were not available in the repository. `ErrorCode` in `src/core/errors.py` is the executable source of the catalogue above (39 codes; 41 after TASK-002 adds `TENANT_NOT_EMPTY` and `TARGET_NOT_ACTIVE`; `DELETE /trainer/players/{player_id}` adds no code). Reconcile with spec §9 when the source document is available.
 - `POST /me/players/{id}/login` is listed in P4 by phase, but the Players CRUD it depends on is P2. Kept in P4; revisit when planning P2.
+- OI-02.2 (TASK-002): a trainer link blocked by `ACTIVE_COMMITMENTS` cannot be ended by the trainer, so erasure of that trainer stays blocked until the commitment passes or Epic-02 cancels it. Needs a policy from Epic-02 (cancel-and-refund path or a grace period). Not solved by this API.
