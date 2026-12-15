@@ -12,6 +12,7 @@ from testcontainers.community.postgres import PostgresContainer
 from src.core.config import Settings
 from src.core.security import AccessTokenCodec, PasswordHasher
 from src.db.session import SessionFactory
+from src.services.factory import ServiceBuilder, ServiceDeps
 from tests.fakes.clock import FrozenClock
 from tests.fakes.queue import InMemoryJobQueue
 from tests.fakes.rsvp import FakeRsvpGateway
@@ -83,6 +84,34 @@ def object_storage(clock: FrozenClock) -> InMemoryObjectStorage:
 @fixture
 def rsvp() -> FakeRsvpGateway:
     return FakeRsvpGateway()
+
+
+@fixture
+def service_deps(
+    settings: Settings,
+    clock: FrozenClock,
+    hasher: PasswordHasher,
+    codec: AccessTokenCodec,
+    redis: FakeAsyncRedis,
+    object_storage: InMemoryObjectStorage,
+    rsvp: FakeRsvpGateway,
+) -> ServiceDeps:
+    return ServiceDeps(
+        clock=clock,
+        settings=settings,
+        hasher=hasher,
+        codec=codec,
+        redis=redis,
+        storage=object_storage,
+        rsvp=rsvp,
+    )
+
+
+@fixture
+def builder(
+    db_session: AsyncSession, job_queue: InMemoryJobQueue, service_deps: ServiceDeps
+) -> ServiceBuilder:
+    return ServiceBuilder(session=db_session, queue=job_queue, deps=service_deps)
 
 
 @fixture(scope="session")

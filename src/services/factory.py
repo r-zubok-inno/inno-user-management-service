@@ -11,12 +11,14 @@ from src.core.security import AccessTokenCodec, PasswordHasher
 from src.db.session import UnitOfWork
 from src.repositories.audit import AuditRepository
 from src.repositories.one_time_tokens import OneTimeTokenRepository
+from src.repositories.players import PlayerRepository
 from src.repositories.refresh_tokens import RefreshTokenRepository
 from src.repositories.tenancy import TenancyRepository
 from src.repositories.users import UserRepository
 from src.services.audit import AuditService
 from src.services.auth import AuthService
 from src.services.contexts import ContextService
+from src.services.players import PlayerService
 from src.services.principal_cache import PrincipalCache
 from src.services.profile import ProfileService
 from src.services.sessions import SessionService
@@ -79,6 +81,16 @@ class ServiceBuilder:
             uow=self._uow(),
             tenancy=TenancyRepository(self._session),
             storage=self._deps.storage,
+        )
+
+    def players(self) -> PlayerService:
+        return PlayerService(
+            uow=self._uow(),
+            players=PlayerRepository(self._session),
+            tenancy=TenancyRepository(self._session),
+            rsvp=self._deps.rsvp,
+            principal_cache=self._cache(),
+            clock=self._deps.clock,
         )
 
     def _uow(self) -> UnitOfWork:
