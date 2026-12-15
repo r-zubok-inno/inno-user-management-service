@@ -73,18 +73,25 @@ class PlayerRepository:
         )
         return result.scalar_one_or_none()
 
-    async def has_duplicate(self, owner_id: UUID, display_name: str, birth_date: date) -> bool:
-        result = await self._session.execute(
-            select(
-                exists().where(
-                    PlayerProfile.owner_user_id == owner_id,
-                    PlayerProfile.is_active.is_(True),
-                    PlayerProfile.is_dependent.is_(True),
-                    PlayerProfile.birth_date == birth_date,
-                    func.lower(PlayerProfile.display_name) == display_name.lower(),
-                )
-            )
-        )
+    async def has_duplicate(
+        self,
+        owner_id: UUID,
+        display_name: str,
+        birth_date: date,
+        *,
+        exclude_player_id: UUID | None = None,
+    ) -> bool:
+        conditions = [
+            PlayerProfile.owner_user_id == owner_id,
+            PlayerProfile.is_active.is_(True),
+            PlayerProfile.is_dependent.is_(True),
+            PlayerProfile.birth_date == birth_date,
+            # Fold case in Postgres on both sides so Python and SQL rules cannot disagree.
+            func.lower(PlayerProfile.display_name) == func.lower(display_name),
+        ]
+        if exclude_player_id is not None:
+            conditions.append(PlayerProfile.id != exclude_player_id)
+        result = await self._session.execute(select(exists().where(*conditions)))
         return bool(result.scalar_one())
 
     async def list_owned_dependents(self, owner_id: UUID, page: PageRequest) -> list[PlayerProfile]:
@@ -132,14 +139,18 @@ class PlayerRepository:
             statement = statement.with_for_update().execution_options(populate_existing=True)
         return (await self._session.execute(statement)).scalar_one_or_none()
 
-    async def active_links(self, player_id: UUID) -> list[TrainerPlayerLink]:
-        result = await self._session.execute(
+    async def active_links(
+        self, player_id: UUID, *, for_update: bool = False
+    ) -> list[TrainerPlayerLink]:
+        statement = (
             select(TrainerPlayerLink)
             .where(
                 TrainerPlayerLink.player_profile_id == player_id,
                 TrainerPlayerLink.status == LinkStatus.ACTIVE,
             )
-            .with_for_update()
             .execution_options(populate_existing=True)
         )
+        if for_update:
+            statement = statement.with_for_update()
+        result = await self._session.execute(statement)
         return list(result.scalars())

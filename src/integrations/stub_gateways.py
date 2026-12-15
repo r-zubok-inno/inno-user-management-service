@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from datetime import timedelta
 from uuid import UUID
 
@@ -9,7 +10,7 @@ class NoCommitmentsRsvpGateway:
     """Until Epic-02 exists nothing can be booked, so nothing blocks a link removal."""
 
     async def has_future_paid_commitments(
-        self, *, player_profile_id: UUID, trainer_id: UUID
+        self, *, player_profile_id: UUID, trainer_ids: Sequence[UUID]
     ) -> bool:
         return False
 

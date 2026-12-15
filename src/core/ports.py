@@ -1,4 +1,4 @@
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -43,10 +43,14 @@ class EmailSender(Protocol):
 
 
 class RsvpGateway(Protocol):
-    """Epic-02 boundary (decision P2-D6): blocks removing a dependent from a trainer."""
+    """Epic-02 boundary (decision P2-D6): blocks removing a dependent from trainers.
+
+    One call covers every trainer link of the player. Callers must not hold DB locks while
+    awaiting it and must bound it with a timeout (see `PlayerService`).
+    """
 
     async def has_future_paid_commitments(
-        self, *, player_profile_id: UUID, trainer_id: UUID
+        self, *, player_profile_id: UUID, trainer_ids: Sequence[UUID]
     ) -> bool: ...
 
 

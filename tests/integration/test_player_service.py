@@ -1,8 +1,11 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import date, timedelta
+from typing import cast
 from uuid import UUID, uuid4
 
-from pytest import fixture, mark, raises
+from pytest import MonkeyPatch, fixture, mark, raises
+from pytest_mock import MockerFixture
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.errors import DomainError, ErrorCode
@@ -10,8 +13,11 @@ from src.core.pagination import PageRequest
 from src.core.security import PasswordHasher
 from src.models.enums import Gender, LinkStatus
 from src.models.identity import User
+from src.models.profiles import PlayerProfile, TrainerPlayerLink
+from src.services import players as players_module
 from src.services.factory import ServiceBuilder
-from src.services.players import NewDependent
+from src.services.players import FieldValue, NewDependent
+from src.services.principal_cache import PrincipalCache
 from tests.fakes.clock import FrozenClock
 from tests.fakes.rsvp import FakeRsvpGateway
 from tests.helpers import create_player_profile, create_trainer, create_user, link_player
@@ -184,6 +190,188 @@ async def test__players__delete_is_blocked_by_commitments_then_soft_deletes(
 
     assert blocked.value.code is ErrorCode.ACTIVE_COMMITMENTS
     assert gone.value.code is ErrorCode.NOT_FOUND
+
+
+async def test__players__update_ignores_keys_outside_the_allowlist(
+    db_session: AsyncSession,
+    builder: ServiceBuilder,
+    linked_parent: User,
+    hasher: PasswordHasher,
+    clock: FrozenClock,
+) -> None:
+    service = builder.players()
+    parent_id = linked_parent.id
+    other = await create_user(db_session, hasher, email="other@example.com")
+    other_id = other.id
+    created = await service.create(parent_id, _new(clock), allow_duplicate=False)
+    # Not a valid FieldValue on purpose: this simulates route/schema drift.
+    forged = cast(
+        Mapping[str, FieldValue],
+        {"owner_user_id": other_id, "is_dependent": False, "is_active": False, "jersey_number": 9},
+    )
+
+    updated = await service.update(parent_id, created.profile.id, forged)
+
+    assert (
+        updated.profile.owner_user_id,
+        updated.profile.is_dependent,
+        updated.profile.is_active,
+        updated.profile.jersey_number,
+    ) == (parent_id, True, True, 9)
+
+
+async def test__players__update_to_a_sibling_name_and_birth_date_is_duplicate(
+    builder: ServiceBuilder, linked_parent: User, clock: FrozenClock
+) -> None:
+    service = builder.players()
+    parent_id = linked_parent.id
+    await service.create(parent_id, _new(clock), allow_duplicate=False)
+    other = await service.create(
+        parent_id, _new(clock, display_name="Leo Doe"), allow_duplicate=False
+    )
+    other_id = other.profile.id
+
+    with raises(DomainError) as raised:
+        await service.update(parent_id, other_id, {"display_name": "MIA doe"})
+    forced = await service.update(
+        parent_id, other_id, {"display_name": "MIA doe"}, allow_duplicate=True
+    )
+
+    assert raised.value.code is ErrorCode.DUPLICATE_PLAYER
+    assert forced.profile.display_name == "MIA doe"
+
+
+async def test__players__update_that_keeps_name_and_birth_date_is_not_a_duplicate(
+    builder: ServiceBuilder, linked_parent: User, clock: FrozenClock
+) -> None:
+    service = builder.players()
+    created = await service.create(linked_parent.id, _new(clock), allow_duplicate=False)
+
+    updated = await service.update(
+        linked_parent.id,
+        created.profile.id,
+        {"display_name": "Mia Doe", "birth_date": created.profile.birth_date, "school": "North"},
+    )
+
+    assert updated.profile.school == "North"
+
+
+async def test__players__delete_checks_all_trainers_in_one_call_outside_a_transaction(
+    db_session: AsyncSession,
+    builder: ServiceBuilder,
+    linked_parent: User,
+    trainer: User,
+    hasher: PasswordHasher,
+    rsvp: FakeRsvpGateway,
+    clock: FrozenClock,
+) -> None:
+    second_trainer = await create_trainer(
+        db_session, hasher, email="second@example.com", slug="other"
+    )
+    service = builder.players()
+    parent_id, trainer_ids = linked_parent.id, sorted([trainer.id, second_trainer.id])
+    async with db_session.begin():
+        own_profile = await db_session.scalar(
+            select(PlayerProfile).where(PlayerProfile.owner_user_id == parent_id)
+        )
+    assert own_profile is not None
+    await link_player(
+        db_session,
+        second_trainer,
+        own_profile,
+        linked_at=clock.now(),
+    )
+    created = await service.create(
+        parent_id, _new(clock, trainer_ids=trainer_ids), allow_duplicate=False
+    )
+    player_id = created.profile.id
+    in_transaction: list[bool] = []
+    rsvp.on_call = lambda: in_transaction.append(db_session.in_transaction())
+
+    await service.delete(parent_id, player_id)
+
+    assert rsvp.calls == [(player_id, tuple(trainer_ids))]
+    assert in_transaction == [False]
+
+
+async def test__players__delete_with_a_slow_rsvp_service_is_not_available(
+    builder: ServiceBuilder,
+    linked_parent: User,
+    trainer: User,
+    rsvp: FakeRsvpGateway,
+    clock: FrozenClock,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    service = builder.players()
+    parent_id, trainer_id = linked_parent.id, trainer.id
+    created = await service.create(
+        parent_id, _new(clock, trainer_ids=[trainer_id]), allow_duplicate=False
+    )
+    player_id = created.profile.id
+    monkeypatch.setattr(players_module, "_RSVP_TIMEOUT_SECONDS", 0.01)
+    rsvp.delay_seconds = 1.0
+
+    with raises(DomainError) as raised:
+        await service.delete(parent_id, player_id)
+    still_there = await service.get(parent_id, player_id)
+
+    assert raised.value.code is ErrorCode.NOT_AVAILABLE
+    assert still_there.profile.is_active
+
+
+async def test__players__delete_deactivates_links_and_invalidates_the_child_login(
+    db_session: AsyncSession,
+    builder: ServiceBuilder,
+    linked_parent: User,
+    trainer: User,
+    hasher: PasswordHasher,
+    clock: FrozenClock,
+    mocker: MockerFixture,
+) -> None:
+    invalidate = mocker.patch.object(PrincipalCache, "invalidate")
+    parent_id = linked_parent.id
+    child = await create_user(db_session, hasher, email="child@example.com", username="kid")
+    child_id = child.id
+    profile = await create_player_profile(
+        db_session, linked_parent, display_name="Kid Doe", is_dependent=True, login_user=child
+    )
+    player_id = profile.id
+    await link_player(db_session, trainer, profile, linked_at=clock.now())
+
+    await builder.players().delete(parent_id, player_id)
+
+    statuses = (
+        await db_session.scalars(
+            select(TrainerPlayerLink.status).where(TrainerPlayerLink.player_profile_id == player_id)
+        )
+    ).all()
+    assert list(statuses) == [LinkStatus.INACTIVE]
+    invalidate.assert_awaited_once_with(child_id)
+
+
+async def test__players__child_login_cannot_delete_a_dependent(
+    db_session: AsyncSession,
+    builder: ServiceBuilder,
+    parent: User,
+    hasher: PasswordHasher,
+) -> None:
+    child = await create_user(db_session, hasher, email="child@example.com", username="kid")
+    profile = await create_player_profile(db_session, parent, is_dependent=True, login_user=child)
+
+    with raises(DomainError) as raised:
+        await builder.players().delete(child.id, profile.id)
+
+    assert raised.value.code is ErrorCode.CHILD_FORBIDDEN
+
+
+async def test__players__duplicate_trainer_ids_make_a_single_link(
+    builder: ServiceBuilder, linked_parent: User, trainer: User, clock: FrozenClock
+) -> None:
+    view = await builder.players().create(
+        linked_parent.id, _new(clock, trainer_ids=[trainer.id, trainer.id]), allow_duplicate=False
+    )
+
+    assert [link.trainer_id for link in view.links] == [trainer.id]
 
 
 def _new(
