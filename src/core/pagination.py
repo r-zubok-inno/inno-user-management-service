@@ -37,7 +37,11 @@ def encode_cursor(cursor: Cursor) -> str:
 def decode_cursor(raw: str) -> Cursor:
     try:
         data = loads(urlsafe_b64decode(raw + "=" * (-len(raw) % 4)))
-        return Cursor(datetime.fromisoformat(data["c"]), UUID(data["i"]))
+        created_at = datetime.fromisoformat(data["c"])
+        if created_at.tzinfo is None:
+            # A naive value would be compared to timestamptz in the session time zone.
+            raise ValueError("cursor timestamp must be timezone-aware")
+        return Cursor(created_at, UUID(data["i"]))
     except (Base64Error, JSONDecodeError, KeyError, TypeError, ValueError) as exc:
         raise DomainError(
             ErrorCode.VALIDATION_ERROR,

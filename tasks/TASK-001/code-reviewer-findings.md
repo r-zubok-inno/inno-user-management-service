@@ -224,3 +224,70 @@ The fixes for the Phase B Major and Minor items are correct. The `auth.context_s
 - `uv run ruff format --check .` — 103 files already formatted
 - `uv run mypy src tests` — no issues in 99 source files
 - `uv run pytest -q` — 170 passed, 1 warning (HMAC key-length warning that was already there)
+
+---
+
+# P2 Phase B minors + Task 8 review (4bcb25a, 3b2852e) — 2026-12-14
+
+## Summary
+
+All four Phase B re-review minors are fixed correctly: `from` is JSON `null` for a context-less family, a switch to the current tenant writes no audit row, `Rotated` is built with keyword args and `previous_trainer_id` is required, and the retry e2e test asserts both statuses and the replayed `refresh_token`. Task 8 (`translate_integrity_error` + `UnitOfWork` hook) is small, keeps PII out (only the constraint name is read), preserves the cause (`from exc`), discards queued jobs, and re-raises unknown violations unchanged. 0 Critical, 0 Major, 4 Minor.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] `src/db/errors.py:7,29` — the constraint name is parsed from the server message text with a regex. This depends on `lc_messages` being English and on the wording of each message. Under a localised server every violation falls through as an untranslated 500. **Fix:** read the structured field first: with asyncpg, `getattr(exc.orig.__cause__, "constraint_name", None)` (psycopg: `exc.orig.diag.constraint_name`). Keep the regex only as a fallback.
+- [ ] `tests/integration/test_unit_of_work.py:38` — only the unique-violation message format is tested against a real Postgres. Exclusion (`conflicting key value violates exclusion constraint`) and check (`violates check constraint`) messages are tested only with hand-written strings in `tests/unit/test_db_errors.py`. **Fix:** add one integration case each for `ex_availability_no_overlap` and `ck_availability_windows_time_order`. This also covers the partial unique index `uq_coach_one_active_trainer`, which is an index, not a constraint.
+- [ ] `src/db/session.py:43-51` — `self._queue.discard()` is repeated in both `except` branches. **Fix:** one `except BaseException as exc:` that calls `discard()`, then `if isinstance(exc, IntegrityError) and (translated := translate_integrity_error(exc)): raise translated from exc`, then `raise`.
+- [ ] `src/db/errors.py:20-23` — `ck_availability_windows_time_order` maps to `VALIDATION_ERROR` without field details. Other `VALIDATION_ERROR` responses carry per-field `details`, so clients get a different shape. Either attach a `start_time` detail, or validate `start_time < end_time` at the P3 schema boundary so the DB check stays only as a backstop.
+
+### Positive Notes
+- The PII guard is explicit and has its own test (`message_never_echoes_row_values`).
+- Unknown constraints re-raise the original `IntegrityError`, so a missing mapping is not silently turned into a misleading contract error.
+- `_allow_switch` is a private module-level helper at the bottom of the module, with its reason documented. The ADR-0002 addendum records the pre-switch access-token window.
+
+## Verification Evidence
+- `uv run ruff check .` — All checks passed; `ruff format --check` — 105 files already formatted.
+- `uv run mypy src tests` — no issues in 101 source files.
+- `uv run pytest -q` — 180 passed, 1 warning (JWT test key length, pre-existing).
+
+---
+
+# Task 8 minors + Phase C Tasks 9-12 review (25839db..53c9c7b) — 2026-12-14
+
+## Summary
+
+The three Task 8 minors are fixed correctly. `_constraint_name` reads the asyncpg `constraint_name` first and keeps the regex only as a fallback. `UnitOfWork` now has a single `except BaseException` branch. Integration cases cover exclusion, check and partial-unique-index violations. The 0002 check constraints now use `op.f()`, so the naming convention no longer double-prefixes them. Phase C is clean: the ports are thin, the stubs fail with an explicit error, `/me/contexts` matches the spec (roles, shape, newest-first, D11 semantics), the cursor helpers turn bad input into a 422, and `OneTimeTokenIssuer` keeps decision A2 (the job receives only the row id). 0 Critical, 1 Major, 6 Minor.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- [ ] `src/services/factory.py:47-55` and `:805-811` — `OneTimeTokenIssuer` is now built in two places: `build_auth_service` and `ServiceBuilder._issuer`. `ServiceBuilder` also adds `_issuer`, `_cache` and `_audit`, which nothing calls yet (dead code / YAGNI; ruff does not flag unused private methods). These two construction paths will drift; for example, a key-rotation change made in one place only. **Fix:** make `build_auth_service` use a `ServiceBuilder` (or move auth construction into `ServiceBuilder.auth()`), so there is one place that builds the issuer. Add `_cache`/`_audit` in the task that first uses them.
+
+### Minor (Consider)
+- [ ] `src/core/pagination.py:229` — `decode_cursor` accepts a naive `datetime` (`"2026-12-14T12:00:00"`). The `(created_at, id) > (...)` comparison then depends on how the driver treats a naive value against `timestamptz`. **Fix:** reject the cursor when `created_at.tzinfo is None` (same `invalid_cursor` detail).
+- [ ] `src/repositories/keyset.py:484` — the row-value comparison is index-friendly only if a composite `(created_at, id)` index exists (or a tenant-prefixed one, with the prefix in an equality predicate). Note this in the docstring, and check the index when the first paginated list query uses it (P3).
+- [ ] `src/core/pagination.py` — the cursor carries no sort or filter fingerprint. A cursor from list A that is replayed on list B, or with other filters, silently returns a wrong page. This is acceptable for now; consider adding a short scope tag (`"s": "<endpoint>"`) before more than one list exists.
+- [ ] `src/services/contexts.py:688` / `src/repositories/tenancy.py:516` — `ContextView` is `frozen=True` but holds a mutable `list[UUID]`. Prefer `tuple[UUID, ...]` in the view, and convert at the schema boundary. Also, `ContextItem(**asdict(view))` in `me/routes.py:157` deep-copies; `ContextItem.model_validate(view, from_attributes=True)` avoids that and keeps field mismatches loud.
+- [ ] `tests/unit/test_db_errors.py:1390` — the test uses `# type: ignore[attr-defined]` to attach `constraint_name`. A tiny `class _DriverError(Exception): constraint_name = "uq_users_email"` avoids the ignore. Separately, no integration test proves that the *structured* path fires against real asyncpg: the UoW cases would also pass through the regex fallback. **Fix:** in one integration case, assert that `_constraint_name` returns the expected name with the regex patched to never match.
+- [ ] `tests/e2e/test_me_contexts.py` — missing edge cases: a player with no active links (`items == []`), a parent whose only link is through a dependent (D11: there must be no context — this pins the decision), and a link to a trainer whose user is suspended (excluded).
+
+### Positive Notes
+- The new code keeps PII out of logs and errors: only the constraint name is read, and cursor errors do not echo the raw value.
+- `UnconfiguredObjectStorage.url_for` returns `None`, not an error, so `/me/contexts` keeps working while P2-D5 is open. The I/O methods fail with `NOT_AVAILABLE`.
+- `ContextService` runs 3 queries regardless of link count (batched `IN`, grouped profile ids), so there is no N+1.
+- The `codec`/`redis`/`job_queue` fixtures were moved to the root conftest without changing behaviour. `OneTimeTokenIssuer` has its own integration tests for payload, the TTL as `timedelta`, and superseding.
+
+## Verification Evidence
+- `uv run ruff check src tests`: All checks passed. `ruff format --check`: 114 files already formatted.
+- `uv run mypy src tests`: no issues in 114 source files.
+- `uv run pytest -q`: 198 passed, 1 warning (JWT test key length, pre-existing).

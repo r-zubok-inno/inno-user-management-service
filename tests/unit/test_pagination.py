@@ -23,6 +23,15 @@ def test__cursor__garbage_is_a_validation_error(raw: str) -> None:
     assert raised.value.code is ErrorCode.VALIDATION_ERROR
 
 
+def test__cursor__naive_timestamp_is_a_validation_error() -> None:
+    naive = Cursor(datetime(2026, 12, 14, 12, 0), uuid4())
+
+    with raises(DomainError) as raised:
+        decode_cursor(encode_cursor(naive))
+
+    assert raised.value.code is ErrorCode.VALIDATION_ERROR
+
+
 def test__build_page__extra_row_means_there_is_a_next_cursor() -> None:
     rows = [Cursor(_AT, uuid4()) for _ in range(3)]
 

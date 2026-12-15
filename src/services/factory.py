@@ -24,53 +24,6 @@ from src.services.tenancy import TenantContextService
 from src.services.token_issuer import OneTimeTokenIssuer
 
 
-def build_auth_service(
-    *,
-    session: AsyncSession,
-    queue: JobQueue,
-    clock: Clock,
-    hasher: PasswordHasher,
-    codec: AccessTokenCodec,
-    redis: Redis,
-    settings: Settings,
-) -> AuthService:
-    """Single construction point used by the API dependencies and by tests."""
-    refresh_tokens = RefreshTokenRepository(session)
-    audit = AuditService(AuditRepository(session), clock)
-    sessions = SessionService(
-        tokens=refresh_tokens,
-        audit=audit,
-        codec=codec,
-        clock=clock,
-        refresh_ttl=settings.refresh_ttl,
-        grace=timedelta(seconds=settings.refresh_grace_seconds),
-    )
-    return AuthService(
-        uow=UnitOfWork(session, queue),
-        issuer=OneTimeTokenIssuer(
-            tokens=OneTimeTokenRepository(session),
-            queue=queue,
-            clock=clock,
-            delivery_key=settings.delivery_encryption_key.get_secret_value(),
-        ),
-        users=UserRepository(session),
-        refresh_tokens=refresh_tokens,
-        one_time_tokens=OneTimeTokenRepository(session),
-        audit=audit,
-        sessions=sessions,
-        tenancy=TenantContextService(TenancyRepository(session)),
-        hasher=hasher,
-        limiter=RateLimiter(redis, clock),
-        principal_cache=PrincipalCache(redis, ttl_seconds=settings.principal_cache_ttl_seconds),
-        clock=clock,
-        settings=settings,
-    )
-
-
-def build_profile_service(*, session: AsyncSession, queue: JobQueue) -> ProfileService:
-    return ProfileService(uow=UnitOfWork(session, queue), users=UserRepository(session))
-
-
 @dataclass(frozen=True)
 class ServiceDeps:
     clock: Clock
@@ -89,6 +42,37 @@ class ServiceBuilder:
         self._session = session
         self._queue = queue
         self._deps = deps
+
+    def auth(self) -> AuthService:
+        deps = self._deps
+        audit = self._audit()
+        refresh_tokens = RefreshTokenRepository(self._session)
+        sessions = SessionService(
+            tokens=refresh_tokens,
+            audit=audit,
+            codec=deps.codec,
+            clock=deps.clock,
+            refresh_ttl=deps.settings.refresh_ttl,
+            grace=timedelta(seconds=deps.settings.refresh_grace_seconds),
+        )
+        return AuthService(
+            uow=self._uow(),
+            issuer=self._issuer(),
+            users=UserRepository(self._session),
+            refresh_tokens=refresh_tokens,
+            one_time_tokens=OneTimeTokenRepository(self._session),
+            audit=audit,
+            sessions=sessions,
+            tenancy=TenantContextService(TenancyRepository(self._session)),
+            hasher=deps.hasher,
+            limiter=RateLimiter(deps.redis, deps.clock),
+            principal_cache=self._cache(),
+            clock=deps.clock,
+            settings=deps.settings,
+        )
+
+    def profile(self) -> ProfileService:
+        return ProfileService(uow=self._uow(), users=UserRepository(self._session))
 
     def contexts(self) -> ContextService:
         return ContextService(

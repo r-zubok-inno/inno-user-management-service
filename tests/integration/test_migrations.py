@@ -53,6 +53,24 @@ async def test__migration__matches_orm_metadata(migrated_engine: AsyncEngine) ->
         assert await connection.run_sync(diff) == []
 
 
+async def test__migration__check_constraints_follow_the_naming_convention(
+    migrated_engine: AsyncEngine,
+) -> None:
+    async with migrated_engine.connect() as connection:
+        rows = await connection.execute(
+            text(
+                "SELECT conname FROM pg_constraint "
+                "WHERE contype = 'c' AND conrelid IN "
+                "('users'::regclass, 'one_time_tokens'::regclass)"
+            )
+        )
+        assert {row[0] for row in rows} == {
+            "ck_users_role",
+            "ck_users_status",
+            "ck_one_time_tokens_purpose",
+        }
+
+
 async def test__users__email_is_unique_case_insensitively(migrated_engine: AsyncEngine) -> None:
     async with migrated_engine.connect() as connection:
         transaction = await connection.begin()

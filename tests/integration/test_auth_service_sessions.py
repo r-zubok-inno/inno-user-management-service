@@ -12,10 +12,12 @@ from src.core.errors import DomainError, ErrorCode
 from src.core.security import AccessTokenCodec, PasswordHasher
 from src.models.enums import Role, UserStatus
 from src.services.auth import AuthService
-from src.services.factory import build_auth_service
+from src.services.factory import ServiceBuilder, ServiceDeps
 from tests.conftest import STRONG_PASSWORD
 from tests.fakes.clock import FrozenClock
 from tests.fakes.queue import InMemoryJobQueue
+from tests.fakes.rsvp import FakeRsvpGateway
+from tests.fakes.storage import InMemoryObjectStorage
 from tests.helpers import create_user
 
 pytestmark = mark.integration
@@ -42,15 +44,16 @@ def _service(
     redis: FakeAsyncRedis,
     queue: InMemoryJobQueue,
 ) -> AuthService:
-    return build_auth_service(
-        session=session,
-        queue=queue,
+    deps = ServiceDeps(
         clock=clock,
+        settings=settings,
         hasher=hasher,
         codec=codec,
         redis=redis,
-        settings=settings,
+        storage=InMemoryObjectStorage(clock),
+        rsvp=FakeRsvpGateway(),
     )
+    return ServiceBuilder(session=session, queue=queue, deps=deps).auth()
 
 
 async def test__auth_service__login_returns_tokens_and_stamps_last_login(
