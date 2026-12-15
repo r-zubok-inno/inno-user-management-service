@@ -140,6 +140,7 @@ async def get_gated_principal(principal: Annotated[Principal, Depends(get_princi
     return principal
 
 
+# Invariant (TASK-002 R-01): no super_admin bypass. Admin acts as a parent only via impersonation.
 def require_role(*roles: Role) -> Callable[[Principal], Awaitable[Principal]]:
     async def dependency(
         principal: Annotated[Principal, Depends(get_gated_principal)],

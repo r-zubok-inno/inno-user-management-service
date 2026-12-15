@@ -164,3 +164,132 @@ class JobQueue(Protocol):
 
 - ~~Resend-trainer-invite endpoint~~ resolved: `POST /admin/users/{id}/resend-invite` exists in the API spec.
 - ~~G-16 cp314 wheel check~~ resolved 2026-12-14 (wheels resolve and install on 3.14).
+
+---
+
+### [TASK-002] Epic-01 P3/P4 residual decisions R-01..R-04 (2026-12-15)
+
+**Sources:** `tasks/TASK-002/brainstorm-design.md` (R-01..R-06), `tasks/TASK-002/requirements-analyst-requirements.md`
+(N-06). The TASK-001 section stays valid. This section adds rules on top of it. Error codes and HTTP statuses are in the
+catalogue in `specs/api-designer-spec.md` and are not repeated here.
+
+**Module placement**
+
+| Concern | Location |
+|:---|:---|
+| Trainer-emptiness check for erasure (R-02) | `src/services/admin.py` (`AdminService.erase`); counts in `src/repositories/tenancy.py` (`TenancyRepository.trainer_occupancy`) |
+| Approval expiry predicate and lazy flip (R-03) | `src/services/approvals.py` (`_assert_pending_and_not_expired`, module-private); `src/repositories/approvals.py` |
+| Approval sweeper (R-03) | `src/jobs/identity_jobs.py` (`expire_purchase_approvals`, cron every 5 min) |
+| Trainer ends a player link (OI-02.1) | `src/services/trainer_players.py` (`TrainerPlayersService.end_link`), shares the commitment port with the parent unlink |
+| Impersonation target guard (R-04) | `src/services/impersonation.py` (`ImpersonationService.start`) |
+| New codes `TENANT_NOT_EMPTY`, `TARGET_NOT_ACTIVE` | `src/core/errors.py` (`ErrorCode` + status map); catalogue row in `specs/api-designer-spec.md` |
+
+#### R-01. super_admin has no direct parent actions (N-06)
+
+- **Rule:** dependent creation (`POST /me/players`, `POST /me/players/{id}/login`) and `POST /me/approvals/{id}/approve|deny`
+  use `require_role(Role.PLAYER)`. A direct super_admin token gets `403 FORBIDDEN` from the route dependency. The service is
+  never reached.
+- **Admin path:** only through impersonation. The impersonated principal has `role=player` and `act=<ADMIN_USER_ID>`, so the
+  fail-closed per-request audit (TASK-001 §3) records every action.
+- **Invariant:** `require_role` has no super_admin bypass, and none may be added. If a bypass were added, a direct admin
+  action would act on a parent's dependents without an impersonation audit row.
+- **Tests:** one e2e `403` per route for a direct super_admin token, and one success through an impersonated token, which
+  asserts that the audit row exists.
+
+#### R-02. Trainer erasure requires an empty tenant
+
+- **Check, in this order:** `404` → `403` (super_admin or self) → `409 ALREADY_ERASED` → for `role=trainer` only,
+  `409 TENANT_NOT_EMPTY`. Parent and player erasure keeps the TASK-001 cascade to dependents and child logins.
+- **Tenant occupancy** is three counts, read in one query:
+  - `trainer_player_links` where `trainer_id = :id AND status = 'active'`.
+  - `coach_profiles` where `trainer_id = :id AND is_active`.
+  - `share_links` that can still be redeemed. Use the same predicate as redemption (active, not expired, not exhausted), defined
+    once in the repository so the erase check and redemption cannot drift apart.
+- **`details`:** `{"active_player_links": "<n>", "active_coaches": "<n>", "active_share_links": "<n>"}` (the envelope's
+  `Mapping[str, str]` form). It contains counts only, with no player or coach ids or names (no PII, GDPR).
+- **Race control (check-then-erase):**
+  1. `erase` runs `UsersRepository.get_for_update(trainer_id)` (`SELECT … FOR UPDATE`) **before** it counts, in the same
+     transaction that anonymises.
+  2. Every path that creates tenant occupancy first takes `SELECT … FOR SHARE` on the trainer's `users` row and requires
+     `status = active`. These paths are share-link redemption (player and coach), share-link creation, adding a trainer to a
+     dependent, and coach activation.
+  3. Why an explicit lock is needed: the FK insert into `trainer_player_links` takes only `FOR KEY SHARE` on `users`. The
+     anonymising `UPDATE` changes no key columns, so it takes `FOR NO KEY UPDATE`, which does not conflict with `FOR KEY SHARE`.
+     Without step 2, a redemption can commit a new link between the count and the anonymisation.
+  4. Outcome under READ COMMITTED: if the redemption commits first, the count statement (which runs after the lock is acquired)
+     sees the new link and erase returns `409`. If erase commits first, the redemption re-reads `status = deleted` after waiting
+     and fails as `404 SHARE_LINK_INVALID`.
+- **Operator sequence** (a runbook fact, not enforced by code): while the trainer is still `active`, impersonate the trainer and
+  revoke share links and deactivate coaches, then exit impersonation, deactivate the trainer, and erase. R-04 blocks
+  impersonation of an inactive trainer, so after deactivation the only way back is reactivate → impersonate. Ending player links uses `DELETE /trainer/players/{player_id}` (OI-02.1), so the sequence is: revoke share links, deactivate coaches, end player links, exit, deactivate, erase.
+- **Trade-off:** blocking erasure is safer than cascading. A cascade would end other users' links and coach profiles as a side
+  effect of one GDPR request, and could orphan paid future commitments (`ACTIVE_COMMITMENTS`). The cost is a manual
+  multi-step procedure. Only OI-02.2 can still block it.
+
+#### R-03. Approval expiry is enforced by time, the sweeper only cleans up
+
+- **Single predicate:** an approval is *effectively expired* when `status = 'pending' AND expires_at <= :now`. The boundary
+  `expires_at == now` counts as expired. `:now` comes from `Clock` and is bound as a parameter. SQL `now()` is never used, so
+  tests with the `Clock` fake are deterministic.
+- **approve / deny flow (one transaction, `SELECT … FOR UPDATE` on the approval row):**
+  1. Not found, or owned by another parent → `404`.
+  2. `status != pending` → outcome `NOT_PENDING`.
+  3. Effectively expired → set `status = expired`, `responded_at = NULL`, write audit `approval.expired` (actor = the caller,
+     `metadata.trigger = "lazy"`) → outcome `NOT_PENDING`.
+  4. Otherwise apply the decision. This includes the Epic-02/05 gateway call (`approve`), which runs only after the expiry check.
+- **Commit-then-raise:** services own `async with session.begin()`, and an exception inside that block rolls back. The
+  transaction block therefore **returns** an outcome value, and the service raises `DomainError(APPROVAL_NOT_PENDING)` **after**
+  the block exits. The flip to `expired` is committed even though the response is `409`. Raising inside the block would undo
+  the flip, and then every retry would repeat the flip and write a duplicate audit row.
+- **Idempotency:** a retry with the same or a different `Idempotency-Key` finds `status = expired` and returns the same `409`.
+  No special case is needed in the idempotency store.
+- **Concurrency:** the row lock serialises the lazy flip, the sweeper and the 10-way parallel approve. Exactly one transaction
+  sees `pending`. The others see the committed terminal status.
+- **`GET /me/approvals`:** `status=pending` (the default) adds `expires_at > :now`. `status=expired` returns
+  `status = 'expired' OR (status = 'pending' AND expires_at <= :now)`. The response maps an effectively expired row to
+  `status = "expired"` through one pure function `effective_status(row, now)`, so a list never shows `pending` for a row that
+  approve would reject. The GET does not write: reads stay side-effect free, and the sweeper persists the state.
+- **Sweeper `expire_purchase_approvals` (5 min):** runs in batches of `UPDATE … WHERE id IN (SELECT id … WHERE status = 'pending'
+  AND expires_at <= :now ORDER BY expires_at LIMIT 500 FOR UPDATE SKIP LOCKED) RETURNING id`, plus one audit row per id
+  (`metadata.trigger = "sweeper"`, actor = system). `SKIP LOCKED` keeps the sweeper from waiting on an approve that holds the
+  row lock. Any expiry notification uses the deterministic job id `notify_approval_expired:{approval_id}`, so the lazy path and
+  the sweeper cannot send two emails.
+- **Index:** `ix_purchase_approvals_parent_status_expires (parent_user_id, status, expires_at)` serves the list. The partial
+  `ix_purchase_approvals_pending (expires_at) WHERE status = 'pending'` (TASK-001) serves the sweeper.
+
+#### R-04. Impersonation target must be active
+
+- **Check, in this order:** `404` → target `role = super_admin` → `403 CANNOT_IMPERSONATE_ADMIN` (unchanged) → target
+  `status != active` (`pending`, `inactive`, `deleted`) → `409 TARGET_NOT_ACTIVE`. `TARGET_NOT_ACTIVE` replaces the TASK-001
+  `INVALID_STATE_TRANSITION` for this endpoint. A dedicated code tells the admin UI that the fix is "reactivate or finish
+  setup", not a retry.
+- **During the session:** the impersonated token goes through the same per-request status check in `get_principal` (TASK-001 §1).
+  If the target is deactivated or erased mid-session, the next request returns `401 UNAUTHENTICATED`. Deactivation deletes the
+  principal cache after commit, so the 30 s staleness bound does not apply here. No lock is taken at session start: a
+  deactivation that commits right after issue is caught on the first request.
+
+**Security checklist (delta)**
+
+- [x] AuthZ: no super_admin bypass in `require_role` (R-01). Admin parent actions are always inside an audited impersonation.
+- [x] Erasure: tenant check under a row lock (R-02). `TENANT_NOT_EMPTY` details carry counts only.
+- [x] State integrity: one expiry predicate shared by the read and write paths (R-03). The flip to `expired` is audited.
+- [x] Deactivation stays absolute: inactive, pending and deleted users cannot be impersonated (R-04).
+
+**Scalability checklist (delta)**
+
+- [x] Occupancy counts use the existing `ix_tpl_trainer_status`, `ix_coach_profiles_trainer_active` and `ix_share_links_trainer`
+  indexes. They run only on erasure (rare).
+- [x] `FOR SHARE` on the trainer row in redemption is a shared lock. Concurrent redemptions do not block each other. They
+  block only against erase and deactivate.
+- [x] Sweeper uses `SKIP LOCKED` batches, so it adds no contention with interactive approve/deny.
+
+**Open items handed forward**
+
+- ~~OI-02.1 trainer-side link end~~ resolved 2026-12-15: option (a), `DELETE /trainer/players/{player_id}` (spec in `api-designer-spec.md`).
+  It reuses the parent-unlink commitment port and rule (`ACTIVE_COMMITMENTS`), writes audit `trainer_link.ended`, and is reached
+  by an admin only through an impersonated trainer token. No admin bulk mutation was added. Placement:
+  `src/api/v1/trainer/routes.py` -> `TrainerPlayersController` -> `TrainerPlayersService.end_link` -> `TenancyRepository`.
+- **OI-02.2:** a link blocked by `ACTIVE_COMMITMENTS` still blocks the trainer's erasure. Needs an Epic-02 policy (cancel path or
+  grace period).
+- `ErrorCode` gains 2 members (39 → 41). Any test that pins the catalogue size or the OpenAPI `responses` must be updated
+  together with the change.

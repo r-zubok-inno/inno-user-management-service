@@ -4,7 +4,7 @@ from pytest import mark
 
 from src.core.errors import DomainError, ErrorCode, status_for
 
-_EXPECTED_COUNT = 39
+_EXPECTED_COUNT = 41
 
 
 def test__error_code__catalogue_size_is_stable() -> None:
@@ -24,6 +24,8 @@ def test__error_code__every_code_has_an_http_status() -> None:
         (ErrorCode.PASSWORD_CHANGE_REQUIRED, HTTPStatus.FORBIDDEN),
         (ErrorCode.CONTEXT_NOT_LINKED, HTTPStatus.NOT_FOUND),
         (ErrorCode.EMAIL_TAKEN, HTTPStatus.CONFLICT),
+        (ErrorCode.TENANT_NOT_EMPTY, HTTPStatus.CONFLICT),
+        (ErrorCode.TARGET_NOT_ACTIVE, HTTPStatus.CONFLICT),
         (ErrorCode.TOKEN_INVALID, HTTPStatus.BAD_REQUEST),
         (ErrorCode.WEAK_PASSWORD, HTTPStatus.UNPROCESSABLE_ENTITY),
         (ErrorCode.RATE_LIMITED, HTTPStatus.TOO_MANY_REQUESTS),

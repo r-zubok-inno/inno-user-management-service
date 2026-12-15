@@ -14,7 +14,7 @@ from src.core.security import PasswordHasher
 from src.models.enums import Gender, LinkStatus
 from src.models.identity import User
 from src.models.profiles import PlayerProfile, TrainerPlayerLink
-from src.services import players as players_module
+from src.services import commitments as commitments_module
 from src.services.factory import ServiceBuilder
 from src.services.players import FieldValue, NewDependent
 from src.services.principal_cache import PrincipalCache
@@ -308,7 +308,7 @@ async def test__players__delete_with_a_slow_rsvp_service_is_not_available(
         parent_id, _new(clock, trainer_ids=[trainer_id]), allow_duplicate=False
     )
     player_id = created.profile.id
-    monkeypatch.setattr(players_module, "_RSVP_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(commitments_module, "_RSVP_TIMEOUT_SECONDS", 0.01)
     rsvp.delay_seconds = 1.0
 
     with raises(DomainError) as raised:

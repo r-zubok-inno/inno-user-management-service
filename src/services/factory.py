@@ -17,6 +17,7 @@ from src.repositories.tenancy import TenancyRepository
 from src.repositories.users import UserRepository
 from src.services.audit import AuditService
 from src.services.auth import AuthService
+from src.services.commitments import CommitmentGuard
 from src.services.contexts import ContextService
 from src.services.players import PlayerService
 from src.services.principal_cache import PrincipalCache
@@ -24,6 +25,7 @@ from src.services.profile import ProfileService
 from src.services.sessions import SessionService
 from src.services.tenancy import TenantContextService
 from src.services.token_issuer import OneTimeTokenIssuer
+from src.services.trainer_players import TrainerPlayersService
 
 
 @dataclass(frozen=True)
@@ -91,6 +93,15 @@ class ServiceBuilder:
             rsvp=self._deps.rsvp,
             principal_cache=self._cache(),
             clock=self._deps.clock,
+        )
+
+    def trainer_players(self) -> TrainerPlayersService:
+        return TrainerPlayersService(
+            uow=self._uow(),
+            players=PlayerRepository(self._session),
+            commitments=CommitmentGuard(self._deps.rsvp),
+            audit=self._audit(),
+            principal_cache=self._cache(),
         )
 
     def _uow(self) -> UnitOfWork:
