@@ -87,7 +87,26 @@ async def test__me_patch__updates_present_fields_and_clears_explicit_nulls(
     }
 
 
-async def test__me_patch__rejects_forbidden_fields_null_required_fields_and_bad_timezone(
+async def test__me_patch__empty_body_changes_nothing(
+    client: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher
+) -> None:
+    await create_user(db_session, hasher, email="player@example.com")
+    headers = bearer((await _login(client, "player@example.com"))["access_token"])
+    seeded = await client.patch(
+        _ME, json={"phone": "+375291112233", "school": "School 5"}, headers=headers
+    )
+    before = await client.get(_ME, headers=headers)
+    assert seeded.status_code == HTTPStatus.OK
+    assert before.json()["profile"]["phone"] == "+375291112233"
+    assert before.json()["profile"]["school"] == "School 5"
+
+    response = await client.patch(_ME, json={}, headers=headers)
+
+    assert response.status_code == HTTPStatus.OK
+    assert response.json() == before.json()
+
+
+async def test__me_patch__rejects_forbidden_fields_and_bad_timezone(
     client: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher
 ) -> None:
     await create_user(db_session, hasher, email="player@example.com")
@@ -98,12 +117,35 @@ async def test__me_patch__rejects_forbidden_fields_null_required_fields_and_bad_
         for body in (
             {"role": "super_admin"},
             {"email": "x@example.com"},
-            {"first_name": None},
             {"timezone": "Mars/Base"},
         )
     ]
 
-    assert [response.status_code for response in responses] == [HTTPStatus.UNPROCESSABLE_ENTITY] * 4
+    assert [response.status_code for response in responses] == [HTTPStatus.UNPROCESSABLE_ENTITY] * 3
+
+
+@mark.parametrize("field_name", ["first_name", "last_name", "timezone"])
+async def test__me_patch__rejects_null_for_required_field(
+    field_name: str,
+    client: AsyncClient,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+) -> None:
+    await create_user(db_session, hasher, email="player@example.com")
+    headers = bearer((await _login(client, "player@example.com"))["access_token"])
+
+    response = await client.patch(_ME, json={field_name: None}, headers=headers)
+
+    expected_details = [
+        {
+            "field": field_name,
+            "message": f"Value error, {field_name} cannot be null",
+            "code": "value_error",
+        }
+    ]
+
+    assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+    assert response.json()["details"] == expected_details
 
 
 async def test__me_patch__is_blocked_while_password_change_is_required(

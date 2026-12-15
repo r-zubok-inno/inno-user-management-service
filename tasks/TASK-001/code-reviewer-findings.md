@@ -291,3 +291,103 @@ The three Task 8 minors are fixed correctly. `_constraint_name` reads the asyncp
 - `uv run ruff check src tests`: All checks passed. `ruff format --check`: 114 files already formatted.
 - `uv run mypy src tests`: no issues in 114 source files.
 - `uv run pytest -q`: 198 passed, 1 warning (JWT test key length, pre-existing).
+
+# PATCH /me null guard to field_validator review (uncommitted on 11f43a5) — 2026-12-15
+
+## Summary
+Correct, minimal fix. `@field_validator(*_NOT_NULLABLE, mode="before")` runs only for keys the client sent
+(`validate_default` is off), so omitted fields stay untouched and explicit `null` on `first_name`/`last_name`/`timezone`
+fails with `loc=("body", "<field>")`; `src/api/errors.py:48` then maps it to `details[].field`. The previous
+`model_validator` produced `loc=("body",)` and `field=None`. Service contract (`model_dump(exclude_unset=True)`)
+is unchanged, so `phone`/`school` null-clearing still works. No critical or major issues. 0 critical, 0 major, 5 minor.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **Dead `None` branch in `_known_timezone`** - `src/api/v1/me/schemas.py:46-49`. The before-validator now
+  rejects `None` for `timezone` before the after-validator runs, so `if value is None: return None` is unreachable.
+  Fix: drop the branch and type the validator `(cls, value: str) -> str`.
+- [ ] **OpenAPI advertises `first_name`/`last_name`/`timezone` as nullable** - `src/api/v1/me/schemas.py:31-35`
+  (pre-existing). `str | None` renders `anyOf: [string, null]`, but the API returns 422 for `null`. Generated clients
+  will believe `null` is valid. Fix: keep `str | None` for the runtime sentinel but override the schema via
+  `Field(json_schema_extra=...)`, or document the rule in the field `description`.
+- [ ] **Empty-body test can pass vacuously** - `tests/e2e/test_me_routes.py:95`. The setup PATCH result is not
+  asserted; if it fails, `before` holds the original profile and `PATCH {}` still equals it, so the test proves
+  nothing about preserving set values. Fix: assert the setup status is 200 and
+  `before.json()["profile"]["phone"] == "+375291112233"`.
+- [ ] **Null-guard assertion is index-coupled and partial** - `tests/e2e/test_me_routes.py:123-124`. `responses[2:5]`
+  depends on tuple order, and only `details[0]["field"]` is checked. Fix: split the null cases into a
+  `pytest.mark.parametrize` test and assert the full detail, e.g.
+  `response.json()["details"] == [{"field": name, "message": f"Value error, {name} cannot be null", "code": "value_error"}]`.
+- [ ] **Spec documents a players PATCH null guard that does not exist yet** - `specs/api-designer-spec.md:603`.
+  No `UpdateDependent`/players HTTP schema exists on this branch, and `PlayersService.update`
+  (`src/services/players.py:127`) relies on the schema to reject `null` for `display_name` (otherwise
+  `str(None)` == `"None"` would enter the duplicate check and `setattr` would write `NULL` to a required column).
+  Fix: when the players routes land, reuse the same before-mode `field_validator` and its test obligation. Also,
+  `tasks/TASK-001/verify-report.md` is stale (reports the field-name test as FAIL; it now passes) — re-run `/verify`.
+
+### Positive Notes
+- Root cause fixed at the right layer (schema), not by special-casing the error mapper.
+- `mode="before"` gives a clean `value_error` rather than a misleading `string_type` error.
+- New tests cover `last_name: null`, `timezone: null`, and the `PATCH {}` no-op obligation from the spec.
+- Spec rationale explains why `model_validator` is wrong here (`field=null`), which prevents regressions.
+
+## Verification Evidence
+- `uv run ruff check src tests`: All checks passed.
+- `uv run ruff format --check src tests`: 119 files already formatted.
+- `uv run mypy src tests`: no issues in 119 source files.
+- `uv run pytest -q`: 230 passed, 1 warning (incl. `tests/e2e/test_me_routes.py` 10/10).
+- File naming: only `tasks/TASK-001/code-reviewer-findings.md` written (skill-prefixed).
+
+# PATCH /me null guard re-review (test fixes applied, uncommitted on 11f43a5) — 2026-12-15
+
+## Summary
+Re-review after the minor fixes. The before-mode `field_validator` on `_NOT_NULLABLE` is correct: it runs only
+for sent keys, yields `loc=("body", "<field>")`, and `src/api/errors.py:48` maps it to `details[].field`.
+Two of the five earlier minors are resolved (empty-body test now asserts its setup; null cases parametrized
+across all three fields). Three remain open; none block merge. 0 critical, 0 major, 3 minor.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **Dead `None` branch in `_known_timezone` (still open)** - `src/api/v1/me/schemas.py:47-48`. Coverage confirms
+  line 48 (`return None`) is never executed: the before-validator rejects `None` first. Fix: drop the branch and
+  type it `(cls, value: str) -> str`. Brings `schemas.py` to 100% coverage.
+- [ ] **Null-guard assertion still partial** - `tests/e2e/test_me_routes.py:140`. Only `details[0]["field"]` is
+  checked; an extra spurious error (e.g. a second validator also firing) or a wrong `code` would pass. Fix:
+  `assert response.json()["details"] == [{"field": field_name, "message": f"Value error, {field_name} cannot be null", "code": "value_error"}]`
+  (matches the semantic-assertion rule in the global testing standard).
+- [ ] **Spec ahead of code for players PATCH (still open, tracking only)** - `specs/api-designer-spec.md:603`.
+  No players HTTP layer exists (`src/api/v1/` has only `auth`, `common`, `me`). When it lands, reuse the same
+  before-mode validator for `display_name`/`birth_date`/`gender`/`token_spend_requires_approval`, otherwise
+  `PlayersService.update` would `setattr` `None` onto required columns.
+
+### Resolved since previous review
+- Empty-body test asserts setup status and seeded `phone`/`school`, so `PATCH {}` equality is no longer vacuous.
+- Null cases moved to `@mark.parametrize("field_name", ["first_name", "last_name", "timezone"])`, removing the
+  index-coupled `responses[2:5]` slice.
+- `verify-report.md` refreshed (233 passed, 13/13 in `test_me_routes.py`).
+
+### Positive Notes
+- Fix stays at the schema boundary; error mapper untouched.
+- Forbidden-field / bad-timezone test narrowed to its real scope after extracting the null cases.
+- Spec text now states the `field_validator` vs `model_validator` rationale for both `/me` and players PATCH.
+
+## Verification Evidence
+- `uv run ruff check .`: All checks passed. `uv run ruff format --check .`: 123 files already formatted.
+- `uv run mypy .`: no issues in 119 source files.
+- `uv run pytest -q tests/e2e/test_me_routes.py --cov=src/api/v1/me`: 13 passed; `schemas.py` 97% (missing line 48).
+- `uv run pytest -q`: 233 passed, 1 warning (pre-existing JWT test key length).
+- File naming: only `tasks/TASK-001/code-reviewer-findings.md` appended (skill-prefixed).
