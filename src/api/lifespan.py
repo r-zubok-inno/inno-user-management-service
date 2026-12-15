@@ -13,6 +13,7 @@ from src.core.logging import configure_logging
 from src.core.security import AccessTokenCodec, PasswordHasher
 from src.db.session import create_engine, create_session_factory
 from src.integrations.arq_queue import ArqJobQueue
+from src.integrations.stub_gateways import NoCommitmentsRsvpGateway, UnconfiguredObjectStorage
 
 
 @asynccontextmanager
@@ -40,6 +41,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             clock=clock,
         ),
         job_queue_factory=lambda: ArqJobQueue(arq_pool),
+        object_storage=UnconfiguredObjectStorage(),
+        rsvp=NoCommitmentsRsvpGateway(),
         engine=engine,
     )
     try:

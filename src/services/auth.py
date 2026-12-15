@@ -1,11 +1,11 @@
 from dataclasses import dataclass
 from datetime import timedelta
-from uuid import UUID, uuid7
+from uuid import UUID
 
 from src.core.config import Settings
 from src.core.context import RequestContext
 from src.core.errors import DomainError, ErrorCode
-from src.core.ports import Clock, JobName, JobQueue
+from src.core.ports import Clock, JobName
 from src.core.rate_limit import (
     LOGIN_PER_IDENTIFIER,
     LOGIN_PER_IP,
@@ -14,22 +14,24 @@ from src.core.rate_limit import (
     VERIFY_RESEND_PER_USER,
     RateLimiter,
 )
-from src.core.security import (
-    PasswordHasher,
-    encrypt_delivery,
-    generate_opaque_token,
-    hash_token,
-)
+from src.core.security import PasswordHasher, hash_token
 from src.db.session import UnitOfWork
 from src.models.enums import OneTimeTokenPurpose, UserStatus
-from src.models.identity import OneTimeToken, RefreshToken, User
+from src.models.identity import RefreshToken, User
 from src.repositories.one_time_tokens import OneTimeTokenRepository
 from src.repositories.refresh_tokens import RefreshTokenRepository
 from src.repositories.users import UserRepository
 from src.services.audit import AuditService
 from src.services.principal_cache import PrincipalCache
-from src.services.sessions import IssuedTokens, RotationInvalid, RotationReuse, SessionService
+from src.services.sessions import (
+    IssuedTokens,
+    Rotated,
+    RotationInvalid,
+    RotationReuse,
+    SessionService,
+)
 from src.services.tenancy import TenantContextService
+from src.services.token_issuer import OneTimeTokenIssuer
 
 
 @dataclass(frozen=True)
@@ -45,7 +47,7 @@ class AuthService:
         self,
         *,
         uow: UnitOfWork,
-        queue: JobQueue,
+        issuer: OneTimeTokenIssuer,
         users: UserRepository,
         refresh_tokens: RefreshTokenRepository,
         one_time_tokens: OneTimeTokenRepository,
@@ -59,7 +61,7 @@ class AuthService:
         settings: Settings,
     ) -> None:
         self._uow = uow
-        self._queue = queue
+        self._issuer = issuer
         self._users = users
         self._refresh_tokens = refresh_tokens
         self._otts = one_time_tokens
@@ -115,6 +117,24 @@ class AuthService:
                     ctx=ctx,
                 )
 
+    async def switch_context(
+        self,
+        *,
+        user_id: UUID,
+        family_id: UUID,
+        presented: str,
+        trainer_id: UUID,
+        ctx: RequestContext,
+    ) -> IssuedTokens:
+        async with self._uow.begin():
+            result = await self._switch_in_transaction(
+                user_id, family_id, presented, trainer_id, ctx
+            )
+        # Raise only after commit so a reuse-triggered family revocation is persisted.
+        if isinstance(result, DomainError):
+            raise result
+        return result
+
     async def request_password_reset(self, email: str) -> None:
         """Always succeeds from the caller's view. Decision A10: unknown emails skip two INSERTs."""
         await self._limiter.hit(PASSWORD_RESET_PER_EMAIL, email)
@@ -122,10 +142,10 @@ class AuthService:
             user = await self._users.find_by_email(email)
             if user is None or user.status is not UserStatus.ACTIVE:
                 return
-            await self._issue_token(
-                user,
+            await self._issuer.issue(
+                user.id,
                 OneTimeTokenPurpose.PASSWORD_RESET,
-                self._settings.password_reset_ttl_minutes * 60,
+                timedelta(minutes=self._settings.password_reset_ttl_minutes),
                 JobName.SEND_PASSWORD_RESET,
             )
 
@@ -165,10 +185,10 @@ class AuthService:
             user = await self._users.get_by_id(user_id)
             if user is None or user.is_email_verified:
                 return  # already verified: still 202, nothing sent
-            await self._issue_token(
-                user,
+            await self._issuer.issue(
+                user.id,
                 OneTimeTokenPurpose.EMAIL_VERIFY,
-                self._settings.email_verify_ttl_hours * 3600,
+                timedelta(hours=self._settings.email_verify_ttl_hours),
                 JobName.SEND_VERIFICATION_EMAIL,
             )
 
@@ -227,6 +247,45 @@ class AuthService:
                 target_id=user_id,
             )
         await self._cache.invalidate(user_id)
+
+    async def _switch_in_transaction(
+        self, user_id: UUID, family_id: UUID, presented: str, trainer_id: UUID, ctx: RequestContext
+    ) -> IssuedTokens | DomainError:
+        user = await self._users.get_by_id(user_id)
+        if user is None or user.status is not UserStatus.ACTIVE:
+            return DomainError(ErrorCode.UNAUTHENTICATED, "Authentication required.")
+        if not await self._tenancy.is_valid(user, trainer_id):
+            return DomainError(ErrorCode.CONTEXT_NOT_LINKED, "No active link to this trainer.")
+
+        # The link was validated above, in this same transaction, so the guard has nothing to add.
+        outcome = await self._sessions.rotate(
+            presented, ctx=ctx, guard=_allow_switch, family_id=family_id, switch_to=trainer_id
+        )
+        if isinstance(outcome, RotationReuse):
+            return DomainError(ErrorCode.REFRESH_REUSE_DETECTED, "Session revoked. Sign in again.")
+        # A replay that holds a different tenant is a different request, not a retry.
+        if isinstance(outcome, RotationInvalid) or outcome.trainer_id != trainer_id:
+            return DomainError(ErrorCode.REFRESH_INVALID, "Invalid refresh token.")
+        # A replay is a retry, and a switch to the tenant already in use changes nothing: no audit.
+        if isinstance(outcome, Rotated) and outcome.previous_trainer_id != trainer_id:
+            previous = outcome.previous_trainer_id
+            self._audit.record(
+                "auth.context_switched",
+                actor_user_id=user.id,
+                target_type="refresh_family",
+                target_id=outcome.family_id,
+                metadata={
+                    "from": str(previous) if previous is not None else None,
+                    "to": str(outcome.trainer_id),
+                },
+                ctx=ctx,
+            )
+        return self._sessions.access_for(
+            user,
+            family_id=outcome.family_id,
+            trainer_id=outcome.trainer_id,
+            refresh_token=outcome.refresh_token,
+        )
 
     async def _refresh_in_transaction(
         self, presented: str, ctx: RequestContext
@@ -296,29 +355,10 @@ class AuthService:
             return False
         return await self._hasher.verify(user.password_hash, password)
 
-    async def _issue_token(
-        self, user: User, purpose: OneTimeTokenPurpose, ttl_seconds: int, job: JobName
-    ) -> None:
-        now = self._clock.now()
-        raw_token = generate_opaque_token()
-        ott_id = uuid7()
-        await self._otts.supersede_open(user.id, purpose, now)
-        self._otts.add(
-            OneTimeToken(
-                id=ott_id,
-                user_id=user.id,
-                purpose=purpose,
-                token_hash=hash_token(raw_token),
-                delivery_ciphertext=encrypt_delivery(
-                    self._settings.delivery_encryption_key.get_secret_value(),
-                    raw_token,
-                    row_id=ott_id,
-                ),
-                expires_at=now + timedelta(seconds=ttl_seconds),
-            )
-        )
-        # Decision A2: the job gets the row id only; the encrypted token stays on the row.
-        self._queue.enqueue_after_commit(job, job_id=f"{job.value}:{ott_id}", ott_id=str(ott_id))
+
+async def _allow_switch(_successor: RefreshToken) -> bool:
+    """Guard for a switch; receives the successor on a grace replay. Link already validated."""
+    return True
 
 
 def _token_invalid() -> DomainError:

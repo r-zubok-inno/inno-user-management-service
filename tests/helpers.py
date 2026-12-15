@@ -1,5 +1,6 @@
 from collections.abc import Awaitable, Callable
-from datetime import datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from secrets import token_urlsafe
 from uuid import UUID, uuid7
 
 from sqlalchemy import select
@@ -8,8 +9,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.core.config import Settings
 from src.core.ports import JobName
 from src.core.security import PasswordHasher, decrypt_delivery
-from src.models.enums import Role, UserStatus
+from src.models.enums import LinkSource, LinkStatus, Role, ShareLinkKind, UserStatus
 from src.models.identity import OneTimeToken, Profile, User
+from src.models.profiles import (
+    CoachProfile,
+    PlayerProfile,
+    ShareLink,
+    TrainerPlayerLink,
+    TrainerProfile,
+)
 from tests.conftest import STRONG_PASSWORD
 from tests.fakes.queue import InMemoryJobQueue
 
@@ -81,3 +89,110 @@ async def reveal_token(
     )
     assert token is not None
     return token
+
+
+async def create_trainer(
+    session: AsyncSession,
+    hasher: PasswordHasher,
+    *,
+    email: str = "trainer@example.com",
+    slug: str = "acme",
+    business_name: str = "Acme Tennis",
+    status: UserStatus = UserStatus.ACTIVE,
+) -> User:
+    trainer = await create_user(
+        session, hasher, email=email, role=Role.TRAINER, status=status, email_verified=True
+    )
+    async with session.begin():
+        session.add(TrainerProfile(user_id=trainer.id, business_name=business_name, slug=slug))
+    return trainer
+
+
+async def create_coach(
+    session: AsyncSession,
+    hasher: PasswordHasher,
+    trainer: User,
+    *,
+    email: str = "coach@example.com",
+    is_active: bool = True,
+) -> tuple[User, CoachProfile]:
+    coach = await create_user(session, hasher, email=email, role=Role.COACH, email_verified=True)
+    row = CoachProfile(id=uuid7(), user_id=coach.id, trainer_id=trainer.id, is_active=is_active)
+    async with session.begin():
+        session.add(row)
+    return coach, row
+
+
+async def create_player_profile(
+    session: AsyncSession,
+    owner: User,
+    *,
+    display_name: str = "Alex Doe",
+    is_dependent: bool = False,
+    login_user: User | None = None,
+    birth_date: date | None = None,
+) -> PlayerProfile:
+    profile = PlayerProfile(
+        id=uuid7(),
+        owner_user_id=owner.id,
+        login_user_id=login_user.id if login_user else None,
+        display_name=display_name,
+        birth_date=birth_date,
+        is_dependent=is_dependent,
+    )
+    async with session.begin():
+        session.add(profile)
+    return profile
+
+
+async def link_player(
+    session: AsyncSession,
+    trainer: User,
+    profile: PlayerProfile,
+    *,
+    status: LinkStatus = LinkStatus.ACTIVE,
+    linked_at: datetime,
+) -> TrainerPlayerLink:
+    link = TrainerPlayerLink(
+        id=uuid7(),
+        trainer_id=trainer.id,
+        player_profile_id=profile.id,
+        source=LinkSource.PARENT,
+        linked_at=linked_at,
+        status=status,
+    )
+    async with session.begin():
+        session.add(link)
+    return link
+
+
+async def create_share_link(
+    session: AsyncSession,
+    trainer: User,
+    *,
+    kind: ShareLinkKind = ShareLinkKind.PLAYER_STATIC,
+    target_email: str | None = None,
+    expires_at: datetime | None = None,
+    use_count: int = 0,
+    is_active: bool = True,
+) -> ShareLink:
+    coach_only = kind is ShareLinkKind.COACH_UNIQUE
+    if coach_only:
+        # ck_share_links_kind_shape: a coach link needs a target and an expiry.
+        target_email = target_email or "invitee@example.com"
+        expires_at = expires_at or datetime.now(UTC) + timedelta(days=7)
+    link = ShareLink(
+        id=uuid7(),
+        code=token_urlsafe(16),
+        trainer_id=trainer.id,
+        created_by=trainer.id,
+        kind=kind,
+        target_email=target_email,
+        expires_at=expires_at,
+        max_uses=1 if coach_only else None,
+        use_count=use_count,
+        is_active=is_active,
+    )
+    async with session.begin():
+        session.add(link)
+    return link

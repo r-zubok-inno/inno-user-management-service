@@ -1,6 +1,7 @@
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -9,6 +10,7 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from src.core.ports import JobQueue
+from src.db.errors import translate_integrity_error
 
 SessionFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
 
@@ -38,7 +40,9 @@ class UnitOfWork:
         try:
             async with self._session.begin():
                 yield self._session
-        except BaseException:
+        except BaseException as exc:
             self._queue.discard()
+            if isinstance(exc, IntegrityError) and (translated := translate_integrity_error(exc)):
+                raise translated from exc
             raise
         await self._queue.flush()

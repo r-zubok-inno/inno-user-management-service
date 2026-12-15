@@ -14,9 +14,10 @@ from src.core.ports import JobQueue
 from src.core.rate_limit import DEFAULT_PER_IP, DEFAULT_PER_PRINCIPAL, RateLimiter
 from src.core.security import hmac_hash
 from src.models.enums import Role, UserStatus
+from src.repositories.tenancy import TenancyRepository
 from src.repositories.users import UserRepository
 from src.services.auth import AuthService
-from src.services.factory import build_auth_service, build_profile_service
+from src.services.factory import ServiceBuilder
 from src.services.principal_cache import PrincipalCache, PrincipalState
 from src.services.profile import ProfileService
 from src.services.tenancy import TenantContextService
@@ -90,21 +91,13 @@ def get_job_queue(state: StateDep) -> JobQueue:
 async def get_auth_service(
     state: StateDep, session: SessionDep, queue: Annotated[JobQueue, Depends(get_job_queue)]
 ) -> AuthService:
-    return build_auth_service(
-        session=session,
-        queue=queue,
-        clock=state.clock,
-        hasher=state.hasher,
-        codec=state.codec,
-        redis=state.redis,
-        settings=state.settings,
-    )
+    return ServiceBuilder(session=session, queue=queue, deps=state.service_deps()).auth()
 
 
 async def get_profile_service(
-    session: SessionDep, queue: Annotated[JobQueue, Depends(get_job_queue)]
+    state: StateDep, session: SessionDep, queue: Annotated[JobQueue, Depends(get_job_queue)]
 ) -> ProfileService:
-    return build_profile_service(session=session, queue=queue)
+    return ServiceBuilder(session=session, queue=queue, deps=state.service_deps()).profile()
 
 
 async def get_principal(
@@ -192,7 +185,9 @@ async def _load_state(
             status=user.status,
             must_change_password=user.must_change_password,
             email_verified=user.is_email_verified,
-            context_valid=await TenantContextService().is_valid(user, trainer_id),
+            context_valid=await TenantContextService(TenancyRepository(session)).is_valid(
+                user, trainer_id
+            ),
         )
     await cache.set(user_id, trainer_id, loaded, generation=generation)
     return loaded

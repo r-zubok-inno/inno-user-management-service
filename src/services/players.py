@@ -1,0 +1,242 @@
+from asyncio import timeout
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import date, datetime
+from uuid import UUID, uuid7
+
+from src.core.errors import DomainError, ErrorCode
+from src.core.pagination import Cursor, PageRequest, build_page
+from src.core.ports import Clock, RsvpGateway
+from src.db.session import UnitOfWork
+from src.models.enums import Gender, LinkSource, LinkStatus
+from src.models.profiles import PlayerProfile, TrainerPlayerLink
+from src.repositories.players import LinkRow, PlayerRepository
+from src.repositories.tenancy import TenancyRepository
+from src.services.principal_cache import PrincipalCache
+
+MIN_AGE = 1
+_RSVP_TIMEOUT_SECONDS = 3.0
+_DELETE_ATTEMPTS = 3
+MAX_AGE = 18
+_EDITABLE = frozenset(
+    {
+        "display_name",
+        "birth_date",
+        "gender",
+        "school",
+        "jersey_number",
+        "emergency_contact",
+        "token_spend_requires_approval",
+    }
+)
+
+type FieldValue = str | int | bool | date | Gender | dict[str, str | None] | None
+
+
+@dataclass(frozen=True)
+class NewDependent:
+    display_name: str
+    birth_date: date
+    gender: Gender
+    school: str | None
+    jersey_number: int | None
+    emergency_contact: dict[str, str | None] | None
+    trainer_ids: Sequence[UUID]
+    token_spend_requires_approval: bool
+
+
+@dataclass(frozen=True)
+class PlayerView:
+    profile: PlayerProfile
+    links: list[LinkRow]
+
+
+def age_in_years(birth_date: date, today: date) -> int:
+    years = today.year - birth_date.year
+    if (today.month, today.day) < (birth_date.month, birth_date.day):
+        years -= 1
+    return years
+
+
+class PlayerService:
+    def __init__(
+        self,
+        *,
+        uow: UnitOfWork,
+        players: PlayerRepository,
+        tenancy: TenancyRepository,
+        rsvp: RsvpGateway,
+        principal_cache: PrincipalCache,
+        clock: Clock,
+    ) -> None:
+        self._uow = uow
+        self._players = players
+        self._tenancy = tenancy
+        self._rsvp = rsvp
+        self._cache = principal_cache
+        self._clock = clock
+
+    async def create(
+        self, owner_id: UUID, data: NewDependent, *, allow_duplicate: bool
+    ) -> PlayerView:
+        async with self._uow.begin():
+            await self.forbid_child(owner_id)
+            self._check_age(data.birth_date)
+            linked = set(await self._tenancy.player_trainer_ids(owner_id))
+            if not set(data.trainer_ids) <= linked:
+                raise _not_found()
+            duplicate = await self._players.has_duplicate(
+                owner_id, data.display_name, data.birth_date
+            )
+            if duplicate and not allow_duplicate:
+                raise DomainError(ErrorCode.DUPLICATE_PLAYER, "A dependent with this name exists.")
+            profile = PlayerProfile(
+                id=uuid7(),
+                owner_user_id=owner_id,
+                display_name=data.display_name,
+                birth_date=data.birth_date,
+                gender=data.gender,
+                school=data.school,
+                jersey_number=data.jersey_number,
+                is_dependent=True,
+                emergency_contact=data.emergency_contact,
+                token_spend_requires_approval=data.token_spend_requires_approval,
+            )
+            self._players.add(profile)
+            now = self._clock.now()
+            for trainer_id in dict.fromkeys(data.trainer_ids):
+                self._players.add_link(_new_link(trainer_id, profile.id, now))
+            return await self._view(profile)
+
+    async def list_dependents(
+        self, owner_id: UUID, page: PageRequest
+    ) -> tuple[list[PlayerView], str | None]:
+        async with self._uow.begin():
+            rows = await self._players.list_owned_dependents(owner_id, page)
+            profiles, next_cursor = build_page(
+                rows, page.limit, key=lambda row: Cursor(row.created_at, row.id)
+            )
+            links = await self._players.links_for([profile.id for profile in profiles])
+            views = [PlayerView(profile, links.get(profile.id, [])) for profile in profiles]
+            return views, next_cursor
+
+    async def get(self, owner_id: UUID, player_id: UUID) -> PlayerView:
+        async with self._uow.begin():
+            return await self._view(await self._owned(owner_id, player_id))
+
+    async def update(
+        self,
+        owner_id: UUID,
+        player_id: UUID,
+        changes: Mapping[str, FieldValue],
+        *,
+        allow_duplicate: bool = False,
+    ) -> PlayerView:
+        """`changes` is `model_dump(exclude_unset=True)` of the request."""
+        async with self._uow.begin():
+            profile = await self._owned(owner_id, player_id)
+            birth_date = changes.get("birth_date")
+            if isinstance(birth_date, date):
+                self._check_age(birth_date)
+            new_name = changes.get("display_name", profile.display_name)
+            new_birth_date = birth_date if isinstance(birth_date, date) else profile.birth_date
+            identity_changed = (new_name, new_birth_date) != (
+                profile.display_name,
+                profile.birth_date,
+            )
+            # The create-time duplicate rule must not be bypassable through PATCH.
+            if identity_changed and new_birth_date is not None and not allow_duplicate:
+                await self._ensure_not_duplicate(
+                    owner_id, str(new_name), new_birth_date, profile.id
+                )
+            for name, new_value in changes.items():
+                if name in _EDITABLE:
+                    setattr(profile, name, new_value)
+            return await self._view(profile)
+
+    async def delete(self, owner_id: UUID, player_id: UUID) -> None:
+        """Soft delete. The RSVP call runs outside every DB transaction.
+
+        Phase 1 reads the active trainer ids without locks, phase 2 checks commitments with no
+        connection held, phase 3 locks and deactivates. If a link appeared between phases 1 and 3
+        the check is repeated. A booking made on the RSVP side after phase 2 is a known
+        check-then-act gap that Epic-02 must close on its own side.
+        """
+        for _ in range(_DELETE_ATTEMPTS):
+            async with self._uow.begin():
+                await self.forbid_child(owner_id)
+                profile = await self._owned(owner_id, player_id)
+                checked = {link.trainer_id for link in await self._players.active_links(profile.id)}
+            await self._ensure_no_commitments(player_id, sorted(checked))
+            async with self._uow.begin():
+                profile = await self._owned(owner_id, player_id, for_update=True)
+                links = await self._players.active_links(profile.id, for_update=True)
+                if {link.trainer_id for link in links} <= checked:
+                    for link in links:
+                        link.status = LinkStatus.INACTIVE
+                    profile.is_active = False
+                    login_user_id = profile.login_user_id
+                    break
+        else:
+            raise DomainError(ErrorCode.NOT_AVAILABLE, "Links keep changing; retry the request.")
+        if login_user_id is not None:
+            await self._cache.invalidate(login_user_id)
+
+    async def forbid_child(self, user_id: UUID) -> None:
+        """Shared with the link and child-login operations."""
+        if await self._players.is_child_login(user_id):
+            raise DomainError(ErrorCode.CHILD_FORBIDDEN, "Child accounts cannot do this.")
+
+    async def _owned(
+        self, owner_id: UUID, player_id: UUID, *, for_update: bool = False
+    ) -> PlayerProfile:
+        profile = await self._players.get_owned_dependent(
+            owner_id, player_id, for_update=for_update
+        )
+        if profile is None:
+            raise _not_found()
+        return profile
+
+    async def _view(self, profile: PlayerProfile) -> PlayerView:
+        links = await self._players.links_for([profile.id])
+        return PlayerView(profile, links.get(profile.id, []))
+
+    async def _ensure_no_commitments(self, player_id: UUID, trainer_ids: Sequence[UUID]) -> None:
+        if not trainer_ids:
+            return
+        try:
+            async with timeout(_RSVP_TIMEOUT_SECONDS):
+                blocked = await self._rsvp.has_future_paid_commitments(
+                    player_profile_id=player_id, trainer_ids=trainer_ids
+                )
+        except TimeoutError as exc:
+            raise DomainError(ErrorCode.NOT_AVAILABLE, "Booking service did not respond.") from exc
+        if blocked:
+            raise DomainError(ErrorCode.ACTIVE_COMMITMENTS, "A paid booking blocks this change.")
+
+    async def _ensure_not_duplicate(
+        self, owner_id: UUID, display_name: str, birth_date: date, player_id: UUID
+    ) -> None:
+        if await self._players.has_duplicate(
+            owner_id, display_name, birth_date, exclude_player_id=player_id
+        ):
+            raise DomainError(ErrorCode.DUPLICATE_PLAYER, "A dependent with this name exists.")
+
+    def _check_age(self, birth_date: date) -> None:
+        if not MIN_AGE <= age_in_years(birth_date, self._clock.now().date()) <= MAX_AGE:
+            raise DomainError(ErrorCode.INVALID_AGE, "Dependents must be 1 to 18 years old.")
+
+
+def _new_link(trainer_id: UUID, player_id: UUID, now: datetime) -> TrainerPlayerLink:
+    return TrainerPlayerLink(
+        id=uuid7(),
+        trainer_id=trainer_id,
+        player_profile_id=player_id,
+        source=LinkSource.PARENT,
+        linked_at=now,
+        status=LinkStatus.ACTIVE,
+    )
+
+
+def _not_found() -> DomainError:
+    return DomainError(ErrorCode.NOT_FOUND, "Not found.")

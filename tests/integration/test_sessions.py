@@ -1,4 +1,5 @@
 from datetime import timedelta
+from uuid import uuid4
 
 from pytest import fixture, mark
 from sqlalchemy import select
@@ -7,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.core.context import RequestContext
 from src.core.security import AccessTokenCodec, PasswordHasher, hash_token
 from src.models.audit import AuditLog
-from src.models.identity import User
+from src.models.identity import RefreshToken, User
 from src.repositories.audit import AuditRepository
 from src.repositories.refresh_tokens import RefreshTokenRepository
 from src.services.audit import AuditService
@@ -20,7 +21,7 @@ from src.services.sessions import (
     SessionService,
 )
 from tests.fakes.clock import FrozenClock
-from tests.helpers import create_user, read
+from tests.helpers import create_trainer, create_user, read
 
 pytestmark = mark.integration
 
@@ -177,3 +178,62 @@ async def test__sessions__grace_replay_refused_by_guard_revokes_without_reuse_au
     assert isinstance(retry, RotationInvalid)
     assert isinstance(successor, RotationInvalid)  # family was revoked
     assert audit_rows.all() == []  # no false theft signal
+
+
+async def test__sessions__switch_to_stores_new_tenant_on_successor(
+    db_session: AsyncSession, sessions: SessionService, hasher: PasswordHasher
+) -> None:
+    _, issued = await _issue(db_session, sessions, hasher)
+    target = (await create_trainer(db_session, hasher)).id
+
+    async with db_session.begin():
+        outcome = await sessions.rotate(
+            issued.refresh_token, ctx=_CTX, guard=_allow, switch_to=target
+        )
+
+    assert isinstance(outcome, Rotated) and outcome.trainer_id == target
+    successor = await read(
+        db_session,
+        lambda s: RefreshTokenRepository(s).get_by_hash(hash_token(outcome.refresh_token)),
+    )
+    assert successor is not None and successor.trainer_id == target
+
+
+async def test__sessions__foreign_family_is_invalid_and_leaves_token_usable(
+    db_session: AsyncSession, sessions: SessionService, hasher: PasswordHasher
+) -> None:
+    _, issued = await _issue(db_session, sessions, hasher)
+
+    async with db_session.begin():
+        outcome = await sessions.rotate(
+            issued.refresh_token, ctx=_CTX, guard=_allow, family_id=uuid4()
+        )
+
+    row = await read(
+        db_session,
+        lambda s: RefreshTokenRepository(s).get_by_hash(hash_token(issued.refresh_token)),
+    )
+    assert isinstance(outcome, RotationInvalid)
+    assert row is not None and row.consumed_at is None and row.revoked_at is None
+
+
+async def test__sessions__replay_of_a_switch_reports_the_successor_tenant_and_guards_it(
+    db_session: AsyncSession, sessions: SessionService, hasher: PasswordHasher
+) -> None:
+    _, issued = await _issue(db_session, sessions, hasher)
+    target = (await create_trainer(db_session, hasher)).id
+    seen: list[object] = []
+
+    async def record(token: RefreshToken) -> bool:
+        seen.append(token.trainer_id)
+        return True
+
+    async with db_session.begin():
+        await sessions.rotate(issued.refresh_token, ctx=_CTX, guard=_allow, switch_to=target)
+    async with db_session.begin():
+        replay = await sessions.rotate(
+            issued.refresh_token, ctx=_CTX, guard=record, switch_to=target
+        )
+
+    assert isinstance(replay, Replayed) and replay.trainer_id == target
+    assert seen == [target]  # the guard judged the successor, not the consumed token

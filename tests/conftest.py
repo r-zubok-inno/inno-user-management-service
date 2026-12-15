@@ -3,16 +3,21 @@ from datetime import UTC, datetime
 
 from alembic.command import upgrade
 from alembic.config import Config
+from fakeredis import FakeAsyncRedis
 from pytest import MonkeyPatch, fixture
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, create_async_engine
 from testcontainers.community.postgres import PostgresContainer
 
 from src.core.config import Settings
-from src.core.security import PasswordHasher
+from src.core.security import AccessTokenCodec, PasswordHasher
 from src.db.session import SessionFactory
+from src.services.factory import ServiceBuilder, ServiceDeps
 from tests.fakes.clock import FrozenClock
+from tests.fakes.queue import InMemoryJobQueue
+from tests.fakes.rsvp import FakeRsvpGateway
 from tests.fakes.session import borrow
+from tests.fakes.storage import InMemoryObjectStorage
 
 APP_ROLE = "app_rw"
 STRONG_PASSWORD = "correct-horse-battery-staple-91"
@@ -47,6 +52,66 @@ def hasher(settings: Settings) -> PasswordHasher:
 @fixture
 def clock() -> FrozenClock:
     return FrozenClock(START)
+
+
+@fixture
+def codec(settings: Settings, clock: FrozenClock) -> AccessTokenCodec:
+    return AccessTokenCodec(
+        signing_key=settings.jwt_signing_key.get_secret_value(),
+        kid=settings.jwt_kid,
+        ttl=settings.access_ttl,
+        clock=clock,
+    )
+
+
+@fixture
+async def redis() -> AsyncIterator[FakeAsyncRedis]:
+    client = FakeAsyncRedis()
+    yield client
+    await client.aclose()
+
+
+@fixture
+def job_queue() -> InMemoryJobQueue:
+    return InMemoryJobQueue()
+
+
+@fixture
+def object_storage(clock: FrozenClock) -> InMemoryObjectStorage:
+    return InMemoryObjectStorage(clock)
+
+
+@fixture
+def rsvp() -> FakeRsvpGateway:
+    return FakeRsvpGateway()
+
+
+@fixture
+def service_deps(
+    settings: Settings,
+    clock: FrozenClock,
+    hasher: PasswordHasher,
+    codec: AccessTokenCodec,
+    redis: FakeAsyncRedis,
+    object_storage: InMemoryObjectStorage,
+    rsvp: FakeRsvpGateway,
+) -> ServiceDeps:
+    return ServiceDeps(
+        clock=clock,
+        settings=settings,
+        hasher=hasher,
+        codec=codec,
+        redis=redis,
+        storage=object_storage,
+        rsvp=rsvp,
+    )
+
+
+@fixture
+def builder(
+    db_session: AsyncSession, job_queue: InMemoryJobQueue, service_deps: ServiceDeps
+) -> ServiceBuilder:
+    return ServiceBuilder(session=db_session, queue=job_queue, deps=service_deps)
 
 
 @fixture(scope="session")
@@ -107,7 +172,11 @@ async def clean_committed_data(migrated_engine: AsyncEngine) -> AsyncIterator[No
 
 async def _truncate(connection: AsyncConnection) -> None:
     await connection.execute(
-        text("TRUNCATE audit_log, one_time_tokens, refresh_tokens, profiles, users CASCADE")
+        text(
+            "TRUNCATE audit_log, availability_windows, share_link_events, trainer_player_links, "
+            "share_links, player_profiles, coach_profiles, trainer_profiles, one_time_tokens, "
+            "refresh_tokens, profiles, users CASCADE"
+        )
     )
 
 

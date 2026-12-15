@@ -57,3 +57,16 @@ class UpdateMe(StrictRequest):
 class ChangePasswordRequest(StrictRequest):
     current_password: str = Field(min_length=1, max_length=128)
     new_password: Password
+
+
+class ContextItem(BaseModel):
+    trainer_id: UUID
+    business_name: str
+    slug: str
+    logo_url: str | None
+    is_current: bool
+    linked_player_profile_ids: list[UUID]
+
+
+class ContextsResponse(BaseModel):
+    items: list[ContextItem]

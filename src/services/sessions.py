@@ -33,6 +33,7 @@ class Rotated:
     family_id: UUID
     trainer_id: UUID | None
     refresh_token: str
+    previous_trainer_id: UUID | None
 
 
 @dataclass(frozen=True)
@@ -100,24 +101,39 @@ class SessionService:
         return IssuedTokens(access, refresh_token, self._codec.expires_in, trainer_id)
 
     async def rotate(
-        self, presented: str, *, ctx: RequestContext, guard: RefreshGuard
+        self,
+        presented: str,
+        *,
+        ctx: RequestContext,
+        guard: RefreshGuard,
+        family_id: UUID | None = None,
+        switch_to: UUID | None = None,
     ) -> RotationOutcome:
+        """`family_id` pins the token to the caller's session; `switch_to` re-targets the tenant."""
         now = self._clock.now()
         row = await self._tokens.get_by_hash_for_update(hash_token(presented))
-        if row is None or row.revoked_at is not None or row.expires_at <= now:
+        is_foreign_family = row is not None and family_id is not None and row.family_id != family_id
+        if row is None or row.revoked_at is not None or row.expires_at <= now or is_foreign_family:
             return RotationInvalid()
         if row.consumed_at is not None:
             return await self._handle_consumed(row, presented, now, ctx, guard)
         if not await guard(row):
             return RotationInvalid()
+        trainer_id = switch_to if switch_to is not None else row.trainer_id
         successor_id, successor_plaintext = self._new_refresh_row(
-            row.user_id, row.family_id, row.trainer_id, ctx
+            row.user_id, row.family_id, trainer_id, ctx
         )
         await self._tokens.flush()
         row.consumed_at = now
         row.successor_id = successor_id
         row.grace_ciphertext = encrypt_grace(presented, successor_plaintext)
-        return Rotated(row.user_id, row.family_id, row.trainer_id, successor_plaintext)
+        return Rotated(
+            user_id=row.user_id,
+            family_id=row.family_id,
+            trainer_id=trainer_id,
+            refresh_token=successor_plaintext,
+            previous_trainer_id=row.trainer_id,
+        )
 
     async def revoke_family(self, family_id: UUID) -> None:
         await self._tokens.revoke_family(family_id, self._clock.now())
@@ -132,8 +148,9 @@ class SessionService:
     ) -> RotationOutcome:
         replay = await self._try_replay(row, presented, now)
         if replay is not None:
-            if await guard(row):
-                return replay
+            replayed, successor = replay
+            if await guard(successor):
+                return replayed
             # A legitimate retry the guard refuses (user disabled, link removed) is not theft:
             # revoke, but do not raise a reuse signal for security monitoring.
             await self._tokens.revoke_family(row.family_id, now)
@@ -150,7 +167,7 @@ class SessionService:
 
     async def _try_replay(
         self, row: RefreshToken, presented: str, now: datetime
-    ) -> Replayed | None:
+    ) -> tuple[Replayed, RefreshToken] | None:
         if (
             row.consumed_at is None
             or now - row.consumed_at > self._grace
@@ -168,7 +185,7 @@ class SessionService:
             or successor.expires_at <= now
         ):
             return None
-        return Replayed(row.user_id, row.family_id, row.trainer_id, plaintext)
+        return Replayed(row.user_id, row.family_id, successor.trainer_id, plaintext), successor
 
     def _new_refresh_row(
         self, user_id: UUID, family_id: UUID, trainer_id: UUID | None, ctx: RequestContext
