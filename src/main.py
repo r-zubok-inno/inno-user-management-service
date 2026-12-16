@@ -2,6 +2,7 @@ from fastapi import FastAPI
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from src.api.errors import register_exception_handlers
+from src.api.impersonation import impersonation_audit_middleware
 from src.api.lifespan import lifespan
 from src.api.middleware import request_id_middleware
 from src.api.state import AppState
@@ -21,6 +22,8 @@ def create_app(state: AppState | None = None) -> FastAPI:
     )
     if state is not None:
         app.state.app_state = state
+    # Registered first = inner: the request id is already bound when the audit row is written.
+    app.middleware("http")(impersonation_audit_middleware)
     app.middleware("http")(request_id_middleware)
     # Outermost: request.client must be the real client before any dependency or limiter reads it.
     app.add_middleware(ProxyHeadersMiddleware, trusted_hosts=settings.forwarded_allow_ips)
