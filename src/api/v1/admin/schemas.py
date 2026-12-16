@@ -1,7 +1,8 @@
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field, ValidationInfo, field_validator
+from pydantic import BaseModel, EmailStr, Field, ValidationInfo, field_validator
 
 from src.api.v1.auth.schemas import TokenPair, to_token_pair
 from src.api.v1.common.schemas import Role, StrictRequest, Timezone, UserStatus, known_timezone
@@ -117,3 +118,25 @@ def to_detail(view: AdminUserView) -> AdminUserDetail:
             else None
         ),
     )
+
+
+class ProvisionTrainer(StrictRequest):
+    email: EmailStr
+    first_name: str = Field(min_length=1, max_length=100)
+    last_name: str = Field(min_length=1, max_length=100)
+    business_name: str = Field(min_length=1, max_length=150)
+    slug: str = Field(min_length=3, max_length=60, pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+    timezone: Timezone
+
+    @field_validator("timezone")
+    @classmethod
+    def _known_timezone(cls, value: str) -> str:
+        return known_timezone(value)
+
+
+class ProvisionTrainerResponse(BaseModel):
+    id: UUID
+    email: str
+    business_name: str
+    slug: str
+    status: Literal["pending"] = "pending"

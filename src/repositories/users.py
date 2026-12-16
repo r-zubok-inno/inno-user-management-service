@@ -10,8 +10,11 @@ class UserRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
-    def add(self, user: User, profile: Profile) -> None:
-        self._session.add_all([user, profile])
+    async def add(self, user: User, profile: Profile) -> None:
+        """No ORM relationship links the two rows, so flush the FK parent first."""
+        self._session.add(user)
+        await self._session.flush()
+        self._session.add(profile)
 
     async def get_by_id(self, user_id: UUID) -> User | None:
         return await self._session.get(User, user_id)

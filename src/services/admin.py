@@ -1,16 +1,18 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
-from uuid import UUID
+from datetime import timedelta
+from secrets import token_urlsafe
+from uuid import UUID, uuid7
 
 from src.core.config import Settings
 from src.core.context import RequestContext
 from src.core.errors import DomainError, ErrorCode
 from src.core.pagination import Cursor, PageRequest, build_page
-from src.core.ports import Clock
-from src.core.rate_limit import RateLimiter
+from src.core.ports import Clock, JobName
+from src.core.rate_limit import RESEND_INVITE_PER_TARGET, RateLimiter
 from src.core.security import PasswordHasher
 from src.db.session import UnitOfWork
-from src.models.enums import UserStatus
+from src.models.enums import OneTimeTokenPurpose, Role, UserStatus
 from src.models.identity import Profile, User
 from src.models.profiles import CoachProfile, TrainerProfile
 from src.repositories.admin import AdminRepository, UserFilter
@@ -33,6 +35,16 @@ class AdminUserView:
     profile: Profile
     trainer: TrainerProfile | None
     coach: CoachProfile | None
+
+
+@dataclass(frozen=True)
+class NewTrainer:
+    email: str
+    first_name: str
+    last_name: str
+    business_name: str
+    slug: str
+    timezone: str
 
 
 class AdminService:
@@ -124,6 +136,73 @@ class AdminService:
             await self._cache.invalidate(user_id)
         return view
 
+    async def provision_trainer(
+        self, *, admin_id: UUID, data: NewTrainer, ctx: RequestContext
+    ) -> tuple[User, TrainerProfile]:
+        # Unusable random password (FR-020); hashed outside any transaction (argon2 is slow).
+        password_hash = await self._hasher.hash(token_urlsafe(32))
+        async with self._uow.begin():
+            user = User(
+                id=uuid7(),
+                email=data.email,
+                password_hash=password_hash,
+                role=Role.TRAINER,
+                status=UserStatus.PENDING,
+                must_change_password=True,
+            )
+            trainer = TrainerProfile(
+                user_id=user.id, business_name=data.business_name, slug=data.slug
+            )
+            await self._users.add(
+                user,
+                Profile(
+                    user_id=user.id,
+                    first_name=data.first_name,
+                    last_name=data.last_name,
+                    timezone=data.timezone,
+                ),
+            )
+            self._admin.add_trainer_profile(trainer)
+            # Duplicates surface here as IntegrityError and UnitOfWork translates the constraint
+            # name to EMAIL_TAKEN / SLUG_TAKEN. No pre-check: it would race anyway.
+            await self._admin.flush()
+            await self._issue_invite(user.id)
+            self._audit.record(
+                "trainer.created",
+                actor_user_id=admin_id,
+                target_type="user",
+                target_id=user.id,
+                metadata={"slug": data.slug},
+                ctx=ctx,
+            )
+        return user, trainer
+
+    async def resend_invite(self, *, admin_id: UUID, user_id: UUID, ctx: RequestContext) -> None:
+        await self._limiter.hit(RESEND_INVITE_PER_TARGET, str(user_id))
+        async with self._uow.begin():
+            user = await self._users.get_for_update(user_id)
+            if user is None:
+                raise _not_found()
+            if user.role is not Role.TRAINER or user.status is not UserStatus.PENDING:
+                raise DomainError(
+                    ErrorCode.INVALID_STATE_TRANSITION, "Only a pending trainer can be re-invited."
+                )
+            await self._issue_invite(user.id)
+            self._audit.record(
+                "trainer.invite_resent",
+                actor_user_id=admin_id,
+                target_type="user",
+                target_id=user.id,
+                ctx=ctx,
+            )
+
+    async def erase(
+        self, *, admin_id: UUID, user_id: UUID, reason: str | None, ctx: RequestContext
+    ) -> ErasureResult:
+        return await self._erasure.erase(
+            admin_id=admin_id, target_id=user_id, reason=reason, ctx=ctx
+        )
+
     async def _view(self, user: User) -> AdminUserView:
         profile = await self._users.get_profile(user.id)
         if profile is None:
@@ -135,11 +214,12 @@ class AdminService:
             coach=await self._admin.coach_profile(user.id),
         )
 
-    async def erase(
-        self, *, admin_id: UUID, user_id: UUID, reason: str | None, ctx: RequestContext
-    ) -> ErasureResult:
-        return await self._erasure.erase(
-            admin_id=admin_id, target_id=user_id, reason=reason, ctx=ctx
+    async def _issue_invite(self, user_id: UUID) -> None:
+        await self._issuer.issue(
+            user_id,
+            OneTimeTokenPurpose.TRAINER_SETUP,
+            timedelta(hours=self._settings.trainer_setup_ttl_hours),
+            JobName.SEND_TRAINER_INVITE,
         )
 
 

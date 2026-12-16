@@ -1,3 +1,4 @@
+from http import HTTPStatus
 from typing import Annotated
 from uuid import UUID
 
@@ -11,16 +12,19 @@ from src.api.v1.admin.schemas import (
     AdminUserSummary,
     ImpersonateRequest,
     ImpersonationResponse,
+    ProvisionTrainer,
+    ProvisionTrainerResponse,
     to_detail,
     to_impersonation_response,
     to_summary,
 )
+from src.api.v1.auth.schemas import AcceptedResponse
 from src.api.v1.common.pagination import PageDep
 from src.api.v1.common.responses import error_responses
 from src.api.v1.common.schemas import CursorPage, Role, UserStatus
 from src.core.errors import ErrorCode
 from src.repositories.admin import UserFilter
-from src.services.admin import AdminService
+from src.services.admin import AdminService, NewTrainer
 from src.services.impersonation import ImpersonationService
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -118,3 +122,46 @@ async def update_user(
         ctx=ctx,
     )
     return to_detail(view)
+
+
+@router.post(
+    "/users/trainers",
+    status_code=HTTPStatus.CREATED,
+    response_model=ProvisionTrainerResponse,
+    summary="Provision a trainer",
+    operation_id="admin_provision_trainer",
+    responses=error_responses(
+        *_COMMON_ERRORS, ErrorCode.EMAIL_TAKEN, ErrorCode.SLUG_TAKEN, ErrorCode.VALIDATION_ERROR
+    ),
+)
+async def provision_trainer(
+    body: ProvisionTrainer, admin: _AdminDep, ctx: RequestContextDep, service: _AdminServiceDep
+) -> ProvisionTrainerResponse:
+    user, trainer = await service.provision_trainer(
+        admin_id=admin.user_id,
+        data=NewTrainer(**body.model_dump()),
+        ctx=ctx,
+    )
+    return ProvisionTrainerResponse(
+        id=user.id, email=user.email, business_name=trainer.business_name, slug=trainer.slug
+    )
+
+
+@router.post(
+    "/users/{user_id}/resend-invite",
+    status_code=HTTPStatus.ACCEPTED,
+    response_model=AcceptedResponse,
+    summary="Re-send the trainer invite",
+    operation_id="admin_resend_invite",
+    responses=error_responses(
+        *_COMMON_ERRORS,
+        ErrorCode.NOT_FOUND,
+        ErrorCode.INVALID_STATE_TRANSITION,
+        ErrorCode.RATE_LIMITED,
+    ),
+)
+async def resend_invite(
+    user_id: UUID, admin: _AdminDep, ctx: RequestContextDep, service: _AdminServiceDep
+) -> AcceptedResponse:
+    await service.resend_invite(admin_id=admin.user_id, user_id=user_id, ctx=ctx)
+    return AcceptedResponse()
