@@ -14,6 +14,7 @@ from src.api.v1.admin.schemas import (
     ImpersonationResponse,
     ProvisionTrainer,
     ProvisionTrainerResponse,
+    StatusChangeRequest,
     to_detail,
     to_impersonation_response,
     to_summary,
@@ -165,3 +166,57 @@ async def resend_invite(
 ) -> AcceptedResponse:
     await service.resend_invite(admin_id=admin.user_id, user_id=user_id, ctx=ctx)
     return AcceptedResponse()
+
+
+@router.post(
+    "/users/{user_id}/deactivate",
+    response_model=AdminUserDetail,
+    summary="Deactivate a user",
+    operation_id="admin_deactivate_user",
+    responses=error_responses(
+        *_COMMON_ERRORS,
+        ErrorCode.FORBIDDEN,
+        ErrorCode.IMPERSONATION_FORBIDDEN,
+        ErrorCode.NOT_FOUND,
+        ErrorCode.USER_ERASED,
+        ErrorCode.INVALID_STATE_TRANSITION,
+    ),
+)
+async def deactivate_user(
+    user_id: UUID,
+    admin: _AdminDep,
+    ctx: RequestContextDep,
+    service: _AdminServiceDep,
+    body: StatusChangeRequest | None = None,
+) -> AdminUserDetail:
+    view = await service.deactivate(
+        admin_id=admin.user_id, user_id=user_id, reason=body.reason if body else None, ctx=ctx
+    )
+    return to_detail(view)
+
+
+@router.post(
+    "/users/{user_id}/reactivate",
+    response_model=AdminUserDetail,
+    summary="Reactivate a user",
+    operation_id="admin_reactivate_user",
+    responses=error_responses(
+        *_COMMON_ERRORS,
+        ErrorCode.FORBIDDEN,
+        ErrorCode.IMPERSONATION_FORBIDDEN,
+        ErrorCode.NOT_FOUND,
+        ErrorCode.USER_ERASED,
+        ErrorCode.INVALID_STATE_TRANSITION,
+    ),
+)
+async def reactivate_user(
+    user_id: UUID,
+    admin: _AdminDep,
+    ctx: RequestContextDep,
+    service: _AdminServiceDep,
+    body: StatusChangeRequest | None = None,
+) -> AdminUserDetail:
+    view = await service.reactivate(
+        admin_id=admin.user_id, user_id=user_id, reason=body.reason if body else None, ctx=ctx
+    )
+    return to_detail(view)

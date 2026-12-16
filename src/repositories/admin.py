@@ -7,7 +7,7 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from src.core.pagination import PageRequest
 from src.models.enums import LinkStatus, Role, UserStatus
-from src.models.identity import Profile, User
+from src.models.identity import Profile, User, UserStatusChange
 from src.models.profiles import CoachProfile, PlayerProfile, TrainerPlayerLink, TrainerProfile
 from src.repositories.keyset import keyset_after
 
@@ -61,6 +61,9 @@ class AdminRepository:
             )
         result = await self._session.execute(statement)
         return [(row[0], row[1]) for row in result.all()]
+
+    def add_status_change(self, row: UserStatusChange) -> None:
+        self._session.add(row)
 
     async def trainer_profile(self, user_id: UUID) -> TrainerProfile | None:
         return await self._session.get(TrainerProfile, user_id)

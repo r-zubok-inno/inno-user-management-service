@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import CompoundSelect, and_, func, or_, select, union
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -131,6 +131,34 @@ class TenancyRepository:
         for trainer_id, profile_id in result.all():
             grouped.setdefault(trainer_id, []).append(profile_id)
         return grouped
+
+    async def tenant_user_ids(self, trainer_id: UUID) -> list[UUID]:
+        """Users whose cached tenant context can change with the trainer status (D-08).
+
+        Only active links of active profiles and active coaches: ended links and inactive coaches
+        already cache `context_valid = false` and do not depend on the trainer status.
+        """
+        active_links = (
+            TrainerPlayerLink.trainer_id == trainer_id,
+            TrainerPlayerLink.status == LinkStatus.ACTIVE,
+            PlayerProfile.is_active.is_(True),
+        )
+        owners = (
+            select(PlayerProfile.owner_user_id)
+            .join(TrainerPlayerLink, TrainerPlayerLink.player_profile_id == PlayerProfile.id)
+            .where(*active_links)
+        )
+        child_logins = (
+            select(PlayerProfile.login_user_id)
+            .join(TrainerPlayerLink, TrainerPlayerLink.player_profile_id == PlayerProfile.id)
+            .where(*active_links, PlayerProfile.login_user_id.is_not(None))
+        )
+        coaches = select(CoachProfile.user_id).where(
+            CoachProfile.trainer_id == trainer_id, CoachProfile.is_active.is_(True)
+        )
+        tenant_users: CompoundSelect[tuple[UUID]] = union(owners, child_logins, coaches)
+        rows = await self._session.execute(tenant_users)
+        return [UUID(str(row[0])) for row in rows.all()]
 
 
 def redeemable_share_link_clause(now: datetime) -> ColumnElement[bool]:

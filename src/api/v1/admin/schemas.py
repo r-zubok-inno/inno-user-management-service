@@ -140,3 +140,7 @@ class ProvisionTrainerResponse(BaseModel):
     business_name: str
     slug: str
     status: Literal["pending"] = "pending"
+
+
+class StatusChangeRequest(StrictRequest):
+    reason: str | None = Field(default=None, max_length=500)

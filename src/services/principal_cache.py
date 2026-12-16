@@ -1,5 +1,6 @@
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Sequence
 from dataclasses import dataclass
+from itertools import batched
 from json import dumps, loads
 from typing import cast
 from uuid import UUID
@@ -20,6 +21,7 @@ class PrincipalState:
 
 
 _GENERATION_TTL_SECONDS = 3600  # far longer than any read transaction that holds a generation
+_INVALIDATE_CHUNK_SIZE = 500
 
 
 class PrincipalCache:
@@ -86,6 +88,16 @@ class PrincipalCache:
             pipeline.expire(_generation_key(user_id), _GENERATION_TTL_SECONDS)
             pipeline.delete(_key(user_id))
             await pipeline.execute()
+
+    async def invalidate_many(self, user_ids: Sequence[UUID]) -> None:
+        """One MULTI pipeline per chunk; per user the order INCR, EXPIRE, DEL is kept."""
+        for chunk in batched(dict.fromkeys(user_ids), _INVALIDATE_CHUNK_SIZE, strict=False):
+            async with self._redis.pipeline(transaction=True) as pipeline:
+                for user_id in chunk:
+                    pipeline.incr(_generation_key(user_id))
+                    pipeline.expire(_generation_key(user_id), _GENERATION_TTL_SECONDS)
+                    pipeline.delete(_key(user_id))
+                await pipeline.execute()
 
 
 def _key(user_id: UUID) -> str:

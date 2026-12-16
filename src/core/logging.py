@@ -9,6 +9,7 @@ _REDACTED = "[REDACTED]"
 _SENSITIVE_KEYS = frozenset(
     {
         "email",
+        "reason",
         "phone",
         "password",
         "new_password",

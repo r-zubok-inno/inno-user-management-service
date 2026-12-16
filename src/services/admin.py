@@ -4,6 +4,9 @@ from datetime import timedelta
 from secrets import token_urlsafe
 from uuid import UUID, uuid7
 
+from redis.exceptions import RedisError
+from structlog import get_logger
+
 from src.core.config import Settings
 from src.core.context import RequestContext
 from src.core.errors import DomainError, ErrorCode
@@ -13,7 +16,7 @@ from src.core.rate_limit import RESEND_INVITE_PER_TARGET, RateLimiter
 from src.core.security import PasswordHasher
 from src.db.session import UnitOfWork
 from src.models.enums import OneTimeTokenPurpose, Role, UserStatus
-from src.models.identity import Profile, User
+from src.models.identity import Profile, User, UserStatusChange
 from src.models.profiles import CoachProfile, TrainerProfile
 from src.repositories.admin import AdminRepository, UserFilter
 from src.repositories.impersonation import ImpersonationRepository
@@ -24,6 +27,8 @@ from src.services.audit import AuditService
 from src.services.erasure import ErasureResult, ErasureService
 from src.services.principal_cache import PrincipalCache
 from src.services.token_issuer import OneTimeTokenIssuer
+
+_logger = get_logger(__name__)
 
 type PatchValue = str | bool | None
 _USER_FIELDS = {"email_verified": "is_email_verified"}
@@ -196,12 +201,90 @@ class AdminService:
                 ctx=ctx,
             )
 
+    async def deactivate(
+        self, *, admin_id: UUID, user_id: UUID, reason: str | None, ctx: RequestContext
+    ) -> AdminUserView:
+        return await self._set_active(admin_id, user_id, reason, ctx, activate=False)
+
+    async def reactivate(
+        self, *, admin_id: UUID, user_id: UUID, reason: str | None, ctx: RequestContext
+    ) -> AdminUserView:
+        return await self._set_active(admin_id, user_id, reason, ctx, activate=True)
+
     async def erase(
         self, *, admin_id: UUID, user_id: UUID, reason: str | None, ctx: RequestContext
     ) -> ErasureResult:
         return await self._erasure.erase(
             admin_id=admin_id, target_id=user_id, reason=reason, ctx=ctx
         )
+
+    async def _set_active(
+        self,
+        admin_id: UUID,
+        user_id: UUID,
+        reason: str | None,
+        ctx: RequestContext,
+        *,
+        activate: bool,
+    ) -> AdminUserView:
+        """Plan D-05 (revised): 404, 403, USER_ERASED, INVALID_STATE_TRANSITION, in that order."""
+        async with self._uow.begin():
+            user = await self._users.get_for_update(user_id)
+            if user is None:
+                raise _not_found()
+            if user.role is Role.SUPER_ADMIN or user.id == admin_id:
+                raise DomainError(ErrorCode.FORBIDDEN, "Operation not permitted.")
+            if user.status is UserStatus.DELETED:
+                raise DomainError(ErrorCode.USER_ERASED, "User was erased.")
+            expected = UserStatus.INACTIVE if activate else UserStatus.ACTIVE
+            if user.status is not expected:
+                raise DomainError(
+                    ErrorCode.INVALID_STATE_TRANSITION, f"User is {user.status.value}."
+                )
+            now = self._clock.now()
+            previous_status = user.status
+            user.status = UserStatus.ACTIVE if activate else UserStatus.INACTIVE
+            change = UserStatusChange(
+                id=uuid7(),
+                user_id=user.id,
+                actor_user_id=admin_id,
+                from_status=previous_status,
+                to_status=user.status,
+                reason=reason,  # free text lives here, never in audit_log (D-10)
+                occurred_at=now,
+            )
+            self._admin.add_status_change(change)
+            if not activate:
+                await self._refresh_tokens.revoke_user_families(user.id, now)
+                await self._impersonations.close_for_targets([user.id], now, "deactivated")
+            self._audit.record(
+                "user.reactivated" if activate else "user.deactivated",
+                actor_user_id=admin_id,
+                target_type="user",
+                target_id=user.id,
+                metadata={
+                    "status_change_id": str(change.id),
+                    "reason_provided": "true" if reason else "false",
+                },
+                ctx=ctx,
+            )
+            affected = [user.id]
+            is_trainer = user.role is Role.TRAINER
+            if is_trainer:
+                # After get_for_update on the trainer; R-02 FOR SHARE blocks new links until commit.
+                affected += await self._tenancy.tenant_user_ids(user.id)
+            view = await self._view(user)
+        # After commit, so a concurrent reader cannot re-cache the old state (generation guard).
+        try:
+            await self._cache.invalidate_many(affected)
+        except RedisError:
+            # A committed change must not become a 500; the cache TTL bounds staleness.
+            _logger.warning(
+                "principal_cache.invalidate_failed",
+                user_count=len(affected),
+                trainer_id=str(user_id) if is_trainer else None,
+            )
+        return view
 
     async def _view(self, user: User) -> AdminUserView:
         profile = await self._users.get_profile(user.id)
