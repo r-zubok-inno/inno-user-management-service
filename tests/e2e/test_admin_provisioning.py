@@ -156,13 +156,14 @@ async def test__resend_invite__rejects_non_pending_or_non_trainer_and_rate_limit
     headers = await _admin(client, db_session, hasher)
     active = await create_trainer(db_session, hasher)
     player = await create_user(db_session, hasher, email="p@example.com", status=UserStatus.PENDING)
+    active_id, player_id = active.id, player.id  # later commits expire ORM instances
     pending = (await client.post(_PROVISION, json=_BODY, headers=headers)).json()
 
     active_response = await client.post(
-        f"/api/v1/admin/users/{active.id}/resend-invite", headers=headers
+        f"/api/v1/admin/users/{active_id}/resend-invite", headers=headers
     )
     player_response = await client.post(
-        f"/api/v1/admin/users/{player.id}/resend-invite", headers=headers
+        f"/api/v1/admin/users/{player_id}/resend-invite", headers=headers
     )
     codes = [
         (
