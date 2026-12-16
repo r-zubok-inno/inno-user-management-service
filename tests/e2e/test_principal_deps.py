@@ -6,6 +6,7 @@ from uuid import UUID, uuid4, uuid7
 from fastapi import APIRouter, Depends, FastAPI
 from httpx import ASGITransport, AsyncClient
 from pytest import fixture, mark
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.deps import (
@@ -24,9 +25,11 @@ from src.core.errors import ErrorCode
 from src.core.security import AccessTokenCodec, PasswordHasher
 from src.main import create_app
 from src.models.enums import Role, UserStatus
+from src.models.identity import ImpersonationSession, User
+from src.services.factory import ServiceBuilder
 from tests.e2e.conftest import bearer
 from tests.fakes.clock import FrozenClock
-from tests.helpers import create_user
+from tests.helpers import create_admin, create_user, make_ctx
 
 pytestmark = mark.integration
 
@@ -135,7 +138,7 @@ async def test__principal__expired_token_is_401(
     ).status_code == HTTPStatus.UNAUTHORIZED
 
 
-async def test__principal__token_with_act_claim_is_rejected_until_p3(
+async def test__principal__act_token_without_an_open_session_is_expired(
     probe: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher, codec: AccessTokenCodec
 ) -> None:
     user = await create_user(db_session, hasher)
@@ -143,9 +146,108 @@ async def test__principal__token_with_act_claim_is_rejected_until_p3(
         user_id=user.id, role=Role.PLAYER, trainer_id=None, family_id=uuid4(), act=uuid4()
     )
 
-    assert (
-        await probe.get("/probe/gated", headers=bearer(token))
-    ).status_code == HTTPStatus.UNAUTHORIZED
+    response = await probe.get("/probe/gated", headers=bearer(token))
+
+    assert (response.status_code, response.json()["error_code"]) == (
+        HTTPStatus.UNAUTHORIZED,
+        ErrorCode.IMPERSONATION_EXPIRED,
+    )
+
+
+async def test__principal__act_token_with_open_session_carries_act(
+    probe: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher, builder: ServiceBuilder
+) -> None:
+    admin = await create_admin(db_session, hasher)
+    target = await create_user(db_session, hasher, email="player@example.com")
+    started = await builder.impersonation().start(
+        admin_id=admin.id, target_id=target.id, reason="support ticket", ctx=make_ctx()
+    )
+
+    response = await probe.get("/probe/gated", headers=bearer(started.tokens.access_token))
+
+    assert response.status_code == HTTPStatus.OK
+
+
+async def test__principal__session_past_expires_at_is_expired_even_with_a_valid_jwt(
+    probe: AsyncClient,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    builder: ServiceBuilder,
+    clock: FrozenClock,
+) -> None:
+    admin = await create_admin(db_session, hasher)
+    target = await create_user(db_session, hasher, email="player@example.com")
+    started = await builder.impersonation().start(
+        admin_id=admin.id, target_id=target.id, reason="support ticket", ctx=make_ctx()
+    )
+    async with db_session.begin():
+        await db_session.execute(
+            update(ImpersonationSession).values(expires_at=clock.now() - timedelta(seconds=1))
+        )
+
+    response = await probe.get("/probe/gated", headers=bearer(started.tokens.access_token))
+
+    assert response.json()["error_code"] == ErrorCode.IMPERSONATION_EXPIRED
+
+
+async def test__principal__target_deactivated_mid_session_is_unauthenticated(
+    probe: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher, builder: ServiceBuilder
+) -> None:
+    admin = await create_admin(db_session, hasher)
+    target = await create_user(db_session, hasher, email="player@example.com")
+    started = await builder.impersonation().start(
+        admin_id=admin.id, target_id=target.id, reason="support ticket", ctx=make_ctx()
+    )
+    async with db_session.begin():
+        await db_session.execute(
+            update(User).values(status=UserStatus.INACTIVE).where(User.id == target.id)
+        )
+
+    response = await probe.get("/probe/gated", headers=bearer(started.tokens.access_token))
+
+    assert response.json()["error_code"] == ErrorCode.UNAUTHENTICATED
+
+
+async def test__require_admin__impersonated_principal_gets_impersonation_forbidden(
+    probe: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher, builder: ServiceBuilder
+) -> None:
+    admin = await create_admin(db_session, hasher)
+    target = await create_user(db_session, hasher, email="player@example.com")
+    started = await builder.impersonation().start(
+        admin_id=admin.id, target_id=target.id, reason="support ticket", ctx=make_ctx()
+    )
+
+    response = await probe.get("/probe/admin", headers=bearer(started.tokens.access_token))
+
+    assert (response.status_code, response.json()["error_code"]) == (
+        HTTPStatus.FORBIDDEN,
+        ErrorCode.IMPERSONATION_FORBIDDEN,
+    )
+
+
+async def test__require_admin__plain_player_gets_forbidden_and_admin_passes(
+    probe: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher, codec: AccessTokenCodec
+) -> None:
+    admin = await create_admin(db_session, hasher)
+    player = await create_user(db_session, hasher, email="player@example.com")
+
+    as_player = await probe.get(
+        "/probe/admin",
+        headers=bearer(
+            codec.issue(user_id=player.id, role=Role.PLAYER, trainer_id=None, family_id=uuid4())
+        ),
+    )
+    as_admin = await probe.get(
+        "/probe/admin",
+        headers=bearer(
+            codec.issue(user_id=admin.id, role=Role.SUPER_ADMIN, trainer_id=None, family_id=uuid4())
+        ),
+    )
+
+    assert (as_player.json()["error_code"], as_admin.status_code) == (
+        ErrorCode.FORBIDDEN,
+        HTTPStatus.OK,
+    )
 
 
 async def test__forced_password_change__blocks_gated_but_not_exempt_routes(

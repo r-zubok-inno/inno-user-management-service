@@ -12,8 +12,9 @@ from src.core.context import RequestContext
 from src.core.errors import DomainError, ErrorCode
 from src.core.ports import JobQueue
 from src.core.rate_limit import DEFAULT_PER_IP, DEFAULT_PER_PRINCIPAL, RateLimiter
-from src.core.security import hmac_hash
+from src.core.security import AccessClaims, hmac_hash
 from src.models.enums import Role, UserStatus
+from src.repositories.impersonation import ImpersonationRepository
 from src.repositories.tenancy import TenancyRepository
 from src.repositories.users import UserRepository
 from src.services.auth import AuthService
@@ -112,8 +113,6 @@ async def get_principal(
     if credentials is None:
         raise _unauthenticated()
     claims = state.codec.decode(credentials.credentials)
-    if claims.act is not None:
-        raise _unauthenticated()  # impersonation arrives in P3 (A6): fail closed
     user_state = await _load_state(state, session, claims.user_id, claims.trainer_id)
     if (
         user_state is None
@@ -121,6 +120,8 @@ async def get_principal(
         or user_state.role is not claims.role
     ):
         raise _unauthenticated()
+    if claims.act is not None:
+        await _require_open_impersonation(state, session, claims, claims.act)
     await RateLimiter(state.redis, state.clock).hit(DEFAULT_PER_PRINCIPAL, str(claims.user_id))
     return Principal(
         user_id=claims.user_id,
@@ -161,8 +162,19 @@ async def require_tenant_scope(
     return TenantScope(principal.trainer_id)
 
 
+async def require_admin(
+    principal: Annotated[Principal, Depends(get_gated_principal)],
+) -> Principal:
+    """`act` is checked first: an impersonated token never has role super_admin (TASK-003 D-03)."""
+    if principal.act is not None:
+        raise DomainError(ErrorCode.IMPERSONATION_FORBIDDEN, "Not available while impersonating.")
+    if principal.role is not Role.SUPER_ADMIN:
+        raise DomainError(ErrorCode.FORBIDDEN, "Operation not permitted.")
+    return principal
+
+
 async def require_super_admin_scope(
-    _: Annotated[Principal, Depends(require_role(Role.SUPER_ADMIN))],
+    _: Annotated[Principal, Depends(require_admin)],
 ) -> SuperAdminScope:
     return SuperAdminScope()
 
@@ -192,6 +204,21 @@ async def _load_state(
         )
     await cache.set(user_id, trainer_id, loaded, generation=generation)
     return loaded
+
+
+async def _require_open_impersonation(
+    state: AppState, session: AsyncSession, claims: AccessClaims, admin_id: UUID
+) -> None:
+    """Closed, expired or foreign session -> 401 IMPERSONATION_EXPIRED (spec catalogue)."""
+    async with session.begin():
+        row = await ImpersonationRepository(session).get_open(
+            family_id=claims.family_id,
+            admin_user_id=admin_id,
+            target_user_id=claims.user_id,
+            now=state.clock.now(),
+        )
+    if row is None:
+        raise DomainError(ErrorCode.IMPERSONATION_EXPIRED, "Impersonation session ended.")
 
 
 def _unauthenticated() -> DomainError:
