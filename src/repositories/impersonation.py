@@ -18,7 +18,7 @@ class ImpersonationRepository:
     async def get_open(
         self, *, family_id: UUID, admin_user_id: UUID, target_user_id: UUID, now: datetime
     ) -> ImpersonationSession | None:
-        """Open, unexpired, bound to this admin and target; the admin must still be an active admin."""
+        """Open, unexpired, bound to this admin and target; the admin must still be active."""
         result = await self._session.execute(
             select(ImpersonationSession)
             .join(User, User.id == ImpersonationSession.admin_user_id)

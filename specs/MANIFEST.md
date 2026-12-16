@@ -6,8 +6,8 @@ Identity, authentication, RBAC and trainer-tenancy service (Epic-01). It issues 
 
 | File | Purpose | Depends On | Last Updated |
 |------|---------|------------|--------------|
-| architect-architecture.md | System design, components, data flow | - | 2026-12-15 (TASK-002) |
-| api-designer-spec.md | Endpoints, schemas, authentication | architect-architecture | 2026-12-15 (TASK-002, error catalogue deltas, trainer link-end endpoint) |
+| architect-architecture.md | System design, components, data flow | - | 2026-12-16 (TASK-003, D-05/D-06/D-08/D-10 revisit) |
+| api-designer-spec.md | Endpoints, schemas, authentication | architect-architecture | 2026-12-16 (TASK-003, admin deactivate/reactivate 403, cache wording, reason storage) |
 | docs-generator-implementation.md | Build process, deployment, tooling | - | - |
 
 ## Key Decisions
@@ -20,6 +20,7 @@ Identity, authentication, RBAC and trainer-tenancy service (Epic-01). It issues 
 - Refresh grace (5 s): encrypted successor kept on the consumed row in Postgres (not Redis)
 - Access JWT carries `fid` (refresh family id); principal cache is one Redis hash per user; email jobs get only the one-time-token row id, the raw token is AES-GCM encrypted on the row until sent (decision A2)
 - P3/P4 rules (TASK-002): no super_admin bypass in `require_role`; trainer erasure needs an empty tenant (`TENANT_NOT_EMPTY`, trainer row `FOR UPDATE` vs `FOR SHARE` on occupancy-creating paths); approval expiry is by time with a committed lazy flip, and the sweeper only cleans up; impersonation target must be `active` (`TARGET_NOT_ACTIVE`); trainer ends player links through `DELETE /trainer/players/{player_id}` (OI-02.1)
+- P3 admin rules (TASK-003): lifecycle checks are 404 -> 403 -> 409; pending users are stopped by erasure, not deactivation; trainer deactivation invalidates the cache of active tenant users by id in batched pipelines, best-effort after commit (30 s TTL is the bound); admin free-text reasons never go into append-only `audit_log` (`user_status_changes.reason`, scrubbed on erasure); `user_erasures` is purged nightly at `legal_retention_until`
 - API: `/api/v1`, tenant only via JWT claim, refresh token in JSON body, one error envelope with `error_code` catalogue; `switch-context` returns a token pair; `POST /admin/users/{id}/resend-invite` closes the lost-job gap
 
 ## Tech Stack

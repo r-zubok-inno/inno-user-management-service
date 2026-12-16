@@ -721,7 +721,7 @@ class CoachSummary(BaseModel):
     joined_at: datetime
 ```
 
-`GET /trainer/coaches`: query `is_active`, `cursor`, `limit`; `CursorPage[CoachSummary]`. `GET …/availability`: `AvailabilityResponse`. `POST …/deactivate`: sets `coach_profiles.is_active=false`, writes audit `coach.deactivated` in the same transaction, invalidates the coach's `principal:{user_id}:{trainer_id}` cache after commit (stale tenant access bounded to 30 s even without invalidation); returns `200 CoachSummary`.
+`GET /trainer/coaches`: query `is_active`, `cursor`, `limit`; `CursorPage[CoachSummary]`. `GET …/availability`: `AvailabilityResponse`. `POST …/deactivate`: sets `coach_profiles.is_active=false`, writes audit `coach.deactivated` in the same transaction, deletes the coach's `principal:{user_id}` cache hash after commit (it holds one field per tenant context) (stale tenant access bounded to 30 s even without invalidation); returns `200 CoachSummary`.
 **Status codes:** 200; 404 (coach of another tenant); 409 `INVALID_STATE_TRANSITION` (already inactive).
 
 ### [TASK-002] DELETE /trainer/players/{player_id} (2026-12-15)
@@ -735,7 +735,7 @@ No request body. `player_id` is the `player_profiles.id`, the same identifier as
 2. Link already `inactive`: return `204` with no write (idempotent, same as `DELETE /trainer/share-links/{link_id}`).
 3. Commitment check outside the locking transaction through the Epic-02 gateway Protocol, the same port and rule as the parent unlink (TASK-001 P2). A future paid RSVP of this player with this tenant returns `409 ACTIVE_COMMITMENTS`. A gateway failure returns `502 NOT_AVAILABLE`.
 4. In one transaction: set `status = inactive`, write audit `trainer_link.ended` with `actor_role = trainer` and `metadata.initiator = "trainer"` (`act` is recorded when impersonated). Other trainers' links of the same profile are untouched.
-5. After commit: invalidate `principal:{user_id}:{trainer_id}` for the parent and the child login user, if any. Staleness is bounded by the 30 s cache even without invalidation.
+5. After commit: delete the `principal:{user_id}` cache hash for the parent and the child login user, if any. Staleness is bounded by the 30 s cache even without invalidation.
 
 Ending the link does not delete data and does not cancel anything itself. The player's account, profile and other links stay intact. Re-linking is a new redemption or a parent `POST /me/players/{player_id}/trainers`.
 
@@ -927,11 +927,12 @@ class AdminUpdateUser(StrictRequest):
 
 **Status codes:** 200; 404; 409 `USER_ERASED` (PATCH on deleted); 422. PATCH audits changed field **names** only.
 
-### [TASK-001] POST /admin/users/{user_id}/deactivate and /reactivate (2026-12-14)
+### [TASK-001] POST /admin/users/{user_id}/deactivate and /reactivate (2026-12-14; amended TASK-003, 2026-12-16)
 
 **FR:** FR-023. **Request:** `{"reason": str | None (max 500)}`. **Response:** `200 AdminUserDetail`.
-Deactivate: `status=inactive`, all refresh families revoked, principal cache deleted after commit; deactivating a trainer deletes `principal:*:{trainer_id}` keys so tenant access stops within the 30 s bound. Historical rows untouched.
-**Status codes:** 200; 404; 409 `USER_ERASED` (reactivate a deleted user), `INVALID_STATE_TRANSITION`.
+Deactivate: `status=inactive`, all refresh families revoked, principal cache entry `principal:{user_id}` deleted after commit. Deactivating a trainer also invalidates the `principal:{user_id}` hash of every user linked to that trainer (a hash holds one field per tenant context, so no `principal:*:{trainer_id}` keys exist and no `SCAN` is used); anything missed is bounded by the 30 s TTL. Historical rows untouched.
+**Reason storage (TASK-003, D-10):** the free-text `reason` is stored in `user_status_changes.reason`, never in `audit_log` (append-only, cannot be scrubbed). The `audit_log` row holds only `{"status_change_id": "<uuid>", "reason_provided": "true"|"false"}`. The reason is scrubbed (set to `NULL`) when the target user is erased.
+**Status codes:** 200; 401; 403 `FORBIDDEN` (caller is not `super_admin`), `IMPERSONATION_FORBIDDEN` (token carries `act`), `PASSWORD_CHANGE_REQUIRED`; 404; 409 `USER_ERASED` (reactivate a deleted user), `INVALID_STATE_TRANSITION`; 422.
 
 ### [TASK-001] DELETE /admin/users/{user_id} (2026-12-14)
 
