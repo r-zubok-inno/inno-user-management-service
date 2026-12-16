@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 from typing import Literal
 from uuid import UUID
 
@@ -144,3 +144,14 @@ class ProvisionTrainerResponse(BaseModel):
 
 class StatusChangeRequest(StrictRequest):
     reason: str | None = Field(default=None, max_length=500)
+
+
+class EraseRequest(StrictRequest):
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class ErasureResponse(BaseModel):
+    user_id: UUID
+    erased_at: datetime
+    legal_retention_until: date
+    erased_dependent_count: int

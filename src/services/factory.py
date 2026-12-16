@@ -11,6 +11,7 @@ from src.core.security import AccessTokenCodec, PasswordHasher
 from src.db.session import UnitOfWork
 from src.repositories.admin import AdminRepository
 from src.repositories.audit import AuditRepository
+from src.repositories.erasure import ErasureRepository
 from src.repositories.impersonation import ImpersonationRepository
 from src.repositories.one_time_tokens import OneTimeTokenRepository
 from src.repositories.players import PlayerRepository
@@ -88,6 +89,7 @@ class ServiceBuilder:
         return PlayerService(
             uow=self._uow(),
             players=PlayerRepository(self._session),
+            users=UserRepository(self._session),
             tenancy=TenancyRepository(self._session),
             rsvp=self._deps.rsvp,
             principal_cache=self._cache(),
@@ -129,7 +131,23 @@ class ServiceBuilder:
             limiter=RateLimiter(deps.redis, deps.clock),
             hasher=deps.hasher,
             principal_cache=self._cache(),
-            erasure=ErasureService(),
+            erasure=self._erasure(),
+            clock=deps.clock,
+            settings=deps.settings,
+        )
+
+    def _erasure(self) -> ErasureService:
+        deps = self._deps
+        return ErasureService(
+            uow=self._uow(),
+            users=UserRepository(self._session),
+            erasure=ErasureRepository(self._session),
+            refresh_tokens=RefreshTokenRepository(self._session),
+            impersonations=ImpersonationRepository(self._session),
+            tenancy=TenancyRepository(self._session),
+            audit=self._audit(),
+            hasher=deps.hasher,
+            principal_cache=self._cache(),
             clock=deps.clock,
             settings=deps.settings,
         )

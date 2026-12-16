@@ -30,6 +30,7 @@ _MIN_ZXCVBN_SCORE = 3
 _ALGORITHM = "HS256"
 _NONCE_BYTES = 12
 _GRACE_INFO = b"refresh-grace-v1"
+_ERASURE_EMAIL_INFO = b"erasure-email"
 _DELIVERY_INFO = b"one-time-token-delivery-v1"
 
 
@@ -174,6 +175,12 @@ def tokens_equal(left: str, right: str) -> bool:
 def hmac_hash(value: str, salt: str) -> str:
     """Salted HMAC-SHA-256 for IP and user-agent values (BR-016)."""
     return hmac_new(salt.encode(), value.encode(), sha256).hexdigest()
+
+
+def erasure_email_hash(email: str, salt: str) -> str:
+    """HMAC of an erased email under a purpose-bound key (D-06)."""
+    key = _derive_key(salt.encode(), _ERASURE_EMAIL_INFO)
+    return hmac_new(key, email.lower().encode(), sha256).hexdigest()
 
 
 def encrypt_grace(presented_token: str, successor_token: str) -> bytes:

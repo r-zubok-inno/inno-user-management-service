@@ -11,6 +11,7 @@ from src.models.enums import Gender, LinkSource, LinkStatus
 from src.models.profiles import PlayerProfile, TrainerPlayerLink
 from src.repositories.players import LinkRow, PlayerRepository
 from src.repositories.tenancy import TenancyRepository
+from src.repositories.users import UserRepository
 from src.services.commitments import CommitmentGuard
 from src.services.principal_cache import PrincipalCache
 
@@ -63,6 +64,7 @@ class PlayerService:
         *,
         uow: UnitOfWork,
         players: PlayerRepository,
+        users: UserRepository,
         tenancy: TenancyRepository,
         rsvp: RsvpGateway,
         principal_cache: PrincipalCache,
@@ -70,6 +72,7 @@ class PlayerService:
     ) -> None:
         self._uow = uow
         self._players = players
+        self._users = users
         self._tenancy = tenancy
         self._commitments = CommitmentGuard(rsvp)
         self._cache = principal_cache
@@ -104,6 +107,8 @@ class PlayerService:
             self._players.add(profile)
             now = self._clock.now()
             for trainer_id in dict.fromkeys(data.trainer_ids):
+                if not await self._users.lock_active_trainer_for_share(trainer_id):
+                    raise _not_found()
                 self._players.add_link(_new_link(trainer_id, profile.id, now))
             return await self._view(profile)
 

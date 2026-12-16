@@ -3,7 +3,7 @@ from datetime import UTC, date, datetime, timedelta
 from secrets import token_urlsafe
 from uuid import UUID, uuid7
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.config import Settings
@@ -209,3 +209,30 @@ async def create_share_link(
     async with session.begin():
         session.add(link)
     return link
+
+
+async def text_columns_containing(session: AsyncSession, needle: str) -> list[str]:
+    """`table.column` names whose text, citext or jsonb value contains `needle`, any case."""
+
+    async def scan(inner: AsyncSession) -> list[str]:
+        columns = (
+            await inner.execute(
+                text(
+                    "SELECT table_name, column_name FROM information_schema.columns "
+                    "WHERE table_schema = 'public' AND table_name <> 'alembic_version' "
+                    "AND (data_type IN ('text', 'character varying', 'jsonb') "
+                    "OR udt_name = 'citext')"
+                )
+            )
+        ).all()
+        found: list[str] = []
+        for table, column in columns:
+            hit = await inner.execute(
+                text(f'SELECT 1 FROM "{table}" WHERE "{column}"::text ILIKE :needle LIMIT 1'),  # noqa: S608
+                {"needle": f"%{needle}%"},
+            )
+            if hit.first() is not None:
+                found.append(f"{table}.{column}")
+        return found
+
+    return await read(session, scan)

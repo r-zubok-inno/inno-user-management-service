@@ -10,6 +10,8 @@ from src.api.v1.admin.schemas import (
     AdminUpdateUser,
     AdminUserDetail,
     AdminUserSummary,
+    EraseRequest,
+    ErasureResponse,
     ImpersonateRequest,
     ImpersonationResponse,
     ProvisionTrainer,
@@ -220,3 +222,37 @@ async def reactivate_user(
         admin_id=admin.user_id, user_id=user_id, reason=body.reason if body else None, ctx=ctx
     )
     return to_detail(view)
+
+
+@router.delete(
+    "/users/{user_id}",
+    response_model=ErasureResponse,
+    summary="Erase a user (GDPR)",
+    operation_id="admin_erase_user",
+    responses=error_responses(
+        *_COMMON_ERRORS,
+        ErrorCode.NOT_FOUND,
+        ErrorCode.ALREADY_ERASED,
+        ErrorCode.TENANT_NOT_EMPTY,
+    ),
+)
+async def erase_user(
+    user_id: UUID,
+    admin: _AdminDep,
+    ctx: RequestContextDep,
+    service: _AdminServiceDep,
+    body: EraseRequest | None = None,
+    reason: Annotated[str | None, Query(max_length=500)] = None,
+) -> ErasureResponse:
+    result = await service.erase(
+        admin_id=admin.user_id,
+        user_id=user_id,
+        reason=(body.reason if body and body.reason else reason),
+        ctx=ctx,
+    )
+    return ErasureResponse(
+        user_id=result.user_id,
+        erased_at=result.erased_at,
+        legal_retention_until=result.legal_retention_until,
+        erased_dependent_count=result.erased_dependent_count,
+    )

@@ -3,6 +3,7 @@ from uuid import UUID
 from sqlalchemy import case, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.models.enums import Role, UserStatus
 from src.models.identity import Profile, User
 
 
@@ -44,3 +45,21 @@ class UserRepository:
 
     async def get_profile(self, user_id: UUID) -> Profile | None:
         return await self._session.get(Profile, user_id)
+
+    async def lock_active_trainer_for_share(self, trainer_id: UUID) -> bool:
+        """`SELECT ... FOR SHARE` on an active trainer row (TASK-002 R-02, race control step 2).
+
+        Every path that creates tenant occupancy calls this first. The FK insert alone takes only
+        FOR KEY SHARE, which an anonymising UPDATE does not conflict with. False means the trainer
+        is gone or not active: the caller reports the target as not found.
+        """
+        result = await self._session.execute(
+            select(User.id)
+            .where(
+                User.id == trainer_id,
+                User.role == Role.TRAINER,
+                User.status == UserStatus.ACTIVE,
+            )
+            .with_for_update(read=True)
+        )
+        return result.scalar_one_or_none() is not None
