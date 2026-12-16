@@ -38,6 +38,16 @@ async def send_verification_email(ctx: Mapping[str, Any], *, ott_id: str) -> Non
     )
 
 
+async def send_trainer_invite(ctx: Mapping[str, Any], *, ott_id: str) -> None:
+    await _send(
+        ctx,
+        ott_id,
+        OneTimeTokenPurpose.TRAINER_SETUP,
+        EmailTemplate.TRAINER_INVITE,
+        "trainer-setup",
+    )
+
+
 async def _send(
     ctx: Mapping[str, Any],
     ott_id: str,

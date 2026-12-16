@@ -21,6 +21,7 @@ LOGIN_PER_IDENTIFIER = RateRule("login_identifier", 5, 60)
 LOGIN_PER_USER = RateRule("login_user", 5, 60)
 PASSWORD_RESET_PER_EMAIL = RateRule("reset_email", 5, 3600)
 VERIFY_RESEND_PER_USER = RateRule("verify_resend_user", 3, 3600)
+RESEND_INVITE_PER_TARGET = RateRule("resend_invite_target", 3, 3600)
 DEFAULT_PER_PRINCIPAL = RateRule("default_principal", 300, 60)
 DEFAULT_PER_IP = RateRule("default_ip", 300, 60)  # decision A3
 

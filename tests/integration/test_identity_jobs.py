@@ -9,7 +9,11 @@ from src.core.config import Settings
 from src.core.ports import EmailTemplate
 from src.core.security import PasswordHasher, encrypt_delivery, hash_token
 from src.db.session import SessionFactory
-from src.jobs.identity_jobs import send_password_reset, send_verification_email
+from src.jobs.identity_jobs import (
+    send_password_reset,
+    send_trainer_invite,
+    send_verification_email,
+)
 from src.models.enums import OneTimeTokenPurpose
 from src.models.identity import OneTimeToken
 from tests.fakes.clock import FrozenClock
@@ -132,3 +136,23 @@ async def test__send_password_reset__drops_ciphertext_after_successful_send(
     )
 
     assert await delivery_ciphertext_of(db_session, UUID(ott_id)) is None
+
+
+async def test__send_trainer_invite__sends_setup_link_to_the_trainer(
+    db_session: AsyncSession,
+    settings: Settings,
+    clock: FrozenClock,
+    hasher: PasswordHasher,
+    session_factory_for_jobs: SessionFactory,
+) -> None:
+    ott_id, email = await _seed(db_session, hasher, clock, OneTimeTokenPurpose.TRAINER_SETUP)
+    sender = RecordingEmailSender()
+
+    await send_trainer_invite(
+        _ctx(session_factory_for_jobs, sender, settings, clock), ott_id=ott_id
+    )
+
+    assert [(sent.to, sent.template) for sent in sender.sent] == [
+        (email, EmailTemplate.TRAINER_INVITE)
+    ]
+    assert sender.sent[0].link == f"{settings.frontend_base_url}/trainer-setup?token=raw-token"

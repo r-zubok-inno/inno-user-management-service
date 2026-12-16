@@ -1,7 +1,7 @@
 from datetime import timedelta
 from functools import lru_cache
 
-from pydantic import SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _MIN_SECRET_LENGTH = 32
@@ -31,6 +31,9 @@ class Settings(BaseSettings):
     password_reset_ttl_minutes: int = 60
     email_verify_ttl_hours: int = 24
     trainer_setup_ttl_hours: int = 24
+    impersonation_ttl_minutes: int = 60
+    # CONFIRM with the DPO (plan D-06): must be >= database backup retention. Bounds stop typos.
+    erasure_retention_years: int = Field(default=7, ge=1, le=10)
     principal_cache_ttl_seconds: int = 30
 
     argon2_time_cost: int = 3
@@ -51,6 +54,10 @@ class Settings(BaseSettings):
         if len(secret.get_secret_value()) < _MIN_SALT_LENGTH:
             raise ValueError(f"must be at least {_MIN_SALT_LENGTH} characters")
         return secret
+
+    @property
+    def impersonation_ttl(self) -> timedelta:
+        return timedelta(minutes=self.impersonation_ttl_minutes)
 
     @property
     def access_ttl(self) -> timedelta:
