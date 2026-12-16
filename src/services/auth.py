@@ -18,6 +18,7 @@ from src.core.security import PasswordHasher, hash_token
 from src.db.session import UnitOfWork
 from src.models.enums import OneTimeTokenPurpose, UserStatus
 from src.models.identity import RefreshToken, User
+from src.repositories.impersonation import ImpersonationRepository
 from src.repositories.one_time_tokens import OneTimeTokenRepository
 from src.repositories.refresh_tokens import RefreshTokenRepository
 from src.repositories.users import UserRepository
@@ -51,6 +52,7 @@ class AuthService:
         users: UserRepository,
         refresh_tokens: RefreshTokenRepository,
         one_time_tokens: OneTimeTokenRepository,
+        impersonations: ImpersonationRepository,
         audit: AuditService,
         sessions: SessionService,
         tenancy: TenantContextService,
@@ -65,6 +67,7 @@ class AuthService:
         self._users = users
         self._refresh_tokens = refresh_tokens
         self._otts = one_time_tokens
+        self._impersonations = impersonations
         self._audit = audit
         self._sessions = sessions
         self._tenancy = tenancy
@@ -312,11 +315,21 @@ class AuthService:
     async def _may_refresh(self, token: RefreshToken) -> bool:
         """Checked before a token is consumed, so a refused refresh leaves it usable."""
         user = await self._users.get_by_id(token.user_id)
-        return (
-            user is not None
-            and user.status is UserStatus.ACTIVE
-            and await self._tenancy.is_valid(user, token.trainer_id)
+        if (
+            user is None
+            or user.status is not UserStatus.ACTIVE
+            or not await self._tenancy.is_valid(user, token.trainer_id)
+        ):
+            return False
+        if token.act_user_id is None:
+            return True
+        session = await self._impersonations.get_open(
+            family_id=token.family_id,
+            admin_user_id=token.act_user_id,
+            target_user_id=token.user_id,
+            now=self._clock.now(),
         )
+        return session is not None
 
     async def _prepare_password(
         self, token: str, purpose: OneTimeTokenPurpose, new_password: str

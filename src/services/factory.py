@@ -60,6 +60,7 @@ class ServiceBuilder:
             users=UserRepository(self._session),
             refresh_tokens=refresh_tokens,
             one_time_tokens=OneTimeTokenRepository(self._session),
+            impersonations=ImpersonationRepository(self._session),
             audit=audit,
             sessions=sessions,
             tenancy=TenantContextService(TenancyRepository(self._session)),

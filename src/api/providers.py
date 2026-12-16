@@ -6,6 +6,7 @@ from src.api.deps import SessionDep, StateDep, get_job_queue
 from src.core.ports import JobQueue
 from src.services.contexts import ContextService
 from src.services.factory import ServiceBuilder
+from src.services.impersonation import ImpersonationService
 from src.services.trainer_players import TrainerPlayersService
 
 
@@ -24,3 +25,7 @@ async def get_context_service(builder: BuilderDep) -> ContextService:
 
 async def get_trainer_players_service(builder: BuilderDep) -> TrainerPlayersService:
     return builder.trainer_players()
+
+
+async def get_impersonation_service(builder: BuilderDep) -> ImpersonationService:
+    return builder.impersonation()
