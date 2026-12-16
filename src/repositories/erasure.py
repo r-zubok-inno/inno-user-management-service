@@ -1,7 +1,8 @@
-from datetime import datetime
+from datetime import date, datetime
+from typing import Any, cast
 from uuid import UUID
 
-from sqlalchemy import func, select, update
+from sqlalchemy import CursorResult, delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.models.enums import LinkStatus
@@ -87,3 +88,15 @@ class ErasureRepository:
             )
             .execution_options(synchronize_session=False)
         )
+
+    async def delete_past_retention(self, today: date, limit: int) -> int:
+        """Delete up to `limit` rows with `legal_retention_until < today`; returns the count."""
+        due_ids = (
+            select(UserErasure.id).where(UserErasure.legal_retention_until < today).limit(limit)
+        )
+        result = await self._session.execute(
+            delete(UserErasure)
+            .where(UserErasure.id.in_(due_ids))
+            .execution_options(synchronize_session=False)
+        )
+        return cast("CursorResult[Any]", result).rowcount

@@ -1,8 +1,10 @@
-from datetime import timedelta
+from datetime import date, timedelta
 from uuid import UUID, uuid7
 
 from arq import Retry
 from pytest import mark, raises
+from pytest_mock import MockerFixture
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.config import Settings
@@ -10,15 +12,19 @@ from src.core.ports import EmailTemplate
 from src.core.security import PasswordHasher, encrypt_delivery, hash_token
 from src.db.session import SessionFactory
 from src.jobs.identity_jobs import (
+    expire_impersonation_sessions,
+    purge_erasure_ledger,
     send_password_reset,
     send_trainer_invite,
     send_verification_email,
 )
+from src.models.audit import AuditLog
 from src.models.enums import OneTimeTokenPurpose
-from src.models.identity import OneTimeToken
+from src.models.identity import ImpersonationSession, OneTimeToken, RefreshToken, UserErasure
+from src.services.factory import ServiceBuilder
 from tests.fakes.clock import FrozenClock
 from tests.fakes.email import RecordingEmailSender
-from tests.helpers import create_user, delivery_ciphertext_of
+from tests.helpers import create_admin, create_user, delivery_ciphertext_of, make_ctx, read
 
 pytestmark = mark.integration
 
@@ -156,3 +162,119 @@ async def test__send_trainer_invite__sends_setup_link_to_the_trainer(
         (email, EmailTemplate.TRAINER_INVITE)
     ]
     assert sender.sent[0].link == f"{settings.frontend_base_url}/trainer-setup?token=raw-token"
+
+
+async def test__expire_impersonation_sessions__closes_due_sessions_revokes_family_and_audits(
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    clock: FrozenClock,
+    settings: Settings,
+    builder: ServiceBuilder,
+    session_factory_for_jobs: object,
+) -> None:
+    admin = await create_admin(db_session, hasher)
+    first = await create_user(db_session, hasher, email="a@example.com")
+    second = await create_user(db_session, hasher, email="b@example.com")
+    await builder.impersonation().start(
+        admin_id=admin.id, target_id=first.id, reason="ticket one", ctx=make_ctx()
+    )
+    clock.advance(timedelta(minutes=30))
+    await builder.impersonation().start(
+        admin_id=admin.id, target_id=second.id, reason="ticket two", ctx=make_ctx()
+    )
+    clock.advance(timedelta(minutes=31))  # first is past 60 min, second is not
+
+    await expire_impersonation_sessions(
+        _ctx(session_factory_for_jobs, RecordingEmailSender(), settings, clock)
+    )
+
+    async def state(session: AsyncSession) -> tuple[dict[UUID, str | None], list[str]]:
+        ended = {
+            row.target_user_id: row.end_reason
+            for row in (await session.execute(select(ImpersonationSession))).scalars()
+        }
+        revoked_users = [
+            row.user_id
+            for row in (
+                await session.execute(
+                    select(RefreshToken).where(RefreshToken.revoked_at.is_not(None))
+                )
+            ).scalars()
+        ]
+        actions = list((await session.execute(select(AuditLog.action))).scalars())
+        return ended, [str(u) for u in revoked_users] + actions
+
+    ended, rest = await read(db_session, state)
+    assert ended == {first.id: "expired", second.id: None}
+    assert str(first.id) in rest and str(second.id) not in rest
+    assert rest.count("impersonation.expired") == 1
+
+
+async def test__purge_erasure_ledger__deletes_only_rows_strictly_past_retention(
+    db_session: AsyncSession,
+    clock: FrozenClock,
+    settings: Settings,
+    session_factory_for_jobs: object,
+) -> None:
+    today = clock.now().date()
+    boundary_rows = {
+        "past": today - timedelta(days=1),
+        "today": today,
+        "future": today + timedelta(days=1),
+    }
+    async with db_session.begin():
+        for retention_until in boundary_rows.values():
+            db_session.add(
+                UserErasure(
+                    id=uuid7(),
+                    original_user_id=uuid7(),
+                    original_email_hash="h" * 64,
+                    erased_by=uuid7(),
+                    reason=None,
+                    erased_at=clock.now(),
+                    legal_retention_until=retention_until,
+                )
+            )
+
+    await purge_erasure_ledger(
+        _ctx(session_factory_for_jobs, RecordingEmailSender(), settings, clock)
+    )
+
+    async def remaining(session: AsyncSession) -> set[date]:
+        rows = await session.execute(select(UserErasure.legal_retention_until))
+        return set(rows.scalars())
+
+    assert await read(db_session, remaining) == {boundary_rows["today"], boundary_rows["future"]}
+
+
+async def test__purge_erasure_ledger__processes_more_rows_than_one_batch(
+    db_session: AsyncSession,
+    clock: FrozenClock,
+    settings: Settings,
+    session_factory_for_jobs: object,
+    mocker: MockerFixture,
+) -> None:
+    mocker.patch("src.jobs.identity_jobs._PURGE_BATCH", 2)
+    past = clock.now().date() - timedelta(days=1)
+    async with db_session.begin():
+        for _ in range(5):
+            db_session.add(
+                UserErasure(
+                    id=uuid7(),
+                    original_user_id=uuid7(),
+                    original_email_hash="h" * 64,
+                    erased_by=uuid7(),
+                    reason=None,
+                    erased_at=clock.now(),
+                    legal_retention_until=past,
+                )
+            )
+
+    await purge_erasure_ledger(
+        _ctx(session_factory_for_jobs, RecordingEmailSender(), settings, clock)
+    )
+
+    async def count(session: AsyncSession) -> int:
+        return len(list((await session.execute(select(UserErasure.id))).scalars()))
+
+    assert await read(db_session, count) == 0

@@ -10,12 +10,19 @@ from src.core.ports import Clock, EmailDeliveryError, EmailSender, EmailTemplate
 from src.core.security import decrypt_delivery
 from src.db.session import SessionFactory
 from src.models.enums import OneTimeTokenPurpose
+from src.repositories.audit import AuditRepository
+from src.repositories.erasure import ErasureRepository
+from src.repositories.impersonation import ImpersonationRepository
 from src.repositories.one_time_tokens import OneTimeTokenRepository
+from src.repositories.refresh_tokens import RefreshTokenRepository
 from src.repositories.users import UserRepository
+from src.services.audit import AuditService
 
 _logger = get_logger(__name__)
 _MAX_TRIES = 5
 _BACKOFF_BASE_SECONDS = 2
+_SWEEP_BATCH = 500
+_PURGE_BATCH = 500
 
 
 async def send_password_reset(ctx: Mapping[str, Any], *, ott_id: str) -> None:
@@ -46,6 +53,43 @@ async def send_trainer_invite(ctx: Mapping[str, Any], *, ott_id: str) -> None:
         EmailTemplate.TRAINER_INVITE,
         "trainer-setup",
     )
+
+
+async def expire_impersonation_sessions(ctx: Mapping[str, Any]) -> None:
+    """Cron every 5 min. Cleanup only: `get_principal` already rejects an expired session."""
+    clock: Clock = ctx["clock"]
+    session_factory: SessionFactory = ctx["session_factory"]
+    while True:
+        async with session_factory() as session, session.begin():
+            now = clock.now()
+            closed = await ImpersonationRepository(session).expire_due(now, _SWEEP_BATCH)
+            tokens = RefreshTokenRepository(session)
+            audit = AuditService(AuditRepository(session), clock)
+            for session_id, family_id, admin_id, target_id in closed:
+                await tokens.revoke_family(family_id, now)
+                audit.record(
+                    "impersonation.expired",
+                    actor_user_id=None,
+                    act_user_id=admin_id,
+                    target_type="user",
+                    target_id=target_id,
+                    metadata={"session_id": str(session_id), "trigger": "sweeper"},
+                )
+        if len(closed) < _SWEEP_BATCH:
+            return
+
+
+async def purge_erasure_ledger(ctx: Mapping[str, Any]) -> None:
+    """Nightly cron. Storage limitation (GDPR): drop ledger rows once retention has ended."""
+    clock: Clock = ctx["clock"]
+    session_factory: SessionFactory = ctx["session_factory"]
+    while True:
+        async with session_factory() as session, session.begin():
+            deleted = await ErasureRepository(session).delete_past_retention(
+                clock.now().date(), _PURGE_BATCH
+            )
+        if deleted < _PURGE_BATCH:
+            return
 
 
 async def _send(
