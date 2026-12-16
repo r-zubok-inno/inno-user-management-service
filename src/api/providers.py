@@ -4,6 +4,7 @@ from fastapi import Depends
 
 from src.api.deps import SessionDep, StateDep, get_job_queue
 from src.core.ports import JobQueue
+from src.services.admin import AdminService
 from src.services.contexts import ContextService
 from src.services.factory import ServiceBuilder
 from src.services.impersonation import ImpersonationService
@@ -29,3 +30,7 @@ async def get_trainer_players_service(builder: BuilderDep) -> TrainerPlayersServ
 
 async def get_impersonation_service(builder: BuilderDep) -> ImpersonationService:
     return builder.impersonation()
+
+
+async def get_admin_service(builder: BuilderDep) -> AdminService:
+    return builder.admin()

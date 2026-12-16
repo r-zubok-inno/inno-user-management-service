@@ -9,6 +9,7 @@ from src.core.ports import Clock, JobQueue, ObjectStorage, RsvpGateway
 from src.core.rate_limit import RateLimiter
 from src.core.security import AccessTokenCodec, PasswordHasher
 from src.db.session import UnitOfWork
+from src.repositories.admin import AdminRepository
 from src.repositories.audit import AuditRepository
 from src.repositories.impersonation import ImpersonationRepository
 from src.repositories.one_time_tokens import OneTimeTokenRepository
@@ -16,10 +17,12 @@ from src.repositories.players import PlayerRepository
 from src.repositories.refresh_tokens import RefreshTokenRepository
 from src.repositories.tenancy import TenancyRepository
 from src.repositories.users import UserRepository
+from src.services.admin import AdminService
 from src.services.audit import AuditService
 from src.services.auth import AuthService
 from src.services.commitments import CommitmentGuard
 from src.services.contexts import ContextService
+from src.services.erasure import ErasureService
 from src.services.impersonation import ImpersonationService
 from src.services.players import PlayerService
 from src.services.principal_cache import PrincipalCache
@@ -110,6 +113,25 @@ class ServiceBuilder:
             audit=self._audit(),
             clock=self._deps.clock,
             ttl=self._deps.settings.impersonation_ttl,
+        )
+
+    def admin(self) -> AdminService:
+        deps = self._deps
+        return AdminService(
+            uow=self._uow(),
+            users=UserRepository(self._session),
+            admin=AdminRepository(self._session),
+            refresh_tokens=RefreshTokenRepository(self._session),
+            impersonations=ImpersonationRepository(self._session),
+            tenancy=TenancyRepository(self._session),
+            issuer=self._issuer(),
+            audit=self._audit(),
+            limiter=RateLimiter(deps.redis, deps.clock),
+            hasher=deps.hasher,
+            principal_cache=self._cache(),
+            erasure=ErasureService(),
+            clock=deps.clock,
+            settings=deps.settings,
         )
 
     def _session_service(self) -> SessionService:
