@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.config import Settings
+from src.core.context import RequestContext
 from src.core.ports import JobName
 from src.core.security import PasswordHasher, decrypt_delivery
 from src.models.enums import LinkSource, LinkStatus, Role, ShareLinkKind, UserStatus
@@ -49,6 +50,18 @@ async def create_user(
         await session.flush()  # no ORM relationship, so order the FK parent first
         session.add(Profile(user_id=user.id, first_name="Test", last_name="User", timezone="UTC"))
     return user
+
+
+async def create_admin(
+    session: AsyncSession, hasher: PasswordHasher, *, email: str = "admin@example.com"
+) -> User:
+    return await create_user(
+        session, hasher, email=email, role=Role.SUPER_ADMIN, email_verified=True
+    )
+
+
+def make_ctx(request_id: str = "req-00000001") -> RequestContext:
+    return RequestContext(ip="127.0.0.1", ip_hash="ip-hash", ua_hash=None, request_id=request_id)
 
 
 async def read[T](session: AsyncSession, query: Callable[[AsyncSession], Awaitable[T]]) -> T:

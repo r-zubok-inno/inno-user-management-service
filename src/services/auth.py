@@ -285,6 +285,8 @@ class AuthService:
             family_id=outcome.family_id,
             trainer_id=outcome.trainer_id,
             refresh_token=outcome.refresh_token,
+            act_user_id=outcome.act_user_id,
+            expires_at=outcome.expires_at,
         )
 
     async def _refresh_in_transaction(
@@ -303,6 +305,8 @@ class AuthService:
             family_id=outcome.family_id,
             trainer_id=outcome.trainer_id,
             refresh_token=outcome.refresh_token,
+            act_user_id=outcome.act_user_id,
+            expires_at=outcome.expires_at,
         )
 
     async def _may_refresh(self, token: RefreshToken) -> bool:

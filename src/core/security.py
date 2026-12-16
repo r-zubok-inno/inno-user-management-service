@@ -95,6 +95,13 @@ class AccessTokenCodec:
     def expires_in(self) -> int:
         return int(self._ttl.total_seconds())
 
+    def ttl_seconds(self, cap: datetime | None = None) -> int:
+        """Access TTL in seconds, shortened so the token never outlives `cap` (impersonation)."""
+        if cap is None:
+            return self.expires_in
+        remaining = int((cap - self._clock.now()).total_seconds())
+        return max(0, min(self.expires_in, remaining))
+
     def issue(
         self,
         *,
@@ -103,8 +110,10 @@ class AccessTokenCodec:
         trainer_id: UUID | None,
         family_id: UUID,
         act: UUID | None = None,
+        expires_at: datetime | None = None,
     ) -> str:
         now = self._clock.now()
+        expires = now + self._ttl if expires_at is None else min(now + self._ttl, expires_at)
         payload: dict[str, str | int | None] = {
             "sub": str(user_id),
             "role": role.value,
@@ -112,7 +121,7 @@ class AccessTokenCodec:
             "fid": str(family_id),
             "jti": uuid4().hex,
             "iat": int(now.timestamp()),
-            "exp": int((now + self._ttl).timestamp()),
+            "exp": int(expires.timestamp()),
         }
         if act is not None:
             payload["act"] = str(act)
