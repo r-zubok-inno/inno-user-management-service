@@ -362,6 +362,7 @@ class RegistrationResult(BaseModel):
 **Auth:** Bearer carrying `act`. **FR:** FR-025.
 **Request:** none. **Response:** 204. Closes the session, marks the `jti` revoked, revokes the impersonation refresh family.
 **Status codes:** 204; 401 `IMPERSONATION_EXPIRED`; 403 `FORBIDDEN` (token has no `act`).
+**Refresh (TASK-003 D-02):** `POST /auth/refresh` on an impersonation family keeps `act`, is refused once the session is closed or the admin is no longer an active super_admin, and the access token is capped at the session end (`expires_in` can be below the default).
 
 ### [TASK-001] POST /auth/email-change/confirm (2026-12-14)
 
@@ -860,7 +861,7 @@ Every state-changing admin action writes `audit_log` in the same transaction.
 class AdminUserSummary(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: UUID
-    email: EmailStr
+    email: str  # str, not EmailStr: erased rows hold erased+<uuid>@invalid (TASK-003 D-09)
     role: Role
     status: UserStatus
     first_name: str
@@ -887,7 +888,7 @@ class ProvisionTrainer(StrictRequest):
 
 class ProvisionTrainerResponse(BaseModel):
     id: UUID
-    email: EmailStr
+    email: str  # TASK-003 D-09
     business_name: str
     slug: str
     status: Literal["pending"]
@@ -948,7 +949,7 @@ class ErasureResponse(BaseModel):
 ```
 
 One transaction: anonymise user, profile, owned dependents and child login users; clear `one_time_tokens.payload`; revoke families; insert `user_erasures` (hashed email); audit. No `DELETE FROM users`. Response never contains the original email.
-**Status codes:** 200; 404; 409 `ALREADY_ERASED`; 403 (target is super_admin or self); 409 `TENANT_NOT_EMPTY` (trainer targets only, TASK-002 R-02).
+**Status codes:** 200; 404; 409 `ALREADY_ERASED`; 403 (target is super_admin or self); 409 `TENANT_NOT_EMPTY` (trainer targets only, TASK-002 R-02); `details` keys are `active_player_links`, `active_coaches`, `active_share_links` (counts as strings).
 
 ### [TASK-001] POST /admin/users/{user_id}/impersonate (2026-12-14)
 
@@ -996,12 +997,12 @@ Access token claims: `sub=target`, `act=admin`, `exp <= 60 min`, `jti`. The refr
 | P2 | GET, POST, DELETE | `/trainer/share-links[/{link_id}]` | trainer |
 | P2 | GET | `/trainer/players/{player_id}/availability`, `/trainer/coaches`, `/trainer/coaches/{coach_id}/availability` | trainer |
 | P2 | POST | `/trainer/coaches/{coach_id}/deactivate` | trainer |
-| P3 | DELETE | `/trainer/players/{player_id}` (TASK-002) | trainer |
+| P3 | DELETE | `/trainer/players/{player_id}` (TASK-002, delivered) | trainer |
 | P2 | GET | `/public/share-links/{code}`, `/public/coaches/{coach_id}` | public |
-| P3 | GET | `/admin/users`, `/admin/users/{user_id}` | super_admin |
-| P3 | POST | `/admin/users/trainers`, `/admin/users/{user_id}/resend-invite`, `/deactivate`, `/reactivate`, `/impersonate` | super_admin |
-| P3 | PATCH, DELETE | `/admin/users/{user_id}` | super_admin |
-| P3 | POST | `/auth/impersonation/exit` | impersonated |
+| P3 | GET | `/admin/users`, `/admin/users/{user_id}` (TASK-003, delivered) | super_admin |
+| P3 | POST | `/admin/users/trainers`, `/admin/users/{user_id}/resend-invite`, `/deactivate`, `/reactivate`, `/impersonate` (TASK-003, delivered) | super_admin |
+| P3 | PATCH, DELETE | `/admin/users/{user_id}` (TASK-003, delivered) | super_admin |
+| P3 | POST | `/auth/impersonation/exit` (TASK-003, delivered) | impersonated |
 | P4 | POST | `/me/players/{player_id}/login` | player (parent) |
 | P4 | GET, POST | `/me/approvals`, `/me/approvals/{approval_id}/approve`, `/deny` | player (parent) |
 | P4 | GET, PATCH, POST | `/trainer/branding`, `/trainer/branding/logo/upload-url`, `/trainer/branding/logo/confirm` | trainer |

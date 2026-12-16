@@ -453,3 +453,23 @@ changes the plan and code must take.
   "deletes `principal:*:{trainer_id}` keys" with "invalidates the principal cache of the trainer and of every user with an
   active link or coach profile under it"; document that `reason` is stored outside the audit log.
 - OI-03.1 (object purge), OI-02.2 and the R-01 deferred route tests are unchanged.
+
+### [TASK-003] P3 admin phase (2026-12-16)
+
+Decisions D-01..D-11 live in `tasks/TASK-003/writing-plans-plan.md` ("Decisions taken in this plan"); D-05, D-06, D-08 and D-10 are
+the revised versions above. Not repeated here.
+
+| Concern | Location |
+|:---|:---|
+| Admin directory, detail, PATCH, provisioning, status changes | `src/services/admin.py`, `src/repositories/admin.py`, `src/api/v1/admin/` |
+| Impersonation start/exit, session check per request | `src/services/impersonation.py`, `src/repositories/impersonation.py`, `get_principal` in `src/api/deps.py` |
+| Fail-closed per-request audit and `X-Impersonated-By` | `src/api/impersonation.py` (HTTP middleware) |
+| GDPR erasure, ledger | `src/services/erasure.py`, `src/repositories/erasure.py` |
+| Impersonation expiry sweeper, ledger purge | `src/jobs/identity_jobs.py` (cron in `src/jobs/worker.py`) |
+
+**Runbook:** after a database restore, re-run erasure for every `user_erasures.original_user_id`; `erasure_retention_years` must be at
+least the backup retention.
+
+**Open:** OI-03.1 (avatar/logo object purge, follow-up job); retention period (DPO); D-05 cascade to child logins (spec owner);
+D-10 residual risk of a third-party name inside a reason (DPO). NFR-003 `EXPLAIN` on 10 000 users is a manual check, not run in CI.
+
