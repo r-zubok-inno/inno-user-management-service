@@ -9,3 +9,9 @@ def test__create_engine__bounds_the_connect_timeout(mocker: MockerFixture) -> No
     create_engine("postgresql+asyncpg://unused@localhost/unused")
 
     assert factory.call_args.kwargs["connect_args"] == {"timeout": 5}
+
+
+def test__create_engine__hides_sql_parameters_from_errors() -> None:
+    engine = create_engine("postgresql+asyncpg://unused@localhost/unused")
+
+    assert engine.sync_engine.hide_parameters is True

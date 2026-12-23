@@ -65,6 +65,24 @@ async def test__me_players__create_returns_profile_with_links_and_get_matches(
     ] == [(trainer_id, "Acme Tennis", "active")]
 
 
+@mark.parametrize(
+    ("payload", "field"),
+    [
+        ({"school": "a\u0000b"}, "school"),
+        ({"emergency_contact": {"name": "a\u0000b", "phone": "1"}}, "emergency_contact.name"),
+    ],
+)
+async def test__me_players__nul_character_returns_422_and_stores_nothing(
+    payload: dict[str, object], field: str, client: AsyncClient, headers: dict[str, str]
+) -> None:
+    response = await client.post(_PLAYERS, json=_BODY | payload, headers=headers)
+    listed = await client.get(_PLAYERS, headers=headers)
+
+    assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+    assert [detail["field"] for detail in response.json()["details"]] == [field]
+    assert listed.json()["items"] == []
+
+
 async def test__me_players__validation_and_conflict_errors(
     client: AsyncClient, headers: dict[str, str]
 ) -> None:

@@ -21,6 +21,7 @@ def create_engine(database_url: str) -> AsyncEngine:
     return create_async_engine(
         database_url,
         pool_pre_ping=True,
+        hide_parameters=True,  # error messages reach the logs; parameters hold personal data
         connect_args={"timeout": _CONNECT_TIMEOUT_SECONDS},
     )
 

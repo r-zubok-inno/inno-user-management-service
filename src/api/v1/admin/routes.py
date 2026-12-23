@@ -24,7 +24,7 @@ from src.api.v1.admin.schemas import (
 from src.api.v1.auth.schemas import AcceptedResponse
 from src.api.v1.common.pagination import PageDep
 from src.api.v1.common.responses import error_responses
-from src.api.v1.common.schemas import CursorPage, Role, UserStatus
+from src.api.v1.common.schemas import CursorPage, NoNulStr, Role, UserStatus
 from src.core.errors import ErrorCode
 from src.repositories.admin import UserFilter
 from src.services.admin import AdminService, NewTrainer
@@ -81,7 +81,7 @@ async def list_users(
     role: Role | None = None,
     status: UserStatus | None = None,
     trainer_id: UUID | None = None,
-    query: Annotated[str | None, Query(min_length=2, max_length=100)] = None,
+    query: Annotated[NoNulStr | None, Query(min_length=2, max_length=100)] = None,
 ) -> CursorPage[AdminUserSummary]:
     rows, next_cursor = await service.list_users(
         UserFilter(role=role, status=status, trainer_id=trainer_id, query=query), page
@@ -243,7 +243,7 @@ async def erase_user(
     ctx: RequestContextDep,
     service: _AdminServiceDep,
     body: EraseRequest | None = None,
-    reason: Annotated[str | None, Query(max_length=500)] = None,
+    reason: Annotated[NoNulStr | None, Query(max_length=500)] = None,
 ) -> ErasureResponse:
     result = await service.erase(
         admin_id=admin.user_id,

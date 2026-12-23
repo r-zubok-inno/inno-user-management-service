@@ -87,3 +87,67 @@
 - `specs/api-designer-spec.md` PATCH row: Query cell lacks `allow_duplicate: bool = false`.
 - OpenAPI `responses=` lists omit auth error codes.
 - NUL character in a text field returns 500; absent `emergency_contact` stored as JSON `null` (not re-probed here).
+
+---
+
+## Verification Report: Task 14 `/me/players`, R-01 tests
+
+**Tier:** Standard
+**Date:** 2026-12-23
+**Branch:** feature/epic-01-p2 (`7e864b2` plus 2 uncommitted files)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL | `tests/e2e/test_r01_super_admin_forbidden.py`, `code-reviewer-findings.md`; this report adds `verify-report.md` |
+| 2 | File naming | PASS | `tasks/` and `specs/` files are skill-prefixed (README/MANIFEST exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run pytest`: 393 passed, 1 warning |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 160 files formatted |
+| 7 | mypy | PASS | `mypy .`: no issues in 156 source files |
+| 8 | Coverage | PASS | 99% total; `me/players.py` and `me/player_schemas.py` 100%, `services/players.py` 98% |
+| 9 | OWASP review | FAIL | NUL in `school` on `POST /me/players` raises `DataError`; child name, contact name and phone appear in the logs (probed on a scratch copy of HEAD with fake data) |
+| 10 | GOLDEN-PRINCIPLES review | PASS | No blocking deviations seen |
+
+**Result:** FAIL (1 code blocker, plus uncommitted files)
+
+### Blocking Issues
+- Personal data in error logs (A09). Set `hide_parameters=True` in `create_engine` (`src/db/session.py`), reject `\x00` in `StrictRequest` including nested models, and test both. `hide_parameters` hides SQL parameters only; check that the driver message carries no values.
+- Commit the R-01 tests and task docs.
+
+### Closed since the post-merge review
+- R-01 obligation: the five `/me/players` routes return 403 to a direct super_admin, and the impersonated create is audited.
+
+### Non-blocking, still open from review
+- `EmergencyContactOut` can 500 a read on a malformed stored row; DELETE can 500 after commit on a Redis failure; absent `emergency_contact` stored as JSON `null`; spec and OpenAPI `responses=` gaps (not re-probed here).
+
+---
+
+## Verification Report: pre-commit, NUL rejection, hidden SQL parameters, R-01 tests
+
+**Tier:** Standard
+**Date:** 2026-12-23
+**Branch:** feature/epic-01-p2 (`7e864b2` plus uncommitted changes)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | PENDING | Expected before commit: 8 modified files, 1 untracked (`tests/unit/test_request_nul_characters.py`, must be staged) |
+| 2 | File naming | PASS | `tasks/` and `specs/` files are skill-prefixed (README/MANIFEST exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run pytest`: 400 passed, 1 warning |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 161 files formatted |
+| 7 | mypy | PASS | `mypy .`: no issues in 157 source files |
+| 8 | Coverage | PASS | 99% total; `common/schemas.py`, `admin/routes.py`, `me/players.py` 100% |
+| 9 | OWASP review | PASS | All request models inherit `StrictRequest`; both free-text query parameters use `NoNulStr`; e2e covers 422 for NUL, unit test covers `hide_parameters` |
+| 10 | GOLDEN-PRINCIPLES review | PASS | No blocking deviations in the diff |
+
+**Result:** PASS (ready to commit)
+
+### Blocking Issues
+- None.
+
+### Non-blocking
+- `hide_parameters` hides SQL parameters only. A driver message (for example PostgreSQL `DETAIL: Key (...)` on an unhandled integrity error) can still carry values into logs (not probed).
+- `specs/api-designer-spec.md` does not mention the NUL rule.
+- Earlier minor review findings remain open (not re-probed).

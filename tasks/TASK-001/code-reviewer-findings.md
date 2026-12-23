@@ -593,3 +593,43 @@ The routes are correct and the gates pass. The main problem is the base: this br
 - Scratch export of `development` with these files and minimal wiring: `pytest` 373 passed, 1 warning. Ruff and mypy were not run on that copy.
 - Edge cases above were probed over HTTP against both bases with the same results. Child-login `403` was not probed.
 - DoD Minimum "no uncommitted changes" is not met: the work is uncommitted.
+
+---
+
+# Task 14 post-merge review (`a0ca69a`, merge `7e864b2`, branch `feature/epic-01-p2`) — 2026-12-23
+
+Scope: strict `EmergencyContact`, the committed `/me/players` routes, schemas, tests and spec, and the resolution of the `development` (`6c49fa9`) merge.
+
+## Summary
+The strict `EmergencyContact` fix is correct and tested on POST and PATCH, and the merge resolution is sound. Both Majors from the third review are closed. Two Majors remain: a NUL character in a text field returns 500 and writes the submitted child and emergency-contact data to the application log, and the R-01 tests that TASK-003 deferred to this change were not added. 0 Critical, 2 Major, 6 Minor.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- [ ] **A NUL character causes a 500 that logs personal data in clear text** - `src/api/v1/common/schemas.py` (`StrictRequest`), `src/db/session.py` (`create_engine`), `src/api/errors.py` (`_handle_unexpected`). Raised from Minor: the earlier review saw the 500 but not the log content. Reproduced with `POST /me/players`, `"school": "a\u0000b"`: the response is a clean 500, but the `request.unhandled_error` line contains the SQL parameters, including the child's name and the emergency contact's name and phone. `redact_pii` works on keys, so it cannot clean a formatted traceback. Any other unhandled SQLAlchemy statement error would log its parameters the same way. **Fix:** (a) `hide_parameters=True` in `create_engine`; (b) reject `\x00` in strings in `StrictRequest`, including nested models, so the client gets 422; (c) test both.
+- [ ] **R-01 test obligation for `/me/players` is not met** - `tests/e2e/test_r01_super_admin_forbidden.py` (`_ROLE_GATED_ROUTES`). `specs/architect-architecture.md` (R-01) requires a direct super_admin `403` test for `POST /me/players` and one success through an impersonated token with the audit row. `tasks/TASK-003/writing-plans-plan.md:65` defers these to the plan that adds the routes, which is this one. The list still has only `/me/contexts` and `/trainer/players/{id}`. Behaviour is correct today: a probe got `403 FORBIDDEN` on all five routes, and an impersonated POST got `201`, `X-Impersonated-By` and an `impersonation.request` audit row. **Fix:** add the five routes to `_ROLE_GATED_ROUTES` and one impersonated-parent create test.
+
+### Minor (Consider)
+- [ ] **`EmergencyContactOut` is less lenient than its comment says** - `src/api/v1/me/player_schemas.py:20`. `name` and `phone` are required, so a stored row without one raises `ValidationError` and the whole list returns 500 (reproduced by editing a row in SQL). The API cannot write such a row. **Fix:** make both `str | None`, or correct the comment.
+- [ ] **Contact content is still weakly checked** - `src/api/v1/me/player_schemas.py:14`. `{"phone": "n/a"}` and a name and phone of only zero-width spaces return 201. Decide whether `phone` needs a minimal format rule, such as at least some digits.
+- [ ] **DELETE can return 500 after a successful commit** - `src/services/players.py` (`delete`). It calls `self._cache.invalidate` directly for a dependent with a child login; a Redis failure at that point returns 500 although the dependent is gone (reproduced). Existing service code, now reachable over HTTP. **Fix:** use `invalidate_after_commit`, as erasure does (D-08).
+- [ ] **An absent `emergency_contact` is stored as JSON `null`** - `src/models/profiles.py:105`. Still open and reproduced after the merge: `emergency_contact IS NULL` is false. **Fix:** `JSONB(none_as_null=True)`.
+- [ ] **The contract is still incomplete** - `specs/api-designer-spec.md` PATCH row lacks `allow_duplicate: bool = false`. The `responses=` lists in `src/api/v1/me/players.py` omit auth errors: `UNAUTHENTICATED`, `FORBIDDEN` and `PASSWORD_CHANGE_REQUIRED` on most routes, and now `IMPERSONATION_EXPIRED` and `AUDIT_UNAVAILABLE`. The list route also omits `VALIDATION_ERROR` (bad cursor). The spec says `Idempotency-Key` is accepted on POST, but the route ignores it.
+- [ ] **Smaller leftovers** - `player_schemas.py` imports `LinkRow` from the repository layer. `birth_date` and `gender` are nullable in the response but not in the spec. The `null_required` assertions in the pagination test duplicate the parametrised test.
+
+### Status of the third-review findings
+- Closed: stale base (merged, 0 commits behind local `development`), blank or unknown `EmergencyContact` input, missing 404/401/403/409 HTTP tests.
+
+### Positive Notes
+- Separate request and response models keep input strict without blocking reads of older blank values.
+- The invalid-contact test checks the exact field and that nothing was stored, on both POST and PATCH.
+- The merge keeps both sides of `providers.py` and `router.py` and all earlier review findings. The owner lock and trainer `FOR SHARE` check from TASK-003 now protect the new routes.
+
+## Verification Evidence
+- On `7e864b2`: `uv run pytest -q` 387 passed, 1 existing warning; `uv run ruff check .` passed; `uv run ruff format --check .` 160 files formatted; `uv run mypy src tests` no issues in 156 files.
+- `alembic heads`: single head `0004`. No conflict markers in `src`, `tests`, `specs` or `tasks`.
+- Items marked reproduced or probed were run against a scratch export of `7e864b2`; the probe tests are not in the repository.
+- Working tree was clean before this file was updated.
