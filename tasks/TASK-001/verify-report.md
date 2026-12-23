@@ -465,3 +465,33 @@
 ### Open items (non-blocking, from the Task 19 review)
 - Redundant `refresh` on create; incomplete OpenAPI error lists; spec and plan out of step with the code (including what Task 21 must add). Not re-probed here.
 - To confirm: unlimited `player_static` links per trainer; retention of `share_link_events` hashes (DPO); email disclosure through `409 COACH_ALREADY_ASSIGNED`.
+
+---
+
+## Verification Report: Task 20 coaches
+
+**Tier:** Standard
+**Date:** 2026-12-23
+**Branch:** feature/epic-01-p2-part6 (uncommitted on `2cd937f`)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | PENDING | Expected before commit: 9 modified files before this report, 8 untracked source and test files (must be staged) |
+| 2 | File naming | PASS | `tasks/` and `specs/` files are skill-prefixed (README/MANIFEST exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run pytest --cov`: 556 passed, 1 warning |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 195 files already formatted |
+| 7 | Types | PASS | `mypy .`: no issues in 191 source files |
+| 8 | Coverage | PASS | 99% total; all coach modules 100% |
+| 9 | OWASP (manual) | PASS | Role and tenant guards, tenant filter in queries, strict request schema, bound SQL parameters, per-IP limit on the public route, no `.env` or `secrets/` tracked. Not exhaustive |
+| 10 | GOLDEN-PRINCIPLES review | PASS | No blocking deviations in the new source |
+
+**Mutation probe** (scratch copy, 32 tests in the 2 coach test files): each of these is now detected: `update_own` without the user row lock (1 failed), without the status check (1), without the coach row lock (1); route ignoring `is_active` (2), dropping `act` (1), dropping `ctx` (1).
+
+**Result:** PASS for commit (0 blocking code issues). Not ready to merge until committed.
+
+### Open items (non-blocking, from the Task 20 review)
+- Public and own-profile responses validate stored certifications with the strict request model, so a malformed stored row would cause a 500 (not re-probed here).
+- OpenAPI error lists are incomplete.
+- Plan Task 20 and `specs/api-designer-spec.md` are out of step with the code.

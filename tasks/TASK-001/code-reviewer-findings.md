@@ -1172,3 +1172,55 @@ The change matches the merged schema and the API spec. Tenant scoping, the R-02 
 | `logo_url` always null | not detected |
 
 - DoD "no uncommitted changes" is not met: 5 modified files and the new share-link files are uncommitted.
+
+# Task 20 review: coaches (uncommitted on `2cd937f`, worktree `epic-01-p2-part6`) — 2026-12-23
+
+## Summary
+The change follows the API spec and the merged schema. Tenant scoping, public visibility rules, the deactivation row lock and the audit write in the same transaction are correct. No critical or major issues; 4 minor. The main gap is behaviour that works but has no test.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **Responses validate stored certifications with the strict request model** - `src/api/v1/common/coaches.py:8`, `src/api/v1/me/coach_schemas.py:17`, `src/api/v1/public/schemas.py:24`. `Certification` forbids extra keys and enforces length and year limits, also when reading. A probe with an extra key in the stored JSONB made the unauthenticated `GET /public/coaches/{id}` raise an unhandled `ValidationError` (a 500). The current API cannot write such a row; a later rule change, import or manual fix can. `EmergencyContactOut` in `me/player_schemas.py` is lenient for this reason.
+  **Fix:** keep `Certification` for the PATCH body and add a lenient `CertificationOut(BaseModel)` for both responses.
+- [ ] **Five behaviours have no test** - `src/services/coaches.py:50,51,53`, `src/api/v1/trainer/coaches.py:42,66`. The related tests still pass when each of these is removed: the user row lock in `update_own`, its account status check, its coach row lock, the `is_active` query parameter in the route, and `act`/`ctx` passed from the deactivate route. The user lock stops profile text from being written back after GDPR erasure. `act` records which admin acted while impersonating a trainer.
+  **Fix:** add an erasure race case for `update_own` and an inactive-user case; an e2e `?is_active=false` request; and an impersonated deactivation that asserts `act_user_id`, `request_id` and `ip_hash` on the `coach.deactivated` row.
+- [ ] **OpenAPI errors are incomplete** - `src/api/v1/trainer/coaches.py:35,51`, `src/api/v1/public/routes.py:39`. Deactivate and the public profile document 422 as FastAPI's `HTTPValidationError`, but a malformed id returns `ErrorResponse`. The two trainer routes do not list `CONTEXT_NOT_LINKED`. The Task 19 review reported the same gap for share links, and it is still open there.
+  **Fix:** add `VALIDATION_ERROR` to both routes and `CONTEXT_NOT_LINKED` to both trainer routes; fix the share-link routes in the same pass.
+- [ ] **Plan and spec do not match the code** - `tasks/TASK-001/writing-plans-plan-p2.md:5577`, `specs/api-designer-spec.md:841`. Plan Task 20 still describes `specialties`, `GET /coaches/{id}`, an idempotent 204 deactivate and `FORBIDDEN` for an inactive coach. The code correctly follows the spec instead. The spec for the public profile omits the 429 and the rule that a non-active coach or trainer account also gives 404.
+  **Fix:** mark plan Task 20 as superseded by the spec, and add the two points to the spec.
+
+### Positive Notes
+- The public query checks the status of both the coach and the trainer account, which is stricter than the spec and safer.
+- `lock_for_trainer` puts tenant scope and the row lock in one query, so another tenant's coach cannot be told apart from a missing one.
+- A Redis failure after commit does not turn a successful deactivation into a 500.
+- The new role-gated routes were added to the super-admin 403 test, and coach tokens are tested against the trainer routes.
+
+## Verification Evidence
+- Worktree: `uv run pytest -q` 550 passed, 1 existing warning; `ruff check .` passed; `ruff format --check .` 195 files formatted; `mypy src tests` no issues in 191 files.
+- Mutations in a scratch copy, run against 4 related test files (56 tests):
+
+| Change | Result |
+|---|---|
+| Deactivate row lock removed | 1 failed |
+| Cache invalidation removed | 1 failed |
+| Roster tenant filter removed | 2 failed |
+| Public `is_active` filter removed | 1 failed |
+| Public coach status filter removed | 1 failed |
+| Public trainer status filter removed | 1 failed |
+| Router-level trainer guards removed | 5 failed |
+| Public rate limit removed | 1 failed |
+| `update_own` user lock removed | not detected |
+| `update_own` status check removed | not detected |
+| `update_own` coach row lock removed | not detected |
+| Route ignores `is_active` | not detected |
+| Route does not pass `act` | not detected |
+| Route does not pass `ctx` | not detected |
+
+- DoD "no uncommitted changes" is not met: 8 modified and 8 new files are uncommitted, plus this review.

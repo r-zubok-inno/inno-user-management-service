@@ -3,6 +3,7 @@ from fastapi import APIRouter
 from src.api.v1.admin.routes import router as admin_router
 from src.api.v1.auth.routes import router as auth_router
 from src.api.v1.me.availability import router as availability_router
+from src.api.v1.me.coach import router as coach_router
 from src.api.v1.me.players import router as players_router
 from src.api.v1.me.routes import router as me_router
 from src.api.v1.public.routes import router as public_router
@@ -11,6 +12,7 @@ from src.api.v1.trainer.routes import router as trainer_router
 api_router = APIRouter()
 api_router.include_router(auth_router)
 api_router.include_router(me_router)
+api_router.include_router(coach_router)
 api_router.include_router(players_router)
 api_router.include_router(availability_router)
 api_router.include_router(trainer_router)
