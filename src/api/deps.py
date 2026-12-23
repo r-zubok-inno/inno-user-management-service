@@ -11,7 +11,12 @@ from src.api.state import AppState
 from src.core.context import RequestContext
 from src.core.errors import DomainError, ErrorCode
 from src.core.ports import JobQueue
-from src.core.rate_limit import DEFAULT_PER_IP, DEFAULT_PER_PRINCIPAL, RateLimiter
+from src.core.rate_limit import (
+    DEFAULT_PER_IP,
+    DEFAULT_PER_PRINCIPAL,
+    REGISTER_PER_IP,
+    RateLimiter,
+)
 from src.core.security import AccessClaims, hmac_hash
 from src.models.enums import Role, UserStatus
 from src.repositories.impersonation import ImpersonationRepository
@@ -85,6 +90,11 @@ async def ip_rate_limit(state: StateDep, ctx: RequestContextDep) -> None:
     await RateLimiter(state.redis, state.clock).hit(DEFAULT_PER_IP, ctx.ip)
 
 
+async def register_rate_limit(state: StateDep, ctx: RequestContextDep) -> None:
+    """Stricter than the default: hashes passwords and can reveal registered emails (P2-D18)."""
+    await RateLimiter(state.redis, state.clock).hit(REGISTER_PER_IP, ctx.ip)
+
+
 def get_job_queue(state: StateDep) -> JobQueue:
     return state.job_queue_factory()  # one buffer per request (FastAPI caches the dependency)
 
@@ -139,6 +149,18 @@ async def get_gated_principal(principal: Annotated[Principal, Depends(get_princi
     if principal.must_change_password:
         raise DomainError(ErrorCode.PASSWORD_CHANGE_REQUIRED, "Password change required.")
     return principal
+
+
+async def get_optional_principal(
+    request: Request,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
+    state: StateDep,
+    session: SessionDep,
+) -> Principal | None:
+    """None only without an Authorization header: a bad one is 401, never anonymous."""
+    if "authorization" not in request.headers:
+        return None
+    return await get_gated_principal(await get_principal(credentials, state, session))
 
 
 # Invariant (TASK-002 R-01): no super_admin bypass. Admin acts as a parent only via impersonation.

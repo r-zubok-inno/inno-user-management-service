@@ -32,6 +32,9 @@ class CoachRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
+    def add(self, coach: CoachProfile) -> None:
+        self._session.add(coach)
+
     async def get_for_trainer(self, trainer_id: UUID, coach_id: UUID) -> CoachProfile | None:
         """Tenant-scoped on purpose: there is no bare get(id).
 

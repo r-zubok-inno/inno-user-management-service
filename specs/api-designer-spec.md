@@ -17,7 +17,7 @@
 | Timestamps | ISO 8601 UTC, `YYYY-MM-DDTHH:MM:SSZ`. Availability times are local wall-clock `HH:MM` plus the profile timezone |
 | Pagination | Keyset on `(created_at, id)`. Query: `cursor` (opaque base64), `limit` (default 50, 1-200). Response `CursorPage[T]` |
 | Idempotency | `Idempotency-Key` header (required on approvals approve/deny; accepted on `POST /me/players`). Same key + same body replays the stored response; same key + different body returns `422 IDEMPOTENCY_KEY_REUSED` |
-| Rate limit | Redis fixed window. `429` + `Retry-After` (seconds). Classes: login 10/min per IP and 5/min per email; password-reset request 5/hour per email; verify-resend 3/hour per user; all other routes 300/min per principal (per IP on unauthenticated routes) |
+| Rate limit | Redis fixed window. `429` + `Retry-After` (seconds). Classes: login 10/min per IP and 5/min per email; password-reset request 5/hour per email; verify-resend 3/hour per user; `POST /auth/register` 10/min per IP; all other routes 300/min per principal (per IP on unauthenticated routes) |
 | Request id | Every response carries `X-Request-Id`. Error bodies echo it as `request_id` |
 | Impersonation | A response to a request whose token carries `act` has `X-Impersonated-By: <ADMIN_USER_ID>` (D-11). Admin routes and `POST /me/players/{player_id}/login` reject any principal with `act` (`403 IMPERSONATION_FORBIDDEN`) |
 | Forced password change | While `must_change_password=true`, every route except `POST /me/password`, `POST /auth/setup`, `POST /auth/logout`, `GET /me` returns `403 PASSWORD_CHANGE_REQUIRED` |
@@ -332,12 +332,14 @@ class SetupRequest(StrictRequest):
 
 ```python
 class RegisterRequest(StrictRequest):
-    email: EmailStr
-    password: Password
-    first_name: str = Field(min_length=1, max_length=100)
-    last_name: str = Field(min_length=1, max_length=100)
+    # One model for both callers (P2-D14). Anonymous: email, password, first_name, last_name and
+    # timezone are required (422 otherwise). Signed in: only player_profile_ids is allowed.
+    email: EmailStr | None = None
+    password: Password | None = None
+    first_name: str | None = Field(default=None, min_length=1, max_length=100)
+    last_name: str | None = Field(default=None, min_length=1, max_length=100)
     phone: str | None = Field(default=None, max_length=32)
-    timezone: Timezone
+    timezone: Timezone | None = None
     # Parent registering dependents: ids of existing dependents the caller owns to link to this trainer.
     player_profile_ids: list[UUID] | None = Field(default=None, min_length=1, max_length=20)
 ```
@@ -355,7 +357,7 @@ class RegistrationResult(BaseModel):
     already_linked: bool
 ```
 
-**Status codes:** 200; 201; 403 `LINK_EMAIL_MISMATCH`, `CHILD_CANNOT_REDEEM`, `EMAIL_NOT_VERIFIED`; 404 `SHARE_LINK_INVALID` (also an unowned `player_profile_ids` entry returns `NOT_FOUND`); 409 `ACCOUNT_EXISTS` (`details.action="login_then_redeem"`), `WRONG_LINK_KIND`, `COACH_ALREADY_ASSIGNED`; 422 (`player_profile_ids: []`); 429; 502 `NOT_AVAILABLE` (camp stub).
+**Status codes:** 200; 201; 403 `LINK_EMAIL_MISMATCH`, `CHILD_CANNOT_REDEEM`, `EMAIL_NOT_VERIFIED`; 404 `SHARE_LINK_INVALID` (also an unowned `player_profile_ids` entry returns `NOT_FOUND`); 409 `ACCOUNT_EXISTS` (`details.action="login_then_redeem"`), `WRONG_LINK_KIND`, `COACH_ALREADY_ASSIGNED`; 422 (`player_profile_ids: []`); 429 (10/min per IP, P2-D18); 502 `NOT_AVAILABLE` (camp stub).
 **Notes:** lock is `SELECT … FOR UPDATE` on `share_links`; welcome + verification jobs enqueued after commit. A coach_unique code creates a coach (not player) account when the email matches `target_email`.
 
 ### [TASK-001] POST /auth/impersonation/exit (2026-12-14)

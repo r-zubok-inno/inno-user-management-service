@@ -1,5 +1,6 @@
 from http import HTTPStatus
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Response
 
@@ -8,11 +9,13 @@ from src.api.deps import (
     RequestContextDep,
     get_auth_service,
     get_gated_principal,
+    get_optional_principal,
     get_principal,
     ip_rate_limit,
+    register_rate_limit,
     require_role,
 )
-from src.api.providers import get_impersonation_service
+from src.api.providers import get_impersonation_service, get_registration_service
 from src.api.v1.auth.schemas import (
     AcceptedResponse,
     AuthResponse,
@@ -21,11 +24,16 @@ from src.api.v1.auth.schemas import (
     PasswordResetConfirm,
     PasswordResetRequest,
     RefreshRequest,
+    RegisterRequest,
+    RegistrationResult,
     SetupRequest,
     SwitchContextRequest,
     TokenPair,
     VerifyEmailRequest,
+    redeemable_profile_ids,
     to_auth_response,
+    to_new_account,
+    to_registration_result,
     to_token_pair,
 )
 from src.api.v1.common.responses import error_responses
@@ -33,6 +41,7 @@ from src.core.errors import DomainError, ErrorCode
 from src.models.enums import Role
 from src.services.auth import AuthService
 from src.services.impersonation import ImpersonationService
+from src.services.registration import RegistrationService
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -54,6 +63,61 @@ async def login(
 ) -> AuthResponse:
     result = await service.login(body.identifier, body.password, ctx)
     return to_auth_response(result.user, result.tokens)
+
+
+@router.post(
+    "/register",
+    status_code=HTTPStatus.CREATED,
+    response_model=AuthResponse | RegistrationResult,
+    summary="Register or redeem a share link",
+    operation_id="auth_register",
+    description="Anonymous: creates an account (201). Signed in: adds the missing link (200).",
+    dependencies=[Depends(register_rate_limit)],
+    responses={
+        HTTPStatus.OK.value: {"model": RegistrationResult},
+        **error_responses(
+            ErrorCode.UNAUTHENTICATED,
+            ErrorCode.PASSWORD_CHANGE_REQUIRED,
+            ErrorCode.CHILD_CANNOT_REDEEM,
+            ErrorCode.EMAIL_NOT_VERIFIED,
+            ErrorCode.LINK_EMAIL_MISMATCH,
+            ErrorCode.NOT_FOUND,
+            ErrorCode.SHARE_LINK_INVALID,
+            ErrorCode.ACCOUNT_EXISTS,
+            ErrorCode.WRONG_LINK_KIND,
+            ErrorCode.COACH_ALREADY_ASSIGNED,
+            ErrorCode.VALIDATION_ERROR,
+            ErrorCode.WEAK_PASSWORD,
+            ErrorCode.RATE_LIMITED,
+            ErrorCode.NOT_AVAILABLE,
+        ),
+    },
+)
+async def register(
+    response: Response,
+    ctx: RequestContextDep,
+    service: Annotated[RegistrationService, Depends(get_registration_service)],
+    principal: Annotated[Principal | None, Depends(get_optional_principal)],
+    body: RegisterRequest | None = None,
+    share_code: str | None = None,
+    camp_submission_id: UUID | None = None,
+) -> AuthResponse | RegistrationResult:
+    if camp_submission_id is not None:
+        raise DomainError(ErrorCode.NOT_AVAILABLE, "Camp registration is not available yet.")
+    if share_code is None:
+        raise DomainError(ErrorCode.VALIDATION_ERROR, "share_code is required.")
+    if principal is None:
+        result = await service.register(share_code, to_new_account(body), ctx)
+        return to_auth_response(result.user, result.tokens)
+    redemption = await service.redeem(
+        share_code,
+        user_id=principal.user_id,
+        player_profile_ids=redeemable_profile_ids(body),
+        ctx=ctx,
+        act_user_id=principal.act,
+    )
+    response.status_code = HTTPStatus.OK
+    return to_registration_result(redemption)
 
 
 @router.post(

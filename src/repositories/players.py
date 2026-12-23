@@ -32,6 +32,10 @@ class PlayerRepository:
     def add_link(self, link: TrainerPlayerLink) -> None:
         self._session.add(link)
 
+    async def flush(self) -> None:
+        """No ORM relationship ties a link to its profile, so the profile is flushed first."""
+        await self._session.flush()
+
     async def own_profile(self, user_id: UUID) -> PlayerProfile | None:
         result = await self._session.execute(
             select(PlayerProfile)

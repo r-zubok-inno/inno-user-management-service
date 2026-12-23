@@ -17,9 +17,10 @@ from src.jobs.identity_jobs import (
     send_password_reset,
     send_trainer_invite,
     send_verification_email,
+    send_welcome_email,
 )
 from src.models.audit import AuditLog
-from src.models.enums import OneTimeTokenPurpose
+from src.models.enums import OneTimeTokenPurpose, UserStatus
 from src.models.identity import ImpersonationSession, OneTimeToken, RefreshToken, UserErasure
 from src.services.factory import ServiceBuilder
 from tests.fakes.clock import FrozenClock
@@ -278,3 +279,49 @@ async def test__purge_erasure_ledger__processes_more_rows_than_one_batch(
         return len(list((await session.execute(select(UserErasure.id))).scalars()))
 
     assert await read(db_session, count) == 0
+
+
+@mark.parametrize(
+    ("status", "email", "expected_recipients"),
+    [
+        (UserStatus.ACTIVE, "player@example.com", ["player@example.com"]),
+        (UserStatus.INACTIVE, "player@example.com", []),
+        (UserStatus.ACTIVE, "child+1@users.invalid", []),
+    ],
+)
+async def test__send_welcome_email__mails_only_an_active_user_with_a_mailbox(
+    db_session: AsyncSession,
+    settings: Settings,
+    clock: FrozenClock,
+    hasher: PasswordHasher,
+    session_factory_for_jobs: object,
+    status: UserStatus,
+    email: str,
+    expected_recipients: list[str],
+) -> None:
+    user = await create_user(db_session, hasher, email=email, status=status)
+    sender = RecordingEmailSender()
+
+    await send_welcome_email(
+        _ctx(session_factory_for_jobs, sender, settings, clock), user_id=str(user.id)
+    )
+
+    assert [(mail.to, mail.template) for mail in sender.sent] == [
+        (recipient, EmailTemplate.WELCOME) for recipient in expected_recipients
+    ]
+
+
+async def test__send_welcome_email__delivery_failure_is_retried(
+    db_session: AsyncSession,
+    settings: Settings,
+    clock: FrozenClock,
+    hasher: PasswordHasher,
+    session_factory_for_jobs: object,
+) -> None:
+    user = await create_user(db_session, hasher)
+    sender = RecordingEmailSender(fail_times=1)
+
+    with raises(Retry):
+        await send_welcome_email(
+            _ctx(session_factory_for_jobs, sender, settings, clock), user_id=str(user.id)
+        )

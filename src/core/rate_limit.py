@@ -19,6 +19,7 @@ class RateRule:
 LOGIN_PER_IP = RateRule("login_ip", 10, 60)
 LOGIN_PER_IDENTIFIER = RateRule("login_identifier", 5, 60)
 LOGIN_PER_USER = RateRule("login_user", 5, 60)
+REGISTER_PER_IP = RateRule("register_ip", 10, 60)  # decision P2-D18
 PASSWORD_RESET_PER_EMAIL = RateRule("reset_email", 5, 3600)
 VERIFY_RESEND_PER_USER = RateRule("verify_resend_user", 3, 3600)
 RESEND_INVITE_PER_TARGET = RateRule("resend_invite_target", 3, 3600)

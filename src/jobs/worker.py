@@ -1,4 +1,4 @@
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
 from arq import cron
@@ -15,6 +15,7 @@ from src.jobs.identity_jobs import (
     send_password_reset,
     send_trainer_invite,
     send_verification_email,
+    send_welcome_email,
 )
 
 _EVERY_FIVE_MINUTES = set(range(0, 60, 5))
@@ -39,7 +40,12 @@ async def on_shutdown(ctx: Mapping[str, Any]) -> None:
 
 
 class WorkerSettings:
-    functions = [send_password_reset, send_verification_email, send_trainer_invite]
+    functions: list[Callable[..., Awaitable[None]]] = [
+        send_password_reset,
+        send_verification_email,
+        send_trainer_invite,
+        send_welcome_email,
+    ]
     cron_jobs = [
         cron(expire_impersonation_sessions, minute=_EVERY_FIVE_MINUTES),
         cron(purge_erasure_ledger, hour=_NIGHTLY_HOUR, minute=0),

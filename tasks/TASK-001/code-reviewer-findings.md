@@ -1224,3 +1224,80 @@ The change follows the API spec and the merged schema. Tenant scoping, public vi
 | Route does not pass `ctx` | not detected |
 
 - DoD "no uncommitted changes" is not met: 8 modified and 8 new files are uncommitted, plus this review.
+
+---
+
+# Task 21 review: registration and share-link redemption (uncommitted on `a540fe4`, worktree `epic-01-p2-part7`) — 2026-12-23
+
+## Summary
+The endpoint follows the spec, FR-030 and decisions P2-D13..D19. The single 404 for unusable codes, the atomic use count, the 401 for bad credentials and the 10/min limit work. No critical issues; 1 major, 5 minor. The major issue is missing tests: several access checks and the cache invalidation can be removed with the full suite still green.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- [ ] **Access checks and side effects have no test** - each item below was removed in turn and all 601 tests still passed. The code is correct today; a regression would go unnoticed.
+  - Signed-in coach's email against `target_email` - `src/services/registration.py:145`. Without it, any verified coach holding the code can use another person's invitation.
+  - Forced password change gate - `src/api/deps.py:163`.
+  - Caller's `ACTIVE` status check - `src/services/registration.py:124`.
+  - `act_user_id` in the audit row, in both the service and the route - `src/services/registration.py:315`, `src/api/v1/auth/routes.py:117`. P2-D17 allows impersonated redemption on the condition that this is recorded.
+  - Cache invalidation for the caller and for a dependent's child login - `src/services/registration.py:138,154`.
+  - `send_welcome_email` in `WorkerSettings.functions` - `src/jobs/worker.py:47`. Without it the job is queued and never runs.
+  - Email target checked before the account lookup (the account-oracle rule) - `src/services/registration.py:167`.
+  - Coach sending `player_profile_ids`, the 100-character name cut, and `last_login_at` - `src/services/registration.py:141,246,182`.
+
+  **Fix:** add a test for each. For the worker, assert that every `JobName` that is queued has a registered function.
+
+### Minor (Consider)
+- [ ] **Two trainers can deadlock and get a 500** - `src/services/registration.py:123,133,148`. The role is checked only after the locks. A trainer who redeems a link holds `FOR UPDATE` on their own row and then waits for `FOR SHARE` on the other trainer's row. Reproduced with two trainers redeeming each other's links and the lock step synchronised: one got `WRONG_LINK_KIND`, the other an unhandled `OperationalError: deadlock detected`. It needs exact timing, so it is unlikely in practice.
+  **Fix:** refuse roles other than player and coach with `WRONG_LINK_KIND` before `_lock_link`.
+- [ ] **An unknown code still costs a password hash** - `src/services/registration.py:97`. A well-formed but unknown code runs zxcvbn and Argon2 before the 404 (probe: one `hash` call). The 10/min limit bounds this per IP only. The test comment "refused cheaply" at `tests/e2e/test_register.py` is wrong for the anonymous case.
+  **Fix:** check `find_trainer_id` in a short transaction before hashing, and keep the locked check as it is.
+- [ ] **`redeem` is not idempotent for coaches** - `src/services/registration.py:119`. The docstring says a repeat changes nothing. For a coach link the first call uses it up, so a retry after a lost response returns `404 SHARE_LINK_INVALID` (probe). The spec does not describe this.
+  **Fix:** return `already_linked=true` when the caller is already an active coach of the link's trainer, or limit the docstring to player links and record the 404 in the spec.
+- [ ] **OpenAPI shows the wrong 201 body** - `src/api/v1/auth/routes.py:71`. The 201 schema is `AuthResponse | RegistrationResult`, but 201 always returns `AuthResponse`. Generated clients get a needless union.
+  **Fix:** set `responses[201]` to `AuthResponse` and check the generated schema.
+- [ ] **The spec's status list is incomplete** - `specs/api-designer-spec.md:360`. It omits 401, `PASSWORD_CHANGE_REQUIRED` and `WEAK_PASSWORD`. It also does not say that the parent's own profile is always linked (P2-D15) or that redemption under impersonation is allowed (P2-D17).
+  **Fix:** add these points.
+
+### To confirm
+- The 10/min limit is per IP and also covers signed-in calls. A group signing up on one shared network (a club or school Wi-Fi) shares those 10 calls. P2-D18 does not mention this case.
+- A player whom the trainer removed can rejoin with the same static link, because redemption reactivates the ended link. The plan's code does this on purpose, but no decision records it.
+
+### Positive Notes
+- The lock order matches the plan and the erasure flow, and redemption uses the same `redeemable_share_link_clause` as preview and erasure.
+- A bad `Authorization` header gives 401 and never falls back to an anonymous signup.
+- Coach accounts stay unverified (P2-D19), so holding a code is not treated as proof of mailbox ownership.
+- The welcome job carries only a user id and reads the address when it sends.
+
+## Verification Evidence
+- Worktree: `uv run pytest -q` 601 passed, 1 existing warning; `ruff check .` passed; `ruff format --check .` 198 files formatted; `mypy src tests` no issues in 194 files.
+- The race tests drafted in the plan for Task 22 were run in a scratch copy: 6 passed. They are not in the repository yet. They catch removal of the link row lock, but not removal of the caller row lock.
+- Mutations in a scratch copy, each run against the full suite (601 tests):
+
+| Change | Result |
+|---|---|
+| Register limit replaced by the default IP limit | 2 failed |
+| Trainer lock result ignored | 1 failed |
+| Own profile not created on redeem | 1 failed |
+| `EMAIL_TAKEN` not mapped to `ACCOUNT_EXISTS` | 1 failed |
+| Email job never gives up | 1 failed |
+| `FOR UPDATE` removed from `lock_redeemable` | not detected (Task 22 test catches it) |
+| Caller row lock replaced by a plain read | not detected (nor by the Task 22 tests) |
+| `claim_use` result ignored | not detected (second guard behind the row lock) |
+| Caller `ACTIVE` check removed | not detected |
+| All cache invalidation removed | not detected |
+| Child login cache not invalidated | not detected |
+| `act_user_id` not recorded by the service | not detected |
+| `act` not passed by the route | not detected |
+| Target email check removed from `redeem` | not detected |
+| Coach may send `player_profile_ids` | not detected |
+| Password-change gate skipped | not detected |
+| Welcome job not registered in the worker | not detected |
+| Display name not cut to 100 characters | not detected |
+| Target email checked after the account lookup | not detected |
+| `last_login_at` not set | not detected |
+
+- DoD "no uncommitted changes" is not met: 15 modified and 3 new files are uncommitted, plus this review.

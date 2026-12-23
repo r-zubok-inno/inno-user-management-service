@@ -102,8 +102,7 @@ class ShareLinkService:
 
     async def preview(self, code: str, ctx: RequestContext) -> SharePreview:
         """One error for every unusable code, so the answer is not an oracle."""
-        # A code outside the alphabet cannot exist; a NUL byte would also fail in PostgreSQL.
-        if _CODE_SHAPE.fullmatch(code) is None:
+        if not is_code_shaped(code):
             raise _invalid_link()
         async with self._uow.begin():
             now = self._clock.now()
@@ -127,6 +126,11 @@ class ShareLinkService:
             logo_url=self._storage.url_for(logo_key) if logo_key else None,
             kind=found.link.kind,
         )
+
+
+def is_code_shaped(code: str) -> bool:
+    """A code outside the alphabet cannot exist; a NUL byte would also fail in PostgreSQL."""
+    return _CODE_SHAPE.fullmatch(code) is not None
 
 
 def _not_found() -> DomainError:
