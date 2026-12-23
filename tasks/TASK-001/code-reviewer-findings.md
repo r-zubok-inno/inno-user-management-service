@@ -391,3 +391,475 @@ across all three fields). Three remain open; none block merge. 0 critical, 0 maj
 - `uv run pytest -q tests/e2e/test_me_routes.py --cov=src/api/v1/me`: 13 passed; `schemas.py` 97% (missing line 48).
 - `uv run pytest -q`: 233 passed, 1 warning (pre-existing JWT test key length).
 - File naming: only `tasks/TASK-001/code-reviewer-findings.md` appended (skill-prefixed).
+
+---
+
+# Phase C review fixes + Task 13 review (3115d34, 80af6b7) — 2026-12-15
+
+## Summary
+
+All four Phase C items are fixed correctly. `OneTimeTokenIssuer` is now built only in `ServiceBuilder._issuer`; `build_auth_service`/`build_profile_service` are gone, and `_cache`/`_audit` now have callers (`auth()`, `players()`). `decode_cursor` rejects naive timestamps with the same `VALIDATION_ERROR`. `/me/contexts` has the three edge-case tests (no links, D11 dependent-only link, inactive trainer). Migration 0003 renames the double-prefixed 0001 check constraints through a new revision instead of editing the released 0001, and a catalog test pins the names. Task 13 matches the plan and FR-032/FR-033: an `_EDITABLE` allowlist on update (no mass assignment), `404` for foreign profiles and unlinked trainers (no enumeration), soft delete that deactivates links, and principal-cache invalidation for a child login. 0 Critical, 1 Major, 8 Minor.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- [ ] **External RSVP call runs inside the DB transaction while row locks are held** - `src/services/players.py:138-149` (`delete`) and `:170-175` (`_ensure_no_commitments`). `delete` takes `FOR UPDATE` on the profile and every active link, then calls `RsvpGateway.has_future_paid_commitments` once per link, one after another. With the stub this costs nothing. Once the Epic-02 adapter makes network calls, a slow or hanging RSVP service holds a pooled connection and the row locks for the whole time. That blocks concurrent link changes for this player and can use up the pool. The locks give no consistency benefit here, because they cannot stop a booking on the RSVP side anyway. Task 15 (link removal) will reuse the same pattern. **Fix:** (a) add a bounded timeout to the port contract (adapter-level `asyncio.timeout`, fail as `NOT_AVAILABLE`); (b) read the active trainer ids and check commitments *before* the locking transaction, then lock and deactivate; (c) add a batch port method `has_future_paid_commitments(player_profile_id, trainer_ids)` so a player with N links makes one call, not N. Record the remaining check-then-act gap against RSVP in the spec.
+
+### Minor (Consider)
+- [ ] `src/services/players.py:124-136` (`update`): keys outside `_EDITABLE` are ignored silently, and no test covers it. The allowlist is the mass-assignment control, so pin it with a test: `update(..., {"owner_user_id": other.id, "is_dependent": False})` must leave both fields unchanged. Raising `ValueError` on unknown keys would also catch route/schema drift; the schema already rejects extra fields.
+- [ ] `src/services/players.py:124-136`: renaming a dependent, or changing their birth date, to match an existing sibling skips the `DUPLICATE_PLAYER` check, so the create-time rule can be bypassed through PATCH. FR-032 only says "create", so either run `has_duplicate` (excluding `player_id`) when `display_name`/`birth_date` change, or record that PATCH is exempt on purpose.
+- [ ] `src/repositories/players.py:84`: `func.lower(col) == display_name.lower()` mixes Python and Postgres case folding, which differ for some Unicode input (for example `ẞ`, Turkish `İ`, depending on collation). Use `func.lower(PlayerProfile.display_name) == func.lower(display_name)`. Also consider trimming and collapsing whitespace, so `"Mia  Doe "` counts as the same name as `"Mia Doe"`.
+- [ ] `src/services/players.py:148-149` (`delete`): a dependent with a child login keeps an ACTIVE `users` row and live refresh families. The child loses all contexts (the profile is inactive), but can still authenticate and rotate. Revoke the child's refresh families in the same transaction (or set the login user INACTIVE) when Task 16 lands, and add a test.
+- [ ] `tests/integration/test_player_service.py:146-160`: all three dependents are created inside the test's outer transaction, so `created_at = now()` is the same for each. Ordering therefore rests only on the uuid7 `id` tiebreaker, and the test would not detect a wrong `created_at` sort. The second page is also never fetched. Advance created_at explicitly (or insert through the factory with distinct timestamps) and follow `cursor` to the last page, asserting `None`.
+- [ ] Missing service tests: `delete` deactivates links (`status=INACTIVE`) and calls `PrincipalCache.invalidate` for a child login; `delete` by a child login returns `CHILD_FORBIDDEN`; `create` with a duplicate in `trainer_ids` makes a single link (`dict.fromkeys`).
+- [ ] `src/repositories/players.py:35,62,124`: `own_profile`, `get_linked_player` and `get_link` have no callers yet (they belong to Tasks 15-16). This is the same YAGNI point raised for `_cache`/`_audit` in the Phase C review: add them in the task that first uses them, so they arrive with tests.
+- [ ] `src/services/factory.py:41`: the `ServiceBuilder` docstring ("every service added after P1") is out of date now that `auth()` and `profile()` live there. Change it to "single per-request construction point for all services".
+- Still open from earlier reviews: `PlayerView.links` / `ContextView` hold mutable lists in frozen dataclasses; plaintext `emergency_contact` PII (GDPR erasure is P3); no rate limit on `/auth/switch-context`.
+
+### Positive Notes
+- `create` checks `trainer_ids ⊆ player_trainer_ids(owner)` and returns `404` (not `403`) for a foreign or unknown trainer. This meets FR-032 and does not reveal whether a trainer exists.
+- `get_owned_dependent` puts ownership, `is_dependent` and `is_active` into one predicate. A parent's own (non-dependent) profile cannot be edited or deleted through `/me/players/{id}`.
+- `delete` checks commitments on every link before it changes anything, so a blocked delete leaves no partial deactivation. It uses `populate_existing` with `FOR UPDATE` to avoid stale identity-map state, and invalidates the cache after commit.
+- `list_dependents` runs 2 queries per page whatever the page size (`links_for` batches with `IN`), so there is no N+1.
+- `age_in_years` is a pure function. Its tests cover boundary days, a future date and a leap-day birthday, and the service takes "today" from the injected `Clock`.
+- 0003 is a forward migration with a symmetric downgrade. The f-string SQL uses only module constants, so there is no injection path.
+
+## Verification Evidence
+- `uv run ruff check .` — All checks passed
+- `uv run ruff format --check .` — 123 files already formatted
+- `uv run mypy src tests` — no issues found in 119 source files
+- `uv run pytest -q` — 221 passed, 1 warning (JWT test key length, already present before these commits)
+- File naming: findings appended to `tasks/TASK-001/code-reviewer-findings.md` (skill-prefixed).
+
+---
+
+# Task 13 review fixes (uncommitted, worktree `feature/epic-01-p2`) — 2026-12-15
+
+## Summary
+
+The Major and four of the Minor items from the previous review are addressed. `delete` now runs in three phases: an unlocked read of trainer ids, an RSVP check with no transaction open, then a locked re-read that deactivates only if no new link appeared, with up to 3 attempts. The RSVP port takes `trainer_ids: Sequence[UUID]` (one call per player) and the call is bounded by `asyncio.timeout` mapped to `NOT_AVAILABLE`. `PATCH` runs the duplicate check (excluding self) when name or birth date change. `has_duplicate` folds case on both sides in Postgres. Tests now pin the `_EDITABLE` allowlist, PATCH duplicates, one batched RSVP call outside a transaction, the timeout path, link deactivation plus cache invalidation, child-login `CHILD_FORBIDDEN` and `trainer_ids` dedup. 0 Critical, 2 Major, 5 Minor.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- [ ] **Explicit `null` in PATCH breaks invariants; the new duplicate check hides it with `str()`** - `src/services/players.py:138-154`. `UpdateDependent` (spec line 564) declares `display_name`, `birth_date` and `gender` as `X | None = None`, so `model_dump(exclude_unset=True)` passes an explicit `null` through. Results: `{"birth_date": null}` skips `_check_age` (it only runs for `isinstance(..., date)`), falls back to the old birth date for the duplicate check, then `setattr` writes `None`. `player_profiles.birth_date` is nullable (`src/models/profiles.py:98`), so a dependent ends up with no birth date and the 1-18 rule is bypassed. `{"display_name": null}` runs the duplicate check against the literal string `"None"` (`str(new_name)`), then fails the NOT NULL constraint at flush, which gives a 500 unless the UoW translates not-null violations. `{"gender": null}` fails the same way. The `setter` loop itself predates this change, but this change touches the block and the `str()` call hides the type mismatch from mypy. **Fix:** reject `None` for non-nullable fields before applying changes, for example `_NON_NULLABLE = frozenset(("display_name", "birth_date", "gender"))` and raise `DomainError(ErrorCode.VALIDATION_ERROR, ...)` with field details when `changes.get(name) is None` for a key in that set and present in `changes`. Alternatively, add a `model_validator` on `UpdateDependent` when the route is built, but keep the service guard because the service is the invariant owner. Narrow `new_name` with `isinstance(..., str)` instead of `str(...)`. Add tests for all three fields.
+- [ ] **Contract drift: the spec does not reflect the new behaviour** - `specs/api-designer-spec.md:600-601`. `PATCH /me/players/{id}` lists `200, 404, 422` only, with no `409 DUPLICATE_PLAYER` and no `allow_duplicate` query parameter, although the service now has both. `DELETE` does not list `502 NOT_AVAILABLE` (RSVP timeout and "links keep changing"). The previous review also asked to record the remaining RSVP check-then-act gap in the spec. At the moment it is only in a docstring, and no spec or plan mentions it. **Fix:** update the PATCH and DELETE rows, and add the check-then-act gap and the 3 s RSVP budget to the Epic-02 boundary section (P2-D6), so Epic-02 knows it has to close the gap on its own side.
+
+### Minor (Consider)
+- [ ] The retry loop in `delete` (`src/services/players.py:165-181`) has no test. Neither the "new link appeared between phase 1 and phase 3, then re-check" path nor the exhaustion path (`NOT_AVAILABLE` after `_DELETE_ATTEMPTS`) is covered, and this is the part of the fix most likely to regress. `FakeRsvpGateway.on_call` is synchronous, so it cannot insert a link. Make it `Callable[[], Awaitable[None]]` (or add an async hook), use it to call `link_player(...)` on the first call, and assert `len(rsvp.calls) == 2` plus the second call's trainer set. For exhaustion, insert a link on every call and assert the error code and that the profile is still active.
+- [ ] `src/services/players.py:181`: "Links keep changing" uses `NOT_AVAILABLE`, which maps to `502 BAD_GATEWAY` (spec: "cross-epic gateway stub"). This is local write contention, not an upstream failure, so a client or a gateway retry policy will read it the wrong way. Use a 409 code (for example `INVALID_STATE_TRANSITION`, or a dedicated `CONCURRENT_MODIFICATION`), or `503` with `Retry-After`.
+- [ ] `src/services/players.py:207-213`: only `TimeoutError` is translated. A real Epic-02 adapter raises transport errors (connection refused, 5xx), and these will surface as `500 INTERNAL_ERROR`. State in the `RsvpGateway` docstring that adapters must raise `DomainError(NOT_AVAILABLE)` for transport failures, or catch the adapter's base exception here once one exists. Note also that a 3 s timeout inside an HTTP request with its own deadline leaves little headroom; this is fine for now, but it belongs in the spec (see Major 2).
+- [ ] `src/services/players.py:17-20` and the timeout test: `_RSVP_TIMEOUT_SECONDS`/`_DELETE_ATTEMPTS` are inserted between `MIN_AGE` and `MAX_AGE`, which splits the pair (keep public constants first, then private). The test changes the timeout with `monkeypatch.setattr(players_module, "_RSVP_TIMEOUT_SECONDS", 0.01)`, which ties it to a private module attribute. Inject `rsvp_timeout: timedelta` through the `PlayerService` constructor (set in `ServiceBuilder`, overridable from config) and drop the monkeypatch.
+- [ ] `src/services/players.py:143-151`: `identity_changed` compares names case-sensitively, while the duplicate rule is case-insensitive. A case-only rename (`"Mia Doe"` -> `"MIA DOE"`) of a profile that was force-created as a duplicate raises `DUPLICATE_PLAYER` unless `allow_duplicate=True`. That is defensible, but decide it on purpose and pin it with a test, or compare `casefold()` values so a case-only rename does not re-trigger the check. Whitespace normalisation (raised in the previous review) is still open.
+
+### Positive Notes
+- The three-phase `delete` is correct. Phase 3 re-reads with `FOR UPDATE` and `populate_existing`, compares `current ⊆ checked` (a removed link does not force a retry, only an added one), and invalidates the cache after commit. `for ... else` keeps `login_user_id` bound, and mypy agrees.
+- `active_links(for_update=False)` makes the lock opt-in instead of hard-wired, which matches the query-options-as-keywords rule.
+- `has_duplicate` builds conditions as a list applied once with `.where(*conditions)`, and `exclude_player_id` keeps the create path unchanged.
+- The "outside a transaction" test is meaningful, not decorative: `ServiceBuilder` shares `db_session`, so `db_session.in_transaction()` inside the RSVP hook observes the service's real transaction state.
+- The mass-assignment test uses `cast` to simulate schema drift, and it asserts that `owner_user_id`, `is_dependent` and `is_active` stay unchanged while an allowed key (`jersey_number`) is applied. This proves the allowlist filters rather than rejects everything.
+- The timeout test asserts the profile is still active after the failure, so a partial deactivation would be caught.
+
+## Verification Evidence
+- `uv run ruff check .`: all checks passed
+- `uv run ruff format --check .`: 123 files already formatted
+- `uv run mypy src tests`: no issues found in 119 source files
+- `uv run pytest -q`: 229 passed, 1 warning (JWT test key length, already present before this change)
+- File naming: findings appended to `tasks/TASK-001/code-reviewer-findings.md` (skill-prefixed).
+
+---
+
+# Task 14 review: `/me/players` CRUD routes (uncommitted, worktree `feature/epic-01-p2`) — 2026-12-15
+
+## Summary
+
+The routes follow the existing `/me` pattern: thin handlers, `require_role(Role.PLAYER)` (which already includes the password-change gate), the service comes from `ServiceBuilder` through `get_player_service`, and `PATCH` passes `model_dump(exclude_unset=True)`. `allow_duplicate` reaches the service on both POST and PATCH. Ownership, the `_EDITABLE` allowlist and the 404-not-403 rule stay in the service, so the HTTP layer adds no authorization gaps. The previous Major about explicit `null` in PATCH is now handled at the schema boundary with a `model_validator`. That validator does not meet the pending spec rule, though (see Major 1), and the spec edits that make this rule are not on this branch (see Major 2). 0 Critical, 2 Major, 6 Minor.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- [ ] **The null guard is a `model_validator`, so `422` details have `field: null`** - `src/api/v1/me/player_schemas.py:41-46`. A `ValueError` raised in a `mode="after"` model validator has `loc == ("body",)`. The validation handler builds `field` from `loc[1:]` (`src/api/error_handlers.py:48`), so `PATCH {"gender": null}` returns `details[0].field = None`. The spec update for this endpoint (uncommitted, main checkout `specs/api-designer-spec.md`, PATCH null rule) requires a `field_validator` because a `model_validator` "yields `field=null`", and it requires `details[].field` to name the field. The e2e test (`tests/e2e/test_me_players.py:114,125`) checks only the status code, so it misses this. **Fix:** replace it with `@field_validator("display_name", "birth_date", "gender", "token_spend_requires_approval")` that raises on `None`. Pydantic runs field validators only for keys the client sent, so omitted fields stay untouched. Assert `null_required.json()["details"] == [{"field": "gender", ...}]`, and add the spec's test obligations: `PATCH {"school": null}` clears it, `PATCH {}` changes nothing.
+- [ ] **The spec and the code live in different checkouts, and PATCH `allow_duplicate` is still undocumented** - The spec edits that list PATCH `409 DUPLICATE_PLAYER` and DELETE `502 NOT_AVAILABLE`, and that define the PATCH null rule, sit uncommitted in the main checkout on the same branch name. They are not in this worktree, so a commit from here ships routes whose contract is in no commit. Even the updated PATCH row still has `-` in the Query column, but the route accepts `allow_duplicate: bool = false` (`src/api/v1/me/players.py:102`). **Fix:** move the spec diff into this worktree (a patch, or a WIP commit cherry-picked across; not a bare `git stash`), add `allow_duplicate: bool = false` to the PATCH row, and commit it together with the routes.
+
+### Minor (Consider)
+- [ ] `src/api/v1/me/players.py:80,93,117`: the OpenAPI `responses=` lists are incomplete. GET/PATCH/DELETE `/{player_id}` and POST leave out `UNAUTHENTICATED`, `FORBIDDEN` and `PASSWORD_CHANGE_REQUIRED`, all of which `require_role` can return. PATCH leaves out `VALIDATION_ERROR`, and DELETE leaves out `NOT_AVAILABLE` (502), which the spec now lists. Generated clients and contract tests take their error surface from this list. **Fix:** declare a shared `_AUTH_ERRORS = (ErrorCode.UNAUTHENTICATED, ErrorCode.FORBIDDEN, ErrorCode.PASSWORD_CHANGE_REQUIRED)` once and splat it into every route, then add the missing codes per route.
+- [ ] `src/api/v1/me/player_schemas.py:9,71`: the API schema module imports `LinkRow` from `src.repositories.players`. That makes the route layer depend on the query layer, which breaks the Routes -> Controllers -> Services -> Queries direction. The service already re-exposes the type through `PlayerView.links`. **Fix:** re-export `LinkRow` from `src.services.players` (or define a service-level `LinkView`) and import it from there.
+- [ ] `src/api/v1/me/player_schemas.py:59-60`: `PlayerProfileResponse.birth_date`/`gender` are `X | None`, while the spec declares them non-null. Dependents always have both (create requires them, and PATCH now rejects `null`), so the OpenAPI schema tells clients about a null case that cannot happen. Either make them non-optional (the profile model is shared with own profiles, which may lack them, so this needs a narrowing step in `to_player_response`), or change the spec to say nullable on purpose.
+- [ ] `src/api/v1/me/players.py:59,102`: `allow_duplicate` is a bare `bool = False`, so OpenAPI shows no description. Use `Annotated[bool, Query(description="Create/rename even if a dependent with the same name and birth date exists")]`. Separately, P2-D4 ignores `Idempotency-Key`. A client that retries a timed-out `POST ?allow_duplicate=true` therefore creates a second dependent, with no server-side guard. That is acceptable under P2-D4, but say so in the spec row ("header ignored until P4") instead of "accepted".
+- [ ] Missing HTTP-level tests in `tests/e2e/test_me_players.py`: another parent's dependent returns `404` on GET/PATCH/DELETE (an IDOR check at the boundary; the service test does not prove that the route passes `principal.user_id` and not something else), `trainer_ids` with an unlinked trainer returns `404`, a child login gets `403 CHILD_FORBIDDEN` on POST/DELETE, and a round trip of `emergency_contact` (`model_dump` -> JSONB -> `EmergencyContact(**...)`). `too_old` (line 77) asserts `error_code` but not the `422` status.
+- [ ] `tests/e2e/test_me_players.py:117-126`: the pagination test has the same weakness as the service test raised earlier. `db_session` joins one outer transaction (`tests/conftest.py:143-157`), so every POST gets the same `now()` for `created_at`, and the order comes only from the uuid7 tiebreaker. A wrong `created_at` sort direction would still pass. Freeze or advance distinct timestamps per insert, or accept the limitation explicitly in a comment.
+
+### Positive Notes
+- Handlers contain no business logic. Request-to-domain mapping (`NewDependent`) happens at the boundary, and the service receives no Pydantic models.
+- `StrictRequest` (`extra="forbid"`, `str_strip_whitespace`) together with `min_length=1` means a whitespace-only `display_name` and unknown fields such as `role` are rejected at the boundary. The e2e test covers the `role` case.
+- `delete` returns a bare `Response(204)` with `response_class=Response`, so FastAPI does not serialise a `null` body.
+- The PATCH duplicate test checks both the blocked and the `allow_duplicate=true` paths through HTTP, which pins the query-parameter wiring end to end.
+- The trainer-role `403` and bad-cursor `422` tests cover the role gate and the cursor validation at the boundary.
+- `list_players` maps through `to_player_response` over a 2-query page (no N+1 added at the route layer).
+
+## Verification Evidence
+- `uv run ruff check .`: all checks passed
+- `uv run ruff format --check .`: 126 files already formatted
+- `uv run mypy src tests`: no issues found in 122 source files
+- `uv run pytest -q`: 234 passed, 1 warning (JWT test key length, already present before this change)
+- File naming: findings appended to `tasks/TASK-001/code-reviewer-findings.md` (skill-prefixed).
+
+---
+
+# Task 14 re-review: null guard, spec move, OpenAPI error lists (uncommitted, worktree `feature/epic-01-p2`) — 2026-12-15
+
+Scope: `src/api/v1/me/player_schemas.py`, `src/api/v1/me/players.py`, `src/api/providers.py`, `src/api/v1/router.py`, `tests/e2e/test_me_players.py`, `specs/api-designer-spec.md` (diff now in this worktree).
+
+## Summary
+The Task 14 Major 1 is fixed correctly. `UpdateDependent` now uses `@field_validator(*_NOT_NULLABLE)`, so `PATCH {"gender": null}` returns `details[0].field == "gender"`, and the e2e test asserts this. The spec diff is now in this worktree. However, the moved spec also rewrites the `PATCH /me` (`UpdateMe`) rule to require a `field_validator`, while `UpdateMe` still uses the `model_validator` (`field: null`). The matching `/me` test update is still only in the main checkout. Committing from here would ship a spec that the code does not satisfy. PATCH `allow_duplicate` is still missing from the spec, and the auth error codes are still missing from the OpenAPI lists. No critical issues. 2 major, 4 minor.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- [ ] **The spec now requires a `field_validator` for `UpdateMe`, but the code still uses a `model_validator`** - `specs/api-designer-spec.md:400` vs `src/api/v1/me/schemas.py:49-54`. The new spec text says `null` for `first_name`/`last_name`/`timezone` returns `422` "with `details[].field` naming the field", using a `field_validator`. `UpdateMe._required_fields_cannot_be_null` is still `@model_validator(mode="after")`. Its error `loc` is `("body",)`, so `src/api/errors.py:48` produces `field=None`, which is the defect just fixed for dependents. The test that would catch it (`test__me_patch__empty_body_changes_nothing`, plus the `details[0].field` assertions for the three null cases) sits uncommitted in the **main checkout** `tests/e2e/test_me_routes.py`. It is not in this worktree, and it would fail against the current `UpdateMe`. This repeats the cross-checkout drift from the previous review in the other direction. **Fix:** in `src/api/v1/me/schemas.py`, replace the model validator with `@field_validator(*_NOT_NULLABLE)` that raises on `None`, the same pattern as `UpdateDependent`. Then drop the unused `model_validator`/`Self` imports. `_known_timezone` already returns `None` for `None`, so check how the two validators on `timezone` are ordered: either merge them, or make the null check run first. Bring the `test_me_routes.py` diff into this worktree and commit all three together. Afterwards, discard the main checkout's now-duplicate `specs/`/`tests/` edits, so the two checkouts do not diverge again. That step is for the user, because it deletes uncommitted work.
+- [ ] **PATCH `allow_duplicate` is still undocumented** - `specs/api-designer-spec.md:601`. The PATCH row's Query column is still `-`. The route accepts `allow_duplicate: bool = False` (`src/api/v1/me/players.py:107`), and the e2e test uses it (`test__me_players__patch_rename_to_duplicate_needs_allow_duplicate`). The 409 description in the same row ("collides with another dependent") implies an override but does not name it. This was the second half of Task 14 Major 2. **Fix:** set the Query cell to `allow_duplicate: bool = false`.
+
+### Minor (Consider)
+- [ ] **OpenAPI error lists still leave out the auth codes** - `src/api/v1/me/players.py:46-52,80,95-100,119-124`. VALIDATION_ERROR (PATCH) and NOT_AVAILABLE (DELETE) were added. POST, GET `/{id}`, PATCH and DELETE still do not declare `UNAUTHENTICATED` (401), `FORBIDDEN` or `PASSWORD_CHANGE_REQUIRED` (403), all of which `require_role(Role.PLAYER)` can return. GET `/me/players` leaves out `PASSWORD_CHANGE_REQUIRED`. The spec does list `401, 403 PASSWORD_CHANGE_REQUIRED` for `PATCH /me`. The task summary says the error lists are "completed", but they are not. **Fix:** add `_AUTH_ERRORS = (ErrorCode.UNAUTHENTICATED, ErrorCode.FORBIDDEN, ErrorCode.PASSWORD_CHANGE_REQUIRED)` and pass `error_responses(*_AUTH_ERRORS, ...)` on all five routes. A small test that walks `app.openapi()["paths"]` under `/api/v1/me/players` and checks that `"401"` is present would stop this from regressing.
+- [ ] **The spec's PATCH test obligation is not met** - `tests/e2e/test_me_players.py`. The spec (line 603) requires "PATCH `{"school": null}` clears it, PATCH `{}` changes nothing". Neither case is tested. They are the counterpart of the guard that just changed: they prove that `field_validator` does not also reject nullable fields, and that `exclude_unset` does not write defaults. **Fix:** create a dependent with `school`/`jersey_number`/`emergency_contact` set, PATCH `{"school": null, "jersey_number": null, "emergency_contact": null}` and assert all three are `None`, then PATCH `{}` and assert `response.json() == before.json()`. Mirror the new `/me` test.
+- [ ] **The null-guard assertion is partial and covers one of four fields** - `tests/e2e/test_me_players.py:136`. `details[0]["field"] == "gender"` does not check that exactly one error is returned, and `display_name`, `birth_date` and `token_spend_requires_approval` have no test. `birth_date: null` is the case that matters most: it is the age-rule bypass from the Task 13 review. **Fix:** parametrise over `_NOT_NULLABLE` and assert `[detail["field"] for detail in response.json()["details"]] == [field]`.
+- [ ] **The validator signature uses `object`** - `src/api/v1/me/player_schemas.py:42`. `field_value: object -> object` is correct, but it goes against the guideline to avoid `object` unless needed. A shared validator over mixed field types does need a wide type, so this is acceptable. A `TypeVar` (`def _f[T](cls, field_value: T | None, info: ValidationInfo) -> T`) would keep the narrowing explicit. Optional.
+- Still open from the Task 14 review: the `LinkRow` import from the repository layer in `player_schemas.py`, nullable `birth_date`/`gender` in `PlayerProfileResponse` against the spec, no description on the `allow_duplicate` Query, the IDOR/child-login/`emergency_contact` round-trip e2e tests, and the pagination test that depends on the uuid7 tiebreaker.
+
+### Positive Notes
+- `field_validator(*_NOT_NULLABLE)` is the right tool. Pydantic does not run it for omitted keys (no `validate_default`), so `exclude_unset` semantics stay intact, and `loc` carries the field name without changes to the error handler.
+- The e2e test now asserts `details[0].field`, which closes the exact gap that let the `model_validator` regression through.
+- The spec now documents the PATCH `409 DUPLICATE_PLAYER` trigger condition, `502 NOT_AVAILABLE` on both DELETE endpoints, and the reason for choosing `field_validator` over `model_validator`. A later refactor is unlikely to undo it unknowingly.
+- `error_responses` groups `VALIDATION_ERROR` and `INVALID_AGE` under one `422` entry, so the OpenAPI output stays valid with several codes on one status.
+
+## Verification Evidence
+- `uv run ruff check .`: all checks passed
+- `uv run ruff format --check .`: 126 files already formatted
+- `uv run mypy src tests`: no issues found in 122 source files
+- `uv run pytest -q`: 234 passed, 1 warning (JWT test key length, already present)
+- Main checkout (`/home/r_zubok/work/courses/inno-user-management-service`): `git status` shows uncommitted `specs/api-designer-spec.md` (the same diff) and `tests/e2e/test_me_routes.py` (+20/-1, not in the worktree).
+- File naming: findings appended to `tasks/TASK-001/code-reviewer-findings.md` (skill-prefixed).
+
+---
+
+# Task 14 third review: `/me/players` CRUD (uncommitted on `0d0220d`, worktree `feature/epic-01-p2`) — 2026-12-23
+
+Scope: `src/api/v1/me/players.py`, `src/api/v1/me/player_schemas.py`, `src/api/providers.py`, `src/api/v1/router.py`, `tests/e2e/test_me_players.py`, `specs/api-designer-spec.md`.
+
+## Summary
+The routes are correct and the gates pass. The main problem is the base: this branch has no commits of its own beyond `development` and is 26 commits behind it, and `development` does not have the `/me/players` routes. The work exists only as uncommitted files here. In a scratch export of `development` with these routes wired in, the full suite passes, so the code itself is compatible. 0 Critical, 2 Major, 7 Minor.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- [ ] **The change sits on a stale base and does not apply to `development`** - `src/api/providers.py`, `src/api/v1/router.py`, `specs/api-designer-spec.md`. `HEAD` (`0d0220d`) is an ancestor of `development` (`6c49fa9`), 26 commits behind. A dry-run patch onto `development` rejects every hunk in `providers.py` and `router.py` (the admin and trainer wiring landed at the same lines). The spec hunks are already there. `code-reviewer-findings.md` was also appended to on both sides. **Fix:** commit the work, then bring in `development`. Keep both sides in `providers.py`/`router.py`, take the `development` version of the spec, keep both sets of findings, and rerun the gates on the result.
+- [ ] **`EmergencyContact` accepts blank values and silently drops unknown keys** - `src/api/v1/me/player_schemas.py:14`. It extends `BaseModel`, not `StrictRequest`, and has no `min_length`. Reproduced: `PATCH {"emergency_contact": {"name": "", "phone": "   ", "bogus": 1}}` returns `200` and stores the blank name and phone. A parent can believe a child has an emergency contact when none is usable, and a misspelled `relationship` key is lost without an error. The code matches the spec model, so the spec needs the same change. **Fix:** use a request model based on `StrictRequest` with `min_length=1` on `name` and `phone`, and update the spec. Keep the response model lenient: it is built from stored rows, and strict validation there would turn an old blank row into a `500`.
+
+### Minor (Consider)
+- [ ] **PATCH `allow_duplicate` is still undocumented** - `specs/api-designer-spec.md:600`; the row on `development` has the same gap. Set the Query cell to `allow_duplicate: bool = false`. Downgraded from Major: the parameter works and is tested, only one table cell is missing.
+- [ ] **OpenAPI error lists still leave out auth codes** - `src/api/v1/me/players.py`, every `responses=`. The list route lacks `PASSWORD_CHANGE_REQUIRED` and `VALIDATION_ERROR` (bad cursor). The other four lack `UNAUTHENTICATED`, `FORBIDDEN` and `PASSWORD_CHANGE_REQUIRED`. On `development`, `IMPERSONATION_EXPIRED` (401) also applies. **Fix:** share one `_AUTH_ERRORS` tuple across the five routes.
+- [ ] **A NUL character in a text field causes an unhandled `DataError` (500)** - reproduced with `PATCH {"school": "a\u0000b"}`. PostgreSQL text cannot store it. The gap is in the shared `StrictRequest`, so other text endpoints are probably affected too (not probed). **Fix:** reject `\x00` in the shared request base so it returns `422`.
+- [ ] **An absent `emergency_contact` is stored as JSON `null`, not SQL `NULL`** - `src/models/profiles.py:105` (existing code, first reachable over HTTP here). Reproduced after both create and clear: `emergency_contact IS NULL` is false and `jsonb_typeof` is `'null'`. API output is right, but SQL reports or retention checks using `IS NULL` would be wrong. Erasure on `development` assigns `None` to the same column. **Fix:** `JSONB(none_as_null=True)`.
+- [ ] **HTTP-level tests are missing** - `tests/e2e/test_me_players.py`. Not covered: another parent's dependent returns `404` on GET/PATCH/DELETE, unlinked `trainer_ids` returns `404`, anonymous returns `401`, child login gets `403 CHILD_FORBIDDEN` on POST/DELETE, and `409 ACTIVE_COMMITMENTS` on DELETE. The first three behaved correctly in a manual probe, so this is a regression-protection gap. The ownership case matters most. `too_old` also asserts only `error_code`, not the `422` status.
+- [ ] **Layering and response nullability** - `player_schemas.py` imports `LinkRow` from the repository layer; import it through the service instead. `PlayerProfileResponse.birth_date`/`gender` are nullable while the spec says non-null; align one with the other.
+- [ ] **Smaller leftovers** - `allow_duplicate` has no OpenAPI description. The spec says `Idempotency-Key` is accepted on POST, but P2-D4 ignores it. The `null_required` assertions in the pagination test duplicate the new parametrised test. The pagination test order still depends on the uuid7 tiebreaker.
+
+### Status of earlier Task 14 findings
+- Resolved: null guard names the field; all four required fields are tested; `PATCH {}` and clearing nullable fields are tested, including an `emergency_contact` round trip.
+- Resolved on `development` (`4f33d81`), not on this branch: `UpdateMe` uses a `field_validator`. Integrating `development` closes it.
+
+### Positive Notes
+- Handlers are thin, and every service call passes `principal.user_id`; foreign profiles return `404` on GET, PATCH and DELETE.
+- `exclude_unset` with field validators gives correct omitted-versus-null behaviour, now well tested.
+- The list route loads links in one batch query, with no N+1.
+
+## Verification Evidence
+- Worktree: `uv run ruff check .` passed; `uv run ruff format --check .` 126 files formatted; `uv run mypy src tests` no issues in 122 files; `uv run pytest -q` 239 passed, 1 existing warning.
+- Scratch export of `development` with these files and minimal wiring: `pytest` 373 passed, 1 warning. Ruff and mypy were not run on that copy.
+- Edge cases above were probed over HTTP against both bases with the same results. Child-login `403` was not probed.
+- DoD Minimum "no uncommitted changes" is not met: the work is uncommitted.
+
+---
+
+# Task 14 post-merge review (`a0ca69a`, merge `7e864b2`, branch `feature/epic-01-p2`) — 2026-12-23
+
+Scope: strict `EmergencyContact`, the committed `/me/players` routes, schemas, tests and spec, and the resolution of the `development` (`6c49fa9`) merge.
+
+## Summary
+The strict `EmergencyContact` fix is correct and tested on POST and PATCH, and the merge resolution is sound. Both Majors from the third review are closed. Two Majors remain: a NUL character in a text field returns 500 and writes the submitted child and emergency-contact data to the application log, and the R-01 tests that TASK-003 deferred to this change were not added. 0 Critical, 2 Major, 6 Minor.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- [ ] **A NUL character causes a 500 that logs personal data in clear text** - `src/api/v1/common/schemas.py` (`StrictRequest`), `src/db/session.py` (`create_engine`), `src/api/errors.py` (`_handle_unexpected`). Raised from Minor: the earlier review saw the 500 but not the log content. Reproduced with `POST /me/players`, `"school": "a\u0000b"`: the response is a clean 500, but the `request.unhandled_error` line contains the SQL parameters, including the child's name and the emergency contact's name and phone. `redact_pii` works on keys, so it cannot clean a formatted traceback. Any other unhandled SQLAlchemy statement error would log its parameters the same way. **Fix:** (a) `hide_parameters=True` in `create_engine`; (b) reject `\x00` in strings in `StrictRequest`, including nested models, so the client gets 422; (c) test both.
+- [ ] **R-01 test obligation for `/me/players` is not met** - `tests/e2e/test_r01_super_admin_forbidden.py` (`_ROLE_GATED_ROUTES`). `specs/architect-architecture.md` (R-01) requires a direct super_admin `403` test for `POST /me/players` and one success through an impersonated token with the audit row. `tasks/TASK-003/writing-plans-plan.md:65` defers these to the plan that adds the routes, which is this one. The list still has only `/me/contexts` and `/trainer/players/{id}`. Behaviour is correct today: a probe got `403 FORBIDDEN` on all five routes, and an impersonated POST got `201`, `X-Impersonated-By` and an `impersonation.request` audit row. **Fix:** add the five routes to `_ROLE_GATED_ROUTES` and one impersonated-parent create test.
+
+### Minor (Consider)
+- [ ] **`EmergencyContactOut` is less lenient than its comment says** - `src/api/v1/me/player_schemas.py:20`. `name` and `phone` are required, so a stored row without one raises `ValidationError` and the whole list returns 500 (reproduced by editing a row in SQL). The API cannot write such a row. **Fix:** make both `str | None`, or correct the comment.
+- [ ] **Contact content is still weakly checked** - `src/api/v1/me/player_schemas.py:14`. `{"phone": "n/a"}` and a name and phone of only zero-width spaces return 201. Decide whether `phone` needs a minimal format rule, such as at least some digits.
+- [ ] **DELETE can return 500 after a successful commit** - `src/services/players.py` (`delete`). It calls `self._cache.invalidate` directly for a dependent with a child login; a Redis failure at that point returns 500 although the dependent is gone (reproduced). Existing service code, now reachable over HTTP. **Fix:** use `invalidate_after_commit`, as erasure does (D-08).
+- [ ] **An absent `emergency_contact` is stored as JSON `null`** - `src/models/profiles.py:105`. Still open and reproduced after the merge: `emergency_contact IS NULL` is false. **Fix:** `JSONB(none_as_null=True)`.
+- [ ] **The contract is still incomplete** - `specs/api-designer-spec.md` PATCH row lacks `allow_duplicate: bool = false`. The `responses=` lists in `src/api/v1/me/players.py` omit auth errors: `UNAUTHENTICATED`, `FORBIDDEN` and `PASSWORD_CHANGE_REQUIRED` on most routes, and now `IMPERSONATION_EXPIRED` and `AUDIT_UNAVAILABLE`. The list route also omits `VALIDATION_ERROR` (bad cursor). The spec says `Idempotency-Key` is accepted on POST, but the route ignores it.
+- [ ] **Smaller leftovers** - `player_schemas.py` imports `LinkRow` from the repository layer. `birth_date` and `gender` are nullable in the response but not in the spec. The `null_required` assertions in the pagination test duplicate the parametrised test.
+
+### Status of the third-review findings
+- Closed: stale base (merged, 0 commits behind local `development`), blank or unknown `EmergencyContact` input, missing 404/401/403/409 HTTP tests.
+
+### Positive Notes
+- Separate request and response models keep input strict without blocking reads of older blank values.
+- The invalid-contact test checks the exact field and that nothing was stored, on both POST and PATCH.
+- The merge keeps both sides of `providers.py` and `router.py` and all earlier review findings. The owner lock and trainer `FOR SHARE` check from TASK-003 now protect the new routes.
+
+## Verification Evidence
+- On `7e864b2`: `uv run pytest -q` 387 passed, 1 existing warning; `uv run ruff check .` passed; `uv run ruff format --check .` 160 files formatted; `uv run mypy src tests` no issues in 156 files.
+- `alembic heads`: single head `0004`. No conflict markers in `src`, `tests`, `specs` or `tasks`.
+- Items marked reproduced or probed were run against a scratch export of `7e864b2`; the probe tests are not in the repository.
+- Working tree was clean before this file was updated.
+
+---
+
+# Review of `3359a83` (NUL rejection, hidden SQL parameters, R-01 tests, branch `feature/epic-01-p2`) — 2026-12-23
+
+Scope: the commit diff against `7e864b2`: `create_engine`, `StrictRequest`, `NoNulStr`, the two admin query parameters and the new tests.
+
+## Summary
+Both Majors from the post-merge review are closed. NUL input now returns 422 on every input tried, and SQL parameters no longer appear in SQLAlchemy errors. One narrower logging gap remains: the driver's own message can still contain row values. No request that triggers it was found. 0 Critical, 0 Major, 4 Minor.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **Driver messages can still put personal data in the logs** - `src/db/session.py:24`, `src/api/errors.py` (`_handle_unexpected`). `hide_parameters` hides only SQLAlchemy's parameter list. Reproduced at engine level with `create_engine`: a NOT NULL violation on `player_profiles` prints `DETAIL: Failing row contains (...)` with the name and school, and an asyncpg argument type error prints the value. `_handle_unexpected` logs the full traceback, so either would reach the log (SEC-04). Severity is Minor because no HTTP path to such an error was found. **Fix:** in the log processor chain, drop `DETAIL:` lines and asyncpg argument values from formatted database exceptions, or log only the error class, SQLSTATE and constraint name plus stack frames for `DBAPIError`. Until then, the comment on `hide_parameters` should say that it does not cover driver messages.
+- [ ] **No test checks the log output** - `tests/unit/test_db_session.py:14`. The test asserts the engine flag, not the outcome. The e2e tests use their own engine from `tests/conftest.py`, which does not set the flag. **Fix:** force a database error through `create_engine` and assert that the formatted exception does not contain a marker value. Add it with the fix above.
+- [ ] **The NUL check does not cover strings inside lists or dicts** - `src/api/v1/common/schemas.py:40`. The validator checks a field only when its value is a string. Nested `StrictRequest` models are covered. No request model has a `list[str]` or `dict` field today, so nothing is exposed, but a future one would be missed without notice. **Fix:** use `NoNulStr` as the item type when such a field is added, and say so in the comment.
+- [ ] **The rule is not in the API contract** - `specs/api-designer-spec.md`. Add one line to the common conventions: strings that contain U+0000 return `422 VALIDATION_ERROR`.
+
+### Status of earlier findings
+- Closed: NUL character causing a 500 with personal data in the log; R-01 tests for `/me/players`.
+- Not touched by this commit, still open: all six Minors of the post-merge review (`EmergencyContactOut` strictness, contact content rules, DELETE returning 500 after commit on a Redis failure, JSON `null` for an absent contact, spec and `responses=` gaps, smaller leftovers). They were not re-probed.
+
+### Positive Notes
+- The check sits in the shared request base class, so every request body gets it, and the error names the exact field, including nested ones.
+- The R-01 cases send valid bodies, so only the role check can reject them. The impersonation test checks the owner, the response header and the exact audit row.
+
+## Verification Evidence
+- On `3359a83` with a clean tree: `uv run pytest -q` 400 passed, 1 existing warning; `uv run ruff check .` passed; `uv run ruff format --check .` 161 files formatted; `uv run mypy .` no issues in 157 files; `alembic heads` single head `0004`; 0 commits behind local `development`.
+- HTTP probes on a scratch export of the commit, all 422: NUL in a body key, date, UUID list item, login identifier, path id, both cursors and the admin `query`; a lone surrogate in a body value and key.
+- Driver message probes ran on PostgreSQL 16 through `create_engine`, not over HTTP. The probe tests are not in the repository.
+- DoD Minimum: this file is an uncommitted change after the review.
+
+---
+
+# Review of `c679516` (DB error exposure test, task docs, branch `feature/epic-01-p2`) — 2026-12-23
+
+Scope: the commit diff against `3359a83`: `tests/integration/test_db_error_exposure.py` and the two task docs. No production code changed.
+
+## Summary
+The test is sound for what `hide_parameters` covers: it fails when the flag is turned off. The two strict xfail cases record the known driver-message leak, but they do not reliably signal when it is fixed. The fix suggested in the previous review is also incomplete, because the server and the job worker log exceptions outside structlog. 0 Critical, 0 Major, 3 Minor.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **The strict xfails can stay green after the leak is fixed** - `tests/integration/test_db_error_exposure.py:15-19,67-69`. Two causes, both reproduced:
+  - `raises=AssertionError` also accepts a failure of the first assertion (`expected_error in formatted`). With a wrong `expected_error`, both cases still report XFAIL. The same happens with an engine-level redaction that replaces the driver message text.
+  - The test formats the raw exception, not the log output. With redaction added to the structlog chain, as the previous review suggested, both cases still report XFAIL.
+
+  So the statement in `verify-report.md` that the xfails "will fail the suite once this is fixed" holds only for a fix that changes the exception and keeps the expected text. **Fix:** identify the error by type or SQLSTATE outside the xfail condition (for example, call `pytest.fail`, which does not raise `AssertionError`, when it is the wrong error), and leave only the marker check as the expected failure. Decide where redaction will live, then assert at that boundary.
+- [ ] **The suggested log-processor fix does not cover every log path** - `src/api/errors.py:77`, `src/jobs/worker.py`; corrects the first Minor of the `3359a83` review. Starlette re-raises the exception after `_handle_unexpected` returns, and uvicorn logs it with `exc_info` through standard logging. arq does the same for failed jobs with `logger.exception`. Neither passes through the structlog processors. Reproduced up to the re-raise: the exception that leaves the app still contains the marker value. The uvicorn and arq parts were read in the installed packages, not run. Still Minor, because no HTTP path to such an error is known. **Fix:** redact at the engine (SQLAlchemy `handle_error` event), or use one formatter for both structlog and standard logging. An engine-level fix must keep `constraint_name`, which `translate_integrity_error` reads.
+- [ ] **The comment on `hide_parameters` is still incomplete** - `src/db/session.py:24`. It does not say that driver messages are not covered. The previous review asked for this until the leak is fixed. **Fix:** add it to the comment.
+
+### Status of earlier findings
+- "No test checks the log output": partly closed. The formatted exception is now tested through `create_engine`; the log output is not.
+- Still open: driver messages in logs, NUL check inside lists and dicts, NUL rule missing from the API spec, and the six Minors of the post-merge review. The last eight were not re-probed.
+
+### Positive Notes
+- The test uses the real `create_engine` and PostgreSQL, so it checks behavior and not only the engine flag.
+- The temporary table is created in a transaction that is never committed, so the shared test database is not changed.
+- The known leak is recorded in the suite with a reason, not only in a document.
+
+## Verification Evidence
+- On `c679516` with a clean tree: `uv run pytest -q` 401 passed, 2 xfailed, 1 existing warning; `uv run ruff check .` passed; `uv run ruff format --check .` 162 files formatted; `uv run mypy .` no issues in 158 files. 4 commits ahead of local `development`, 0 behind.
+- `--runxfail` confirms that both xfail cases currently fail on the marker check, which is the intended reason.
+- Probes ran on a scratch export of the commit and are not in the repository: `hide_parameters=False` (bound-parameters case fails, as it should), wrong `expected_error`, structlog-only redaction, engine-level message replacement, and a NOT NULL error raised through the app's exception handlers.
+- File naming follows the skill-prefix convention. This file is an uncommitted change after the review.
+
+---
+
+# Review of `757924a` (narrowed DB error xfails, log output assertions, branch `feature/epic-01-p2`) — 2026-12-23
+
+Scope: the commit diff against `c679516`: `tests/integration/test_db_error_exposure.py`, the `c679516` review findings and the verify report. No production code changed.
+
+## Summary
+The first Minor of the `c679516` review is fixed: the xfails now accept only the marker check as the expected failure, and they fail the suite when the leak is fixed in the engine or in the structlog chain. One blind spot remains: the server-log cases do not see a fix made in a log formatter. The leak itself is still open. 0 Critical, 0 Major, 1 new Minor.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **The server-log cases do not detect a formatter-level fix** - `tests/integration/test_db_error_exposure.py:97-101`. `caplog.text` is rendered by pytest's own handler and formatter, not by the ones the application or uvicorn configures. Reproduced: with a redacting formatter installed on the `uvicorn` logger's handler by `configure_logging`, both server-log cases still report XFAIL. The `c679516` review named a shared formatter as one of two possible fixes, so with that choice the markers would stay after the fix. **Fix:** redact in the engine (`handle_error` event), which this test does detect on both paths. If a formatter is chosen instead, make the server-log case read the output of the configured handler and not `caplog.text`.
+
+### Status of earlier findings
+- Closed: "The strict xfails can stay green after the leak is fixed" (`c679516`), except for the formatter case above.
+- Closed for the app log: "No test checks the log output" (`3359a83`). The server log is imitated, and the arq worker log has no test; `verify-report.md` states both.
+- Still open, confirmed: driver messages can put row values in the logs (the four xfails); the comment on `hide_parameters` in `src/db/session.py` does not say that driver messages are not covered.
+- Still open, not re-probed: NUL check inside lists and dicts, NUL rule missing from the API spec, and the six Minors of the post-merge review.
+
+### Positive Notes
+- A dedicated exception type for the marker check, with the SQLSTATE asserted before it, separates "wrong error" from "known leak".
+- The error goes through the real exception handlers and the production structlog processors, so the app-log cases check what is written.
+- The fixture restores the structlog configuration and replaces the cached logger, so the result does not depend on test order.
+
+## Verification Evidence
+- On `757924a` with a clean tree: `uv run pytest -q` 402 passed, 4 xfailed, 1 existing warning; `uv run ruff check .` passed; `uv run ruff format --check .` 162 files formatted; `uv run mypy .` no issues in 158 files. 5 commits ahead of local `development`, 0 behind.
+- Changed copies of the commit, run in a scratch directory and not in the repository:
+
+| Change | Result |
+|---|---|
+| Redaction in the structlog chain only | 2 app-log cases XPASS (strict failure); 2 server-log cases XFAIL, correct because that path still leaks |
+| Redaction in the engine, SQLSTATE kept | all 4 cases XPASS (strict failure) |
+| Structlog redaction plus a redacting formatter on the `uvicorn` handler | 2 app-log cases XPASS; 2 server-log cases still XFAIL (the finding above) |
+| `hide_parameters=False` | both bound-parameters cases fail on the marker check |
+| Wrong expected SQLSTATE | all 6 cases fail, none is hidden by the xfail |
+
+- The probes did not run a real uvicorn process or the arq worker.
+- File naming follows the skill-prefix convention. This file is an uncommitted change after the review.
+
+---
+
+# Review of `c064e94` (server-log cases read the uvicorn handler, branch `feature/epic-01-p2`) — 2026-12-23
+
+Scope: the commit diff against `757924a`: `tests/integration/test_db_error_exposure.py`, the `757924a` review findings and the verify report. No production code changed.
+
+## Summary
+The Minor of the `757924a` review is fixed: a redacting formatter on the server log now makes both server-log xfails fail the suite. The new fixture has one side effect on pytest's own log handlers, which matters only when pytest writes a log file. The leak itself is still open. 0 Critical, 0 Major, 1 new Minor.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **The `logs` fixture changes logging state that it does not restore** - `tests/integration/test_db_error_exposure.py:60-81`.
+  - `dictConfig` closes every handler that exists in the process, including pytest's log file handler. Reproduced: with `--log-file`, a record logged by a later test is missing from the file. On `757924a` the same record is written. The project does not configure a log file today, so the current runs are not affected.
+  - The root logger is not saved. `configure_logging` does not change it under pytest today, because `basicConfig` does nothing when root already has handlers. If it later uses `force=True`, pytest's file handler is removed from root and a handler bound to the test's `StringIO` stays there for the rest of the run (reproduced).
+
+  **Fix:** add the root logger to the saved loggers. For the closed handlers, either run the server-log cases against a uvicorn subprocess, or accept the limit and state it in the fixture comment.
+
+### Status of earlier findings
+- Closed: "The server-log cases do not detect a formatter-level fix" (`757924a`).
+- Still open, confirmed: driver messages can put row values in the logs (the four xfails); the comment on `hide_parameters` in `src/db/session.py:24` does not say that driver messages are not covered.
+- Still open, not re-probed: NUL check inside lists and dicts, NUL rule missing from the API spec, and the six Minors of the post-merge review.
+
+### Positive Notes
+- The fixture uses uvicorn's own `LOGGING_CONFIG` in the same order as a real start, and copies it, so the shared dictionary is not changed.
+- The output is checked for the log message before the marker check, so an empty capture fails the test and is not hidden by the xfail.
+
+## Verification Evidence
+- On `c064e94` with a clean tree: `uv run pytest -q` 402 passed, 4 xfailed, 1 existing warning; `uv run ruff check .` passed; `uv run ruff format --check .` 162 files formatted; `uv run mypy src tests` no issues in 158 files. 6 commits ahead of local `development`, 0 behind.
+- Changed copies of the commit, run in a scratch directory and not in the repository:
+
+| Change in `configure_logging` | Result |
+|---|---|
+| Redacting formatter on the `uvicorn` handler | 2 server-log cases XPASS (strict failure); 2 app-log cases XFAIL, correct because that path still leaks |
+| `uvicorn` loggers propagate to a redacting root handler (`force=True`) | 2 server-log cases XPASS (strict failure); 2 app-log cases XFAIL |
+
+- A real uvicorn process with the application's exception handlers and `configure_logging` wrote `ERROR:    Exception in ASGI application` and the exception text to stderr, and the structlog line to stdout. This confirms that the test imitates the server log path correctly. The probe raised a plain `RuntimeError`, not a database error.
+- The arq worker log path was not run.
+- File naming follows the skill-prefix convention. This file is an uncommitted change after the review.
+
+---
+
+# Review of `ebf1513` (driver messages redacted in database errors, branch `feature/epic-01-p2`) — 2026-12-23
+
+Scope: the commit diff against `c064e94`: `src/db/redaction.py`, `src/db/session.py`, their unit tests, `tests/integration/test_db_error_exposure.py` and the task notes.
+
+## Summary
+The leak is fixed at the engine, so the application log and the server log are both covered, and the four former xfails pass as ordinary assertions. No row value appeared in any PostgreSQL or asyncpg error that was probed. Constraint translation, disconnect detection and pre-ping still work. The main cost is that connection errors lose their explanation in the logs. 0 Critical, 0 Major, 3 Minor.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **Connection errors lose the only text that explains them** - `src/db/redaction.py:41-47`. asyncpg client errors have no SQLSTATE or schema identifiers. Reproduced: after the backend was terminated, the log text is `InternalClientError: driver message redacted`, with nothing about the lost connection. These messages do not quote row values.
+  **Fix:** keep the original message when `context.is_disconnect` is true, and for SQLSTATE classes that describe the connection or server state (`08`, `3D`, `53`, `57`). Redact everything else, as now. Add a test for both branches.
+- [ ] **Migrations run on an engine without either protection** - `src/db/migrations/env.py:21`. It calls `create_async_engine` directly, so neither `hide_parameters` nor the listener applies. A data migration that fails could print row values to the deployment log. This predates the commit and is noted in the verify report.
+  **Fix:** build the engine with `src.db.session.create_engine`. Check that its 5 s connect timeout is acceptable for migrations.
+- [ ] **Rewriting `.message` is not tested** - `src/db/redaction.py:55-56`. Removing these two lines leaves all 12 related tests green. The attribute does not appear in a traceback, but an error reporter that reads exception attributes would see it.
+  **Fix:** give `_DriverError` in `tests/unit/test_db_redaction.py` a `message` attribute that holds the marker, and assert that it is replaced.
+
+### Status of earlier findings
+- Closed: driver messages can put row values in the logs; the comment in `src/db/session.py` now says that `hide_parameters` does not cover the driver's message.
+- Still open, code unchanged: the `logs` fixture does not restore all logging state (`c064e94`).
+- Still open, not re-probed: NUL check inside lists and dicts, NUL rule missing from the API spec, and the six Minors of the post-merge review.
+
+### Positive Notes
+- One listener in `create_engine` covers both the API and the worker, which are its only callers in `src`.
+- `constraint_name` is kept both as an attribute and in the message format that the fallback regex in `translate_integrity_error` reads.
+- The new `value-in-message` case covers a message that quotes the value itself, not only DETAIL.
+
+## Verification Evidence
+- On `ebf1513` with a clean tree: `uv run pytest -q` 410 passed, no xfails, 1 existing warning; `uv run ruff check .` passed; `uv run ruff format --check .` 164 files formatted; `uv run mypy src tests` no issues in 160 files. 7 commits ahead of local `development`, 0 behind.
+- Probes through `create_engine` against PostgreSQL 16, checking the full formatted traceback:
+
+| Case | Result |
+|---|---|
+| Invalid datetime, UUID, surrogate and NUL arguments | No row value |
+| Unique violation in `executemany`, and a deferred one at commit | No row value; translated to the correct domain message |
+| Backend terminated during a connection | `connection_invalidated` is true; the next connection works |
+| Backend terminated while pooled | Pre-ping replaces the connection |
+
+- SQLAlchemy errors raised before the driver is called are left unchanged by design. One probe, a JSONB value that cannot be serialized, printed the dictionary key (not the value). The JSONB columns are typed with string values, so no current path to this was found.
+- Mutations in a scratch copy, run against the three related test files:
+
+| Change | Result |
+|---|---|
+| Listener not registered | 6 failed |
+| Deeper causes kept | 1 failed |
+| Free-text attributes kept | 3 failed |
+| Wrapped error text kept | 5 failed |
+| `.message` kept | 12 passed, not detected |
+
+- A real uvicorn process and the arq worker log path were not run.
+- File naming follows the skill-prefix convention. This file is an uncommitted change after the review.

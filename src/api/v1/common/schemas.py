@@ -1,7 +1,14 @@
 from typing import Annotated
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+)
 
 from src.core.errors import ErrorCode
 from src.models.enums import Role, UserStatus
@@ -11,6 +18,7 @@ __all__ = [
     "ErrorDetail",
     "ErrorResponse",
     "HexColour",
+    "NoNulStr",
     "Password",
     "Role",
     "StrictRequest",
@@ -22,10 +30,18 @@ __all__ = [
 Password = Annotated[str, Field(min_length=12, max_length=128)]
 Timezone = Annotated[str, Field(max_length=64, examples=["Europe/Minsk"])]
 HexColour = Annotated[str, StringConstraints(pattern=r"^#[0-9A-Fa-f]{6}$")]
+# For query parameters; request bodies get the same rule from StrictRequest.
+NoNulStr = Annotated[str, AfterValidator(lambda text: _reject_nul(text))]
 
 
 class StrictRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    # "before": runs ahead of other validators and gives the error the field's own location.
+    @field_validator("*", mode="before")
+    @classmethod
+    def _reject_nul_characters(cls, field_value: object) -> object:
+        return _reject_nul(field_value) if isinstance(field_value, str) else field_value
 
 
 class CursorPage[T](BaseModel):
@@ -54,3 +70,10 @@ def known_timezone(value: str) -> str:
     except (ZoneInfoNotFoundError, ValueError) as exc:
         raise ValueError("unknown IANA timezone") from exc
     return value
+
+
+def _reject_nul(text: str) -> str:
+    # PostgreSQL text cannot store NUL; without this check the insert fails with a 500.
+    if "\x00" in text:
+        raise ValueError("must not contain NUL characters")
+    return text

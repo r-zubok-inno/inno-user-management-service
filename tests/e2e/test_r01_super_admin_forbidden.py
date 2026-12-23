@@ -1,4 +1,4 @@
-from http import HTTPStatus
+from http import HTTPMethod, HTTPStatus
 from uuid import UUID, uuid4
 
 from httpx import AsyncClient
@@ -10,7 +10,7 @@ from src.core.errors import ErrorCode
 from src.core.security import PasswordHasher
 from src.models.audit import AuditLog
 from src.models.enums import LinkStatus
-from src.models.profiles import TrainerPlayerLink
+from src.models.profiles import PlayerProfile, TrainerPlayerLink
 from tests.e2e.conftest import bearer, login
 from tests.fakes.clock import FrozenClock
 from tests.helpers import (
@@ -24,26 +24,80 @@ from tests.helpers import (
 
 pytestmark = mark.integration
 
-# (method, path) of every require_role(...) route that super_admin must not reach directly.
+_PLAYERS = "/api/v1/me/players"
+_NEW_PLAYER = {"display_name": "Mia Doe", "birth_date": "2016-06-01", "gender": "female"}
+# (method, path, body) of require_role(...) routes that super_admin must not reach directly.
+# Bodies are valid so that only the role check can reject the request.
 _ROLE_GATED_ROUTES = [
-    ("GET", "/api/v1/me/contexts"),  # player, coach
-    ("DELETE", f"/api/v1/trainer/players/{uuid4()}"),  # trainer
+    (HTTPMethod.GET, "/api/v1/me/contexts", None),  # player, coach
+    (HTTPMethod.DELETE, f"/api/v1/trainer/players/{uuid4()}", None),  # trainer
+    (HTTPMethod.GET, _PLAYERS, None),  # player
+    (HTTPMethod.POST, _PLAYERS, _NEW_PLAYER),  # player
+    (HTTPMethod.GET, f"{_PLAYERS}/{uuid4()}", None),  # player
+    (HTTPMethod.PATCH, f"{_PLAYERS}/{uuid4()}", {"display_name": "Leo Doe"}),  # player
+    (HTTPMethod.DELETE, f"{_PLAYERS}/{uuid4()}", None),  # player
 ]
 
 
-@mark.parametrize(("method", "path"), _ROLE_GATED_ROUTES)
+@mark.parametrize(("method", "path", "payload"), _ROLE_GATED_ROUTES)
 async def test__r01__direct_super_admin_token_gets_403_on_role_gated_routes(
-    method: str, path: str, client: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher
+    method: HTTPMethod,
+    path: str,
+    payload: dict[str, str] | None,
+    client: AsyncClient,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
 ) -> None:
     await create_admin(db_session, hasher)
     headers = bearer((await login(client, "admin@example.com"))["access_token"])
 
-    response = await client.request(method, path, headers=headers)
+    response = await client.request(method, path, json=payload, headers=headers)
 
     assert (response.status_code, response.json()["error_code"]) == (
         HTTPStatus.FORBIDDEN,
         ErrorCode.FORBIDDEN,
     )
+
+
+async def test__r01__admin_creates_a_dependent_only_through_an_audited_impersonation(
+    client: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher
+) -> None:
+    admin = await create_admin(db_session, hasher)
+    parent = await create_user(db_session, hasher, email="parent@example.com")
+    parent_id, admin_id = parent.id, admin.id
+    admin_headers = bearer((await login(client, "admin@example.com"))["access_token"])
+    started = (
+        await client.post(
+            f"/api/v1/admin/users/{parent_id}/impersonate",
+            json={"reason": "support ticket"},
+            headers=admin_headers,
+        )
+    ).json()
+
+    response = await client.post(
+        _PLAYERS, json=_NEW_PLAYER, headers=bearer(started["access_token"])
+    )
+
+    async def state(
+        session: AsyncSession,
+    ) -> tuple[
+        list[tuple[UUID, UUID]], list[tuple[UUID | None, UUID | None, dict[str, str | None] | None]]
+    ]:
+        profiles = (await session.execute(select(PlayerProfile))).scalars()
+        owned = [(profile.id, profile.owner_user_id) for profile in profiles]
+        rows = (
+            await session.execute(
+                select(AuditLog).where(AuditLog.action == "impersonation.request")
+            )
+        ).scalars()
+        audit = [(row.actor_user_id, row.act_user_id, row.metadata_) for row in rows]
+        return owned, audit
+
+    owned, audit = await read(db_session, state)
+    assert response.status_code == HTTPStatus.CREATED
+    assert response.headers["X-Impersonated-By"] == str(admin_id)
+    assert owned == [(UUID(response.json()["id"]), parent_id)]
+    assert audit == [(parent_id, admin_id, {"method": "POST", "path": _PLAYERS})]
 
 
 async def test__r01__admin_acts_as_trainer_only_through_an_audited_impersonation(

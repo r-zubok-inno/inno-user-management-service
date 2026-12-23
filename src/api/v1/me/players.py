@@ -1,0 +1,130 @@
+from http import HTTPStatus
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Response
+
+from src.api.deps import Principal, require_role
+from src.api.providers import get_player_service
+from src.api.v1.common.pagination import PageDep
+from src.api.v1.common.responses import error_responses
+from src.api.v1.common.schemas import CursorPage
+from src.api.v1.me.player_schemas import (
+    CreateDependent,
+    PlayerProfileResponse,
+    UpdateDependent,
+    to_player_response,
+)
+from src.core.errors import ErrorCode
+from src.models.enums import Role
+from src.services.players import NewDependent, PlayerService
+
+router = APIRouter(prefix="/me/players", tags=["players"])
+
+_PlayerDep = Annotated[Principal, Depends(require_role(Role.PLAYER))]
+_ServiceDep = Annotated[PlayerService, Depends(get_player_service)]
+
+
+@router.get(
+    "",
+    response_model=CursorPage[PlayerProfileResponse],
+    summary="List my dependents",
+    operation_id="players_list",
+    responses=error_responses(ErrorCode.UNAUTHENTICATED, ErrorCode.FORBIDDEN),
+)
+async def list_players(
+    principal: _PlayerDep, service: _ServiceDep, page: PageDep
+) -> CursorPage[PlayerProfileResponse]:
+    views, next_cursor = await service.list_dependents(principal.user_id, page)
+    return CursorPage(items=[to_player_response(view) for view in views], next_cursor=next_cursor)
+
+
+@router.post(
+    "",
+    status_code=HTTPStatus.CREATED,
+    response_model=PlayerProfileResponse,
+    summary="Create a dependent",
+    operation_id="players_create",
+    responses=error_responses(
+        ErrorCode.CHILD_FORBIDDEN,
+        ErrorCode.NOT_FOUND,
+        ErrorCode.DUPLICATE_PLAYER,
+        ErrorCode.VALIDATION_ERROR,
+        ErrorCode.INVALID_AGE,
+    ),
+)
+async def create_player(
+    body: CreateDependent,
+    principal: _PlayerDep,
+    service: _ServiceDep,
+    allow_duplicate: bool = False,
+) -> PlayerProfileResponse:
+    data = NewDependent(
+        display_name=body.display_name,
+        birth_date=body.birth_date,
+        gender=body.gender,
+        school=body.school,
+        jersey_number=body.jersey_number,
+        emergency_contact=body.emergency_contact.model_dump() if body.emergency_contact else None,
+        trainer_ids=body.trainer_ids,
+        token_spend_requires_approval=body.token_spend_requires_approval,
+    )
+    view = await service.create(principal.user_id, data, allow_duplicate=allow_duplicate)
+    return to_player_response(view)
+
+
+@router.get(
+    "/{player_id}",
+    response_model=PlayerProfileResponse,
+    summary="Get a dependent",
+    operation_id="players_get",
+    responses=error_responses(ErrorCode.NOT_FOUND),
+)
+async def get_player(
+    player_id: UUID, principal: _PlayerDep, service: _ServiceDep
+) -> PlayerProfileResponse:
+    return to_player_response(await service.get(principal.user_id, player_id))
+
+
+@router.patch(
+    "/{player_id}",
+    response_model=PlayerProfileResponse,
+    summary="Update a dependent",
+    operation_id="players_update",
+    responses=error_responses(
+        ErrorCode.NOT_FOUND,
+        ErrorCode.DUPLICATE_PLAYER,
+        ErrorCode.VALIDATION_ERROR,
+        ErrorCode.INVALID_AGE,
+    ),
+)
+async def update_player(
+    player_id: UUID,
+    body: UpdateDependent,
+    principal: _PlayerDep,
+    service: _ServiceDep,
+    allow_duplicate: bool = False,
+) -> PlayerProfileResponse:
+    changes = body.model_dump(exclude_unset=True)
+    view = await service.update(
+        principal.user_id, player_id, changes, allow_duplicate=allow_duplicate
+    )
+    return to_player_response(view)
+
+
+@router.delete(
+    "/{player_id}",
+    status_code=HTTPStatus.NO_CONTENT,
+    response_class=Response,
+    summary="Remove a dependent (soft)",
+    operation_id="players_delete",
+    responses=error_responses(
+        ErrorCode.CHILD_FORBIDDEN,
+        ErrorCode.NOT_FOUND,
+        ErrorCode.ACTIVE_COMMITMENTS,
+        ErrorCode.NOT_AVAILABLE,
+    ),
+)
+async def delete_player(player_id: UUID, principal: _PlayerDep, service: _ServiceDep) -> Response:
+    await service.delete(principal.user_id, player_id)
+    return Response(status_code=HTTPStatus.NO_CONTENT)

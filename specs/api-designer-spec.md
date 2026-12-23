@@ -550,10 +550,15 @@ class Gender(StrEnum):
     FEMALE = "female"
     OTHER = "other"
 
-class EmergencyContact(BaseModel):
-    name: str = Field(max_length=120)
-    phone: str = Field(max_length=32)
+class EmergencyContact(StrictRequest):     # request: unknown keys and blank name/phone return 422
+    name: str = Field(min_length=1, max_length=120)
+    phone: str = Field(min_length=1, max_length=32)
     relationship: str | None = Field(default=None, max_length=60)
+
+class EmergencyContactOut(BaseModel):      # response: lenient, built from stored rows
+    name: str
+    phone: str
+    relationship: str | None = None
 
 class CreateDependent(StrictRequest):
     display_name: str = Field(min_length=1, max_length=100)
@@ -592,7 +597,7 @@ class PlayerProfileResponse(BaseModel):
     is_dependent: bool
     has_login: bool                      # login_user_id is set
     token_spend_requires_approval: bool
-    emergency_contact: EmergencyContact | None
+    emergency_contact: EmergencyContactOut | None
     links: list[TrainerLinkOut]
 ```
 

@@ -1,6 +1,7 @@
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 
+from sqlalchemy import event
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -11,6 +12,7 @@ from sqlalchemy.ext.asyncio import (
 
 from src.core.ports import JobQueue
 from src.db.errors import translate_integrity_error
+from src.db.redaction import redact_driver_error
 
 SessionFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
 
@@ -18,11 +20,15 @@ _CONNECT_TIMEOUT_SECONDS = 5  # asyncpg default is 60 s; fail fast when the data
 
 
 def create_engine(database_url: str) -> AsyncEngine:
-    return create_async_engine(
+    engine = create_async_engine(
         database_url,
         pool_pre_ping=True,
+        hide_parameters=True,  # error messages reach the logs; parameters hold personal data
         connect_args={"timeout": _CONNECT_TIMEOUT_SECONDS},
     )
+    # hide_parameters does not cover the driver's own message
+    event.listen(engine.sync_engine, "handle_error", redact_driver_error)
+    return engine
 
 
 def create_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:

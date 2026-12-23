@@ -21,3 +21,290 @@
 
 ### Recommendations
 - Commit the working tree, then proceed to /finishing-branch.
+
+---
+
+## Verification Report: Task 14 `/me/players` CRUD
+
+**Tier:** Standard
+**Date:** 2026-12-23
+**Branch:** feature/epic-01-p2 (uncommitted; 0 commits ahead of `development`, 26 behind)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL | 4 modified files plus untracked `players.py`, `player_schemas.py`, `test_me_players.py`; this report adds `verify-report.md` |
+| 2 | File naming | PASS | `tasks/` and `specs/` files are skill-prefixed (README/MANIFEST exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run pytest`: 250 passed, 1 warning; `test_me_players.py` alone: 21 passed |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 126 files already formatted |
+| 7 | mypy | PASS | `mypy .`: no issues in 122 source files |
+| 8 | Coverage | PASS | 98% total; `players.py` routes and `player_schemas.py` 100%, `services/players.py` 99% |
+| 9 | OWASP review | WARN | Ownership, auth and unknown-field rejection on top-level bodies are tested. Input validation gap in `EmergencyContact` (below). `.env` ignored and untracked. Manual review, not exhaustive |
+| 10 | Review against GOLDEN-PRINCIPLES | WARN | Reviewed; 1 code Major from the third review is still open |
+
+**Result:** FAIL (automated gates pass; not ready to merge)
+
+### Blocking Issues
+- Work is uncommitted on a stale base. The third review found that the `providers.py` and `router.py` hunks do not apply to `development` (not re-tested here). Commit, merge `development`, keep both sides, rerun the gates.
+- `EmergencyContact` (`src/api/v1/me/player_schemas.py:14`) is a plain `BaseModel`: blank `name`/`phone` are accepted and unknown keys are dropped. Confirmed by reading the code; the reviewer reproduced it over HTTP.
+
+### Recommendations (non-blocking, still open from review)
+- `specs/api-designer-spec.md` PATCH row: Query cell lacks `allow_duplicate: bool = false`.
+- OpenAPI `responses=` lists omit the auth error codes.
+- NUL character in a text field returns 500 (reproduced by the reviewer, not re-probed here).
+- Absent `emergency_contact` is stored as JSON `null` (reviewer finding, not re-probed here).
+
+---
+
+## Verification Report: Task 14 `/me/players`, pre-commit re-check
+
+**Tier:** Standard
+**Date:** 2026-12-23
+**Branch:** feature/epic-01-p2 (uncommitted on `0d0220d`; 26 commits behind `origin/development`)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | N/A (expected) | Pre-commit check: 5 modified and 3 untracked files before this append |
+| 2 | File naming | PASS | `tasks/` and `specs/` files are skill-prefixed (README/MANIFEST exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | 253 passed, 1 warning (JWT test key length) |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 126 files formatted |
+| 7 | mypy | PASS | `mypy .`: no issues in 122 source files |
+| 8 | Coverage | PASS | 98% total; `me/players.py` and `me/player_schemas.py` 100%, `services/players.py` 99% |
+| 9 | OWASP review | PASS | `EmergencyContact` gap closed: blank name/phone and unknown keys return 422 and store nothing (POST and PATCH tested). Ownership, anonymous and child-login paths tested. `.env` ignored, none tracked. Manual review, not exhaustive |
+| 10 | GOLDEN-PRINCIPLES review | PASS | No blocking deviations in the new code |
+
+**Result:** PASS for commit (0 blocking issues)
+
+### Merge with `origin/development` (tested on a scratch copy)
+- Conflicts in 4 files: `src/api/providers.py`, `src/api/v1/router.py`, `tasks/TASK-001/code-reviewer-findings.md`, `tasks/TASK-001/verify-report.md`.
+- Resolution: keep both sides in all four. In `providers.py`/`router.py`, then run `ruff check --fix` and `ruff format` (import order).
+- With the two code files resolved that way: 387 passed, ruff and format clean, mypy no issues in 156 source files. The task docs were not resolved there.
+
+### Non-blocking, carried over from review
+- `specs/api-designer-spec.md` PATCH row: Query cell lacks `allow_duplicate: bool = false`.
+- OpenAPI `responses=` lists omit auth error codes.
+- NUL character in a text field returns 500; absent `emergency_contact` stored as JSON `null` (not re-probed here).
+
+---
+
+## Verification Report: Task 14 `/me/players`, R-01 tests
+
+**Tier:** Standard
+**Date:** 2026-12-23
+**Branch:** feature/epic-01-p2 (`7e864b2` plus 2 uncommitted files)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL | `tests/e2e/test_r01_super_admin_forbidden.py`, `code-reviewer-findings.md`; this report adds `verify-report.md` |
+| 2 | File naming | PASS | `tasks/` and `specs/` files are skill-prefixed (README/MANIFEST exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run pytest`: 393 passed, 1 warning |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 160 files formatted |
+| 7 | mypy | PASS | `mypy .`: no issues in 156 source files |
+| 8 | Coverage | PASS | 99% total; `me/players.py` and `me/player_schemas.py` 100%, `services/players.py` 98% |
+| 9 | OWASP review | FAIL | NUL in `school` on `POST /me/players` raises `DataError`; child name, contact name and phone appear in the logs (probed on a scratch copy of HEAD with fake data) |
+| 10 | GOLDEN-PRINCIPLES review | PASS | No blocking deviations seen |
+
+**Result:** FAIL (1 code blocker, plus uncommitted files)
+
+### Blocking Issues
+- Personal data in error logs (A09). Set `hide_parameters=True` in `create_engine` (`src/db/session.py`), reject `\x00` in `StrictRequest` including nested models, and test both. `hide_parameters` hides SQL parameters only; check that the driver message carries no values.
+- Commit the R-01 tests and task docs.
+
+### Closed since the post-merge review
+- R-01 obligation: the five `/me/players` routes return 403 to a direct super_admin, and the impersonated create is audited.
+
+### Non-blocking, still open from review
+- `EmergencyContactOut` can 500 a read on a malformed stored row; DELETE can 500 after commit on a Redis failure; absent `emergency_contact` stored as JSON `null`; spec and OpenAPI `responses=` gaps (not re-probed here).
+
+---
+
+## Verification Report: pre-commit, NUL rejection, hidden SQL parameters, R-01 tests
+
+**Tier:** Standard
+**Date:** 2026-12-23
+**Branch:** feature/epic-01-p2 (`7e864b2` plus uncommitted changes)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | PENDING | Expected before commit: 8 modified files, 1 untracked (`tests/unit/test_request_nul_characters.py`, must be staged) |
+| 2 | File naming | PASS | `tasks/` and `specs/` files are skill-prefixed (README/MANIFEST exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run pytest`: 400 passed, 1 warning |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 161 files formatted |
+| 7 | mypy | PASS | `mypy .`: no issues in 157 source files |
+| 8 | Coverage | PASS | 99% total; `common/schemas.py`, `admin/routes.py`, `me/players.py` 100% |
+| 9 | OWASP review | PASS | All request models inherit `StrictRequest`; both free-text query parameters use `NoNulStr`; e2e covers 422 for NUL, unit test covers `hide_parameters` |
+| 10 | GOLDEN-PRINCIPLES review | PASS | No blocking deviations in the diff |
+
+**Result:** PASS (ready to commit)
+
+### Blocking Issues
+- None.
+
+### Non-blocking
+- `hide_parameters` hides SQL parameters only. A driver message (for example PostgreSQL `DETAIL: Key (...)` on an unhandled integrity error) can still carry values into logs (not probed).
+- `specs/api-designer-spec.md` does not mention the NUL rule.
+- Earlier minor review findings remain open (not re-probed).
+
+---
+
+## Verification Report: DB error exposure tests
+
+**Tier:** Standard
+**Date:** 2026-12-23
+**Branch:** feature/epic-01-p2 (`3359a83` plus uncommitted files; 3 ahead of local `development`, 0 behind)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL | `tests/integration/test_db_error_exposure.py` (untracked), `code-reviewer-findings.md`; this report adds `verify-report.md` |
+| 2 | File naming | PASS | `tasks/` and `specs/` files are skill-prefixed (README/MANIFEST exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run pytest --cov=src`: 401 passed, 2 xfailed (strict), 1 warning |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 162 files formatted |
+| 7 | mypy | PASS | `mypy .`: no issues in 158 source files |
+| 8 | Coverage | PASS | 99% total; new test file covers the `create_engine` error output |
+| 9 | OWASP review | WARN | A09: the two xfail cases show driver messages (constraint `DETAIL`, asyncpg argument value) still carry row values. Accepted as Minor in the review of `3359a83`; it found no HTTP path (not re-probed here) |
+| 10 | GOLDEN-PRINCIPLES review | PASS | No blocking deviations in the new test file |
+
+**Result:** FAIL on the DoD Minimum only (uncommitted files); all automated gates pass
+
+### Blocking Issues
+- Commit the new test and the task docs.
+
+### Non-blocking, open
+- Driver messages can carry personal data into logs. The strict xfails will fail the suite once this is fixed, so remove the markers then.
+- Other Minor findings in `code-reviewer-findings.md` were not re-probed.
+
+---
+
+## Verification Report: DB error xfails narrowed, log output asserted
+
+**Tier:** Standard
+**Date:** 2026-12-23
+**Branch:** feature/epic-01-p2 (`c679516` plus uncommitted changes; 4 ahead of local `development`, 0 behind)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL | Modified: `tests/integration/test_db_error_exposure.py`, `tasks/TASK-001/code-reviewer-findings.md`; this report modifies `verify-report.md` |
+| 2 | File naming | PASS | `tasks/` files are skill-prefixed (README exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run pytest --cov=src`: 402 passed, 4 xfailed (strict), 1 warning |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 162 files formatted |
+| 7 | mypy | PASS | `mypy .`: no issues in 158 source files |
+| 8 | Coverage | PASS | 99% total; no production code changed since `c679516` |
+| 9 | OWASP review | WARN | A09: the four xfail cases (constraint detail and argument type, app and server log) show that driver messages still carry row values |
+| 10 | GOLDEN-PRINCIPLES review | PASS | No blocking deviations in the changed test file |
+
+**Result:** FAIL on the DoD Minimum only (uncommitted files); all automated gates pass
+
+### Blocking Issues
+- Commit the test change and the task docs.
+
+### Non-blocking, open
+- Driver messages can carry personal data into logs.
+- The server-log case imitates uvicorn with a direct `uvicorn.error` call; a real uvicorn process and the arq worker log path are not tested.
+- The review findings for `c679516` are still unchecked in `code-reviewer-findings.md`; only the xfail finding is addressed by this change. The others were not re-probed.
+
+---
+
+## Verification Report: server-log cases read the configured uvicorn handler
+
+**Tier:** Standard
+**Date:** 2026-12-23
+**Branch:** feature/epic-01-p2 (`757924a` plus uncommitted changes; 5 ahead of local `development`, 0 behind)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL | Modified: `tests/integration/test_db_error_exposure.py`, `tasks/TASK-001/code-reviewer-findings.md`; this report modifies `verify-report.md` |
+| 2 | File naming | PASS | `tasks/` and `specs/` files are skill-prefixed (README/MANIFEST exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run pytest -q --cov=src`: 402 passed, 4 xfailed (strict), 1 warning |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 162 files already formatted |
+| 7 | mypy | PASS | `mypy .`: no issues in 158 source files |
+| 8 | Coverage | PASS | 99% total; no production code changed |
+| 9 | OWASP review | WARN | A09: the four xfail cases show that driver messages still carry row values into logs |
+| 10 | GOLDEN-PRINCIPLES review | PASS | No blocking deviations in the changed test file |
+
+**Result:** FAIL on the DoD Minimum only (uncommitted files); all automated gates pass
+
+**Mutation probe (scratch copy, not in the repository):** with a redacting formatter on the `uvicorn` handler, both server-log leak cases report XPASS(strict) and fail the run; the app-log cases stay XFAIL. This closes the formatter blind spot from the review of `757924a`.
+
+### Blocking Issues
+- Commit the test change and the task docs.
+
+### Non-blocking, open
+- Driver messages can carry personal data into logs.
+- The server-log case configures uvicorn's `LOGGING_CONFIG` but does not run a real uvicorn process; the arq worker log path is not tested.
+- The formatter finding is still unchecked in `code-reviewer-findings.md`. Other earlier findings were not re-probed.
+
+---
+
+## Verification Report: driver messages redacted in database errors
+
+**Tier:** Standard
+**Date:** 2026-12-23
+**Branch:** feature/epic-01-p2 (`c064e94` plus uncommitted changes; 6 ahead of local `development`, 0 behind)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | PENDING | Expected, commit not requested in this run: 4 modified files, untracked `src/db/redaction.py` and `tests/unit/test_db_redaction.py` (both must be staged); this report modifies `verify-report.md` |
+| 2 | File naming | PASS | `tasks/` and `specs/` files are skill-prefixed (README/MANIFEST exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run pytest -q --cov=src`: 410 passed, no xfails, 1 warning (JWT test key length) |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 164 files already formatted |
+| 7 | mypy | PASS | `mypy .`: no issues in 160 source files |
+| 8 | Coverage | PASS | 99% total; `src/db/redaction.py` 100% |
+| 9 | OWASP review | PASS | A09: row-value cases now pass as ordinary tests for app and server logs. Manual review, not exhaustive |
+| 10 | GOLDEN-PRINCIPLES review | PASS | No blocking deviations in the diff |
+
+**Result:** PASS for commit (0 blocking issues)
+
+### Non-blocking
+- `src/db/migrations/env.py` builds its own engine with neither `hide_parameters` nor the listener, so a failing data migration could print row values.
+- A real uvicorn process and the arq worker log path were not run. The worker uses `create_engine`, so the listener applies to it.
+- Redaction removes the driver's message text, so database errors are diagnosed from the SQLSTATE and schema identifiers only.
+- The Minor from the review of `c064e94` (the `logs` fixture does not restore all logging state) is still unchecked; the diff does not change that fixture.
+
+---
+
+## Verification Report: unit test for redaction of the driver error's `.message`
+
+**Tier:** Standard
+**Date:** 2026-12-23
+**Branch:** feature/epic-01-p2 (`ebf1513` plus uncommitted changes; 7 ahead of local `development`, 0 behind)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL | Modified: `tests/unit/test_db_redaction.py`, `tasks/TASK-001/code-reviewer-findings.md`; this report modifies `verify-report.md` |
+| 2 | File naming | PASS | `tasks/` and `specs/` files are skill-prefixed (README/MANIFEST exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run pytest -q --cov=src`: 411 passed, 1 warning |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 164 files already formatted |
+| 7 | mypy | PASS | `mypy .`: no issues in 160 source files |
+| 8 | Coverage | PASS | 99% total; no production code changed |
+| 9 | OWASP review | PASS | The diff adds a test and review notes only; no new input, auth or secret surface |
+| 10 | GOLDEN-PRINCIPLES review | PASS | No blocking deviations in the test diff |
+
+**Result:** FAIL on the DoD Minimum only (uncommitted files); all automated gates pass
+
+**Mutation probe (scratch copy, not in the repository):** with the two `.message` lines removed from `_overwrite_text`, the new test fails (1 failed, 2 passed).
+
+### Blocking Issues
+- Commit the test and the task docs.
+
+### Non-blocking, open
+- Connection errors lose their explanation in the logs (review of `ebf1513`).
+- `src/db/migrations/env.py` builds its engine without `hide_parameters` or the listener (review of `ebf1513`).
+- The `.message` finding is covered by this test but still unchecked in `code-reviewer-findings.md`.
+- A real uvicorn process and the arq worker log path were not run.

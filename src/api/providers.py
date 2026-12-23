@@ -8,6 +8,7 @@ from src.services.admin import AdminService
 from src.services.contexts import ContextService
 from src.services.factory import ServiceBuilder
 from src.services.impersonation import ImpersonationService
+from src.services.players import PlayerService
 from src.services.trainer_players import TrainerPlayersService
 
 
@@ -22,6 +23,10 @@ BuilderDep = Annotated[ServiceBuilder, Depends(get_service_builder)]
 
 async def get_context_service(builder: BuilderDep) -> ContextService:
     return builder.contexts()
+
+
+async def get_player_service(builder: BuilderDep) -> PlayerService:
+    return builder.players()
 
 
 async def get_trainer_players_service(builder: BuilderDep) -> TrainerPlayersService:
