@@ -803,3 +803,63 @@ The Minor of the `757924a` review is fixed: a redacting formatter on the server 
 - A real uvicorn process with the application's exception handlers and `configure_logging` wrote `ERROR:    Exception in ASGI application` and the exception text to stderr, and the structlog line to stdout. This confirms that the test imitates the server log path correctly. The probe raised a plain `RuntimeError`, not a database error.
 - The arq worker log path was not run.
 - File naming follows the skill-prefix convention. This file is an uncommitted change after the review.
+
+---
+
+# Review of `ebf1513` (driver messages redacted in database errors, branch `feature/epic-01-p2`) — 2026-12-23
+
+Scope: the commit diff against `c064e94`: `src/db/redaction.py`, `src/db/session.py`, their unit tests, `tests/integration/test_db_error_exposure.py` and the task notes.
+
+## Summary
+The leak is fixed at the engine, so the application log and the server log are both covered, and the four former xfails pass as ordinary assertions. No row value appeared in any PostgreSQL or asyncpg error that was probed. Constraint translation, disconnect detection and pre-ping still work. The main cost is that connection errors lose their explanation in the logs. 0 Critical, 0 Major, 3 Minor.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **Connection errors lose the only text that explains them** - `src/db/redaction.py:41-47`. asyncpg client errors have no SQLSTATE or schema identifiers. Reproduced: after the backend was terminated, the log text is `InternalClientError: driver message redacted`, with nothing about the lost connection. These messages do not quote row values.
+  **Fix:** keep the original message when `context.is_disconnect` is true, and for SQLSTATE classes that describe the connection or server state (`08`, `3D`, `53`, `57`). Redact everything else, as now. Add a test for both branches.
+- [ ] **Migrations run on an engine without either protection** - `src/db/migrations/env.py:21`. It calls `create_async_engine` directly, so neither `hide_parameters` nor the listener applies. A data migration that fails could print row values to the deployment log. This predates the commit and is noted in the verify report.
+  **Fix:** build the engine with `src.db.session.create_engine`. Check that its 5 s connect timeout is acceptable for migrations.
+- [ ] **Rewriting `.message` is not tested** - `src/db/redaction.py:55-56`. Removing these two lines leaves all 12 related tests green. The attribute does not appear in a traceback, but an error reporter that reads exception attributes would see it.
+  **Fix:** give `_DriverError` in `tests/unit/test_db_redaction.py` a `message` attribute that holds the marker, and assert that it is replaced.
+
+### Status of earlier findings
+- Closed: driver messages can put row values in the logs; the comment in `src/db/session.py` now says that `hide_parameters` does not cover the driver's message.
+- Still open, code unchanged: the `logs` fixture does not restore all logging state (`c064e94`).
+- Still open, not re-probed: NUL check inside lists and dicts, NUL rule missing from the API spec, and the six Minors of the post-merge review.
+
+### Positive Notes
+- One listener in `create_engine` covers both the API and the worker, which are its only callers in `src`.
+- `constraint_name` is kept both as an attribute and in the message format that the fallback regex in `translate_integrity_error` reads.
+- The new `value-in-message` case covers a message that quotes the value itself, not only DETAIL.
+
+## Verification Evidence
+- On `ebf1513` with a clean tree: `uv run pytest -q` 410 passed, no xfails, 1 existing warning; `uv run ruff check .` passed; `uv run ruff format --check .` 164 files formatted; `uv run mypy src tests` no issues in 160 files. 7 commits ahead of local `development`, 0 behind.
+- Probes through `create_engine` against PostgreSQL 16, checking the full formatted traceback:
+
+| Case | Result |
+|---|---|
+| Invalid datetime, UUID, surrogate and NUL arguments | No row value |
+| Unique violation in `executemany`, and a deferred one at commit | No row value; translated to the correct domain message |
+| Backend terminated during a connection | `connection_invalidated` is true; the next connection works |
+| Backend terminated while pooled | Pre-ping replaces the connection |
+
+- SQLAlchemy errors raised before the driver is called are left unchanged by design. One probe, a JSONB value that cannot be serialized, printed the dictionary key (not the value). The JSONB columns are typed with string values, so no current path to this was found.
+- Mutations in a scratch copy, run against the three related test files:
+
+| Change | Result |
+|---|---|
+| Listener not registered | 6 failed |
+| Deeper causes kept | 1 failed |
+| Free-text attributes kept | 3 failed |
+| Wrapped error text kept | 5 failed |
+| `.message` kept | 12 passed, not detected |
+
+- A real uvicorn process and the arq worker log path were not run.
+- File naming follows the skill-prefix convention. This file is an uncommitted change after the review.

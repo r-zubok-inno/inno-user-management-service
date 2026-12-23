@@ -274,3 +274,37 @@
 - A real uvicorn process and the arq worker log path were not run. The worker uses `create_engine`, so the listener applies to it.
 - Redaction removes the driver's message text, so database errors are diagnosed from the SQLSTATE and schema identifiers only.
 - The Minor from the review of `c064e94` (the `logs` fixture does not restore all logging state) is still unchecked; the diff does not change that fixture.
+
+---
+
+## Verification Report: unit test for redaction of the driver error's `.message`
+
+**Tier:** Standard
+**Date:** 2026-12-23
+**Branch:** feature/epic-01-p2 (`ebf1513` plus uncommitted changes; 7 ahead of local `development`, 0 behind)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL | Modified: `tests/unit/test_db_redaction.py`, `tasks/TASK-001/code-reviewer-findings.md`; this report modifies `verify-report.md` |
+| 2 | File naming | PASS | `tasks/` and `specs/` files are skill-prefixed (README/MANIFEST exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run pytest -q --cov=src`: 411 passed, 1 warning |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 164 files already formatted |
+| 7 | mypy | PASS | `mypy .`: no issues in 160 source files |
+| 8 | Coverage | PASS | 99% total; no production code changed |
+| 9 | OWASP review | PASS | The diff adds a test and review notes only; no new input, auth or secret surface |
+| 10 | GOLDEN-PRINCIPLES review | PASS | No blocking deviations in the test diff |
+
+**Result:** FAIL on the DoD Minimum only (uncommitted files); all automated gates pass
+
+**Mutation probe (scratch copy, not in the repository):** with the two `.message` lines removed from `_overwrite_text`, the new test fails (1 failed, 2 passed).
+
+### Blocking Issues
+- Commit the test and the task docs.
+
+### Non-blocking, open
+- Connection errors lose their explanation in the logs (review of `ebf1513`).
+- `src/db/migrations/env.py` builds its engine without `hide_parameters` or the listener (review of `ebf1513`).
+- The `.message` finding is covered by this test but still unchecked in `code-reviewer-findings.md`.
+- A real uvicorn process and the arq worker log path were not run.
