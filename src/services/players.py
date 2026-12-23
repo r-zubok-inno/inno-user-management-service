@@ -10,8 +10,10 @@ from src.db.session import UnitOfWork
 from src.models.enums import Gender, LinkSource, LinkStatus, UserStatus
 from src.models.profiles import PlayerProfile, TrainerPlayerLink
 from src.repositories.players import LinkRow, PlayerRepository
+from src.repositories.refresh_tokens import RefreshTokenRepository
 from src.repositories.tenancy import TenancyRepository
 from src.repositories.users import UserRepository
+from src.services.audit import AuditService
 from src.services.commitments import CommitmentGuard
 from src.services.principal_cache import PrincipalCache, invalidate_after_commit
 
@@ -66,6 +68,8 @@ class PlayerService:
         players: PlayerRepository,
         users: UserRepository,
         tenancy: TenancyRepository,
+        refresh_tokens: RefreshTokenRepository,
+        audit: AuditService,
         rsvp: RsvpGateway,
         principal_cache: PrincipalCache,
         clock: Clock,
@@ -74,6 +78,8 @@ class PlayerService:
         self._players = players
         self._users = users
         self._tenancy = tenancy
+        self._refresh_tokens = refresh_tokens
+        self._audit = audit
         self._commitments = CommitmentGuard(rsvp)
         self._cache = principal_cache
         self._clock = clock
@@ -161,7 +167,8 @@ class PlayerService:
             return await self._view(profile)
 
     async def delete(self, owner_id: UUID, player_id: UUID) -> None:
-        """Soft delete. The RSVP call runs outside every DB transaction.
+        """Soft delete; a child login is disabled with it. The RSVP call runs outside every DB
+        transaction.
 
         Phase 1 reads the active trainer ids without locks, phase 2 checks commitments with no
         connection held, phase 3 locks and deactivates. If a link appeared between phases 1 and 3
@@ -182,11 +189,13 @@ class PlayerService:
                         link.status = LinkStatus.INACTIVE
                     profile.is_active = False
                     login_user_id = profile.login_user_id
+                    if login_user_id is not None:
+                        await self._disable_child_login(owner_id, login_user_id)
                     break
         else:
             raise DomainError(ErrorCode.NOT_AVAILABLE, "Links keep changing; retry the request.")
         if login_user_id is not None:
-            await self._cache.invalidate(login_user_id)
+            await invalidate_after_commit(self._cache.invalidate(login_user_id), user_count=1)
 
     async def add_trainer(
         self, owner_id: UUID, player_id: UUID, trainer_id: UUID
@@ -238,6 +247,22 @@ class PlayerService:
         """Shared with the link and child-login operations."""
         if await self._players.is_child_login(user_id):
             raise DomainError(ErrorCode.CHILD_FORBIDDEN, "Child accounts cannot do this.")
+
+    async def _disable_child_login(self, owner_id: UUID, login_user_id: UUID) -> None:
+        """Without this the removed child could still sign in and rotate refresh tokens."""
+        # The row lock makes a concurrent sign-in either finish first (and be revoked here) or
+        # see the INACTIVE status.
+        child = await self._users.get_for_update(login_user_id)
+        if child is None or child.status is not UserStatus.ACTIVE:
+            return
+        child.status = UserStatus.INACTIVE
+        await self._refresh_tokens.revoke_user_families(child.id, self._clock.now())
+        self._audit.record(
+            "player.child_login_disabled",
+            actor_user_id=owner_id,
+            target_type="user",
+            target_id=child.id,
+        )
 
     async def _lock_active_owner(self, owner_id: UUID) -> None:
         """Serialises profile writes with erasure of the owner, which takes the same row lock."""

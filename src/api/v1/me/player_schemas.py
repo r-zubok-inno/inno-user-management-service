@@ -1,9 +1,9 @@
 from datetime import date, datetime
 from uuid import UUID
 
-from pydantic import BaseModel, Field, ValidationInfo, field_validator
+from pydantic import BaseModel, EmailStr, Field, ValidationInfo, field_validator
 
-from src.api.v1.common.schemas import StrictRequest
+from src.api.v1.common.schemas import Password, StrictRequest
 from src.models.enums import Gender, LinkStatus
 from src.repositories.players import LinkRow
 from src.services.players import PlayerView
@@ -54,6 +54,19 @@ class UpdateDependent(StrictRequest):
 
 class AddTrainerLinkRequest(StrictRequest):
     trainer_id: UUID
+
+
+class CreateChildLogin(StrictRequest):
+    email: EmailStr | None = None
+    # No "@": a username can never collide with another account's email at sign-in.
+    username: str = Field(min_length=3, max_length=40, pattern=r"^[a-z0-9._-]+$")
+    password: Password
+
+
+class ChildLoginResponse(BaseModel):
+    player_profile_id: UUID
+    user_id: UUID
+    username: str
 
 
 class TrainerLinkOut(BaseModel):

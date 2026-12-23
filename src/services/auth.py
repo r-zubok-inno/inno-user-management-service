@@ -15,6 +15,7 @@ from src.core.rate_limit import (
     RateLimiter,
 )
 from src.core.security import PasswordHasher, hash_token
+from src.core.synthetic_email import is_synthetic_email
 from src.db.session import UnitOfWork
 from src.models.enums import OneTimeTokenPurpose, UserStatus
 from src.models.identity import RefreshToken, User
@@ -196,8 +197,8 @@ class AuthService:
         await self._limiter.hit(VERIFY_RESEND_PER_USER, str(user_id))
         async with self._uow.begin():
             user = await self._users.get_by_id(user_id)
-            if user is None or user.is_email_verified:
-                return  # already verified: still 202, nothing sent
+            if user is None or user.is_email_verified or is_synthetic_email(user.email):
+                return  # nothing to verify or no mailbox: still 202, nothing sent
             await self._issuer.issue(
                 user.id,
                 OneTimeTokenPurpose.EMAIL_VERIFY,

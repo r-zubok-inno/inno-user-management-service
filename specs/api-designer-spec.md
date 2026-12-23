@@ -19,7 +19,7 @@
 | Idempotency | `Idempotency-Key` header (required on approvals approve/deny; accepted on `POST /me/players`). Same key + same body replays the stored response; same key + different body returns `422 IDEMPOTENCY_KEY_REUSED` |
 | Rate limit | Redis fixed window. `429` + `Retry-After` (seconds). Classes: login 10/min per IP and 5/min per email; password-reset request 5/hour per email; verify-resend 3/hour per user; all other routes 300/min per principal (per IP on unauthenticated routes) |
 | Request id | Every response carries `X-Request-Id`. Error bodies echo it as `request_id` |
-| Impersonation | A response to a request whose token carries `act` has `X-Impersonated-By: <ADMIN_USER_ID>` (D-11). Admin routes reject any principal with `act` (`403 IMPERSONATION_FORBIDDEN`) |
+| Impersonation | A response to a request whose token carries `act` has `X-Impersonated-By: <ADMIN_USER_ID>` (D-11). Admin routes and `POST /me/players/{player_id}/login` reject any principal with `act` (`403 IMPERSONATION_FORBIDDEN`) |
 | Forced password change | While `must_change_password=true`, every route except `POST /me/password`, `POST /auth/setup`, `POST /auth/logout`, `GET /me` returns `403 PASSWORD_CHANGE_REQUIRED` |
 | Content type | `application/json` only. File bytes never pass through this API (presigned upload) |
 | Status codes | `200` read/update/action with body; `201` create; `202` accepted (async or no-oracle); `204` no body (delete/logout) |
@@ -69,7 +69,7 @@ Token failures (`401`) never say which check failed, except the specified codes.
 | `IMPERSONATION_EXPIRED` | 401 | any request whose `act` session is closed or expired |
 | `PASSWORD_CHANGE_REQUIRED` | 403 | forced-change gate |
 | `FORBIDDEN` | 403 | role not allowed, permission matrix cell |
-| `IMPERSONATION_FORBIDDEN` | 403 | impersonated principal on `/admin/*` |
+| `IMPERSONATION_FORBIDDEN` | 403 | impersonated principal on `/admin/*` or `POST /me/players/{player_id}/login` |
 | `CANNOT_IMPERSONATE_ADMIN` | 403 | impersonate a super_admin |
 | `CHILD_CANNOT_REDEEM` | 403 | child redeems ShareLink (also enqueues `notify_parent_share_link_blocked`) |
 | `CHILD_FORBIDDEN` | 403 | child on create-dependent, payment methods, purchases |
@@ -629,7 +629,7 @@ class AddTrainerLinkRequest(StrictRequest):
 
 ### [TASK-001] POST /me/players/{player_id}/login (2026-12-14)
 
-**Roles:** player (parent). **FR:** FR-036, G-04, D-07. Creates the child's `users` row and sets `login_user_id`.
+**Roles:** player (parent), not impersonated: the credentials would outlive the impersonation session and its per-request audit. **FR:** FR-036, G-04, D-07. Creates the child's `users` row and sets `login_user_id`.
 
 ```python
 class CreateChildLogin(StrictRequest):
@@ -639,7 +639,8 @@ class CreateChildLogin(StrictRequest):
 ```
 
 **Response:** `201 ChildLoginResponse {player_profile_id: UUID, user_id: UUID, username: str}`. The child logs in through `POST /auth/login` with `identifier=username`; the child token carries only trainers linked to that profile.
-**Status codes:** 201; 403 `CHILD_FORBIDDEN`, `FORBIDDEN` (direct super_admin token, TASK-002 R-01); 404; 409 `USERNAME_TAKEN`, `EMAIL_TAKEN`; 422.
+**Status codes:** 201; 403 `CHILD_FORBIDDEN`, `FORBIDDEN` (direct super_admin token, TASK-002 R-01), `IMPERSONATION_FORBIDDEN` (token carries `act`); 404; 409 `USERNAME_TAKEN`, `EMAIL_TAKEN`, `INVALID_STATE_TRANSITION` (dependent already has a login); 422 (`VALIDATION_ERROR`, `WEAK_PASSWORD`).
+**Removal:** `DELETE /me/players/{player_id}` sets the child's login to `inactive` and revokes its refresh tokens.
 
 ### [TASK-001] GET /me/approvals, POST /me/approvals/{approval_id}/approve|deny (2026-12-14)
 

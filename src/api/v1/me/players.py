@@ -4,13 +4,15 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Response
 
-from src.api.deps import Principal, require_role
-from src.api.providers import get_player_service
+from src.api.deps import Principal, forbid_impersonation, require_role
+from src.api.providers import get_child_login_service, get_player_service
 from src.api.v1.common.pagination import PageDep
 from src.api.v1.common.responses import error_responses
 from src.api.v1.common.schemas import CursorPage
 from src.api.v1.me.player_schemas import (
     AddTrainerLinkRequest,
+    ChildLoginResponse,
+    CreateChildLogin,
     CreateDependent,
     PlayerProfileResponse,
     TrainerLinkOut,
@@ -20,6 +22,7 @@ from src.api.v1.me.player_schemas import (
 )
 from src.core.errors import ErrorCode
 from src.models.enums import Role
+from src.services.child_login import ChildLoginService
 from src.services.players import NewDependent, PlayerService
 
 router = APIRouter(prefix="/me/players", tags=["players"])
@@ -171,3 +174,42 @@ async def remove_trainer_link(
 ) -> Response:
     await service.remove_trainer(principal.user_id, player_id, trainer_id)
     return Response(status_code=HTTPStatus.NO_CONTENT)
+
+
+@router.post(
+    "/{player_id}/login",
+    status_code=HTTPStatus.CREATED,
+    response_model=ChildLoginResponse,
+    summary="Create login credentials for a dependent",
+    operation_id="players_create_login",
+    dependencies=[Depends(forbid_impersonation)],
+    responses=error_responses(
+        ErrorCode.FORBIDDEN,
+        ErrorCode.IMPERSONATION_FORBIDDEN,
+        ErrorCode.CHILD_FORBIDDEN,
+        ErrorCode.NOT_FOUND,
+        ErrorCode.USERNAME_TAKEN,
+        ErrorCode.EMAIL_TAKEN,
+        ErrorCode.INVALID_STATE_TRANSITION,
+        ErrorCode.VALIDATION_ERROR,
+        ErrorCode.WEAK_PASSWORD,
+    ),
+)
+async def create_child_login(
+    player_id: UUID,
+    body: CreateChildLogin,
+    principal: _PlayerDep,
+    service: Annotated[ChildLoginService, Depends(get_child_login_service)],
+) -> ChildLoginResponse:
+    result = await service.create(
+        principal.user_id,
+        player_id,
+        username=body.username,
+        password=body.password,
+        email=body.email,
+    )
+    return ChildLoginResponse(
+        player_profile_id=result.player_profile_id,
+        user_id=result.user_id,
+        username=result.username,
+    )

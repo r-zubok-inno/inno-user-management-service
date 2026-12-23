@@ -191,10 +191,13 @@ catalogue in `specs/api-designer-spec.md` and are not repeated here.
   never reached.
 - **Admin path:** only through impersonation. The impersonated principal has `role=player` and `act=<ADMIN_USER_ID>`, so the
   fail-closed per-request audit (TASK-001 §3) records every action.
+- **Exception:** `POST /me/players/{id}/login` also rejects an impersonated principal (`403 IMPERSONATION_FORBIDDEN`,
+  `forbid_impersonation` in `src/api/deps.py`). The child's credentials would outlive the session, and later sign-ins with
+  them carry no `act`.
 - **Invariant:** `require_role` has no super_admin bypass, and none may be added. If a bypass were added, a direct admin
   action would act on a parent's dependents without an impersonation audit row.
 - **Tests:** one e2e `403` per route for a direct super_admin token, and one success through an impersonated token, which
-  asserts that the audit row exists.
+  asserts that the audit row exists. The child-login route has a `403` test for the impersonated token instead.
 
 #### R-02. Trainer erasure requires an empty tenant
 
@@ -270,7 +273,7 @@ catalogue in `specs/api-designer-spec.md` and are not repeated here.
 
 **Security checklist (delta)**
 
-- [x] AuthZ: no super_admin bypass in `require_role` (R-01). Admin parent actions are always inside an audited impersonation.
+- [x] AuthZ: no super_admin bypass in `require_role` (R-01). Admin parent actions are always inside an audited impersonation. Child-login creation is not available to an admin.
 - [x] Erasure: tenant check under a row lock (R-02). `TENANT_NOT_EMPTY` details carry counts only.
 - [x] State integrity: one expiry predicate shared by the read and write paths (R-03). The flip to `expired` is audited.
 - [x] Deactivation stays absolute: inactive, pending and deleted users cannot be impersonated (R-04).

@@ -162,6 +162,14 @@ async def require_tenant_scope(
     return TenantScope(principal.trainer_id)
 
 
+async def forbid_impersonation(
+    principal: Annotated[Principal, Depends(get_gated_principal)],
+) -> None:
+    """For actions whose effect outlives the impersonation session, such as creating credentials."""
+    if principal.act is not None:
+        raise DomainError(ErrorCode.IMPERSONATION_FORBIDDEN, "Not available while impersonating.")
+
+
 async def require_admin(
     principal: Annotated[Principal, Depends(get_gated_principal)],
 ) -> Principal:

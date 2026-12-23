@@ -64,7 +64,7 @@ class TokenPair(BaseModel):
 
 class UserBrief(BaseModel):
     id: UUID
-    email: EmailStr
+    email: str  # str, not EmailStr: child logins hold child+<uuid>@users.invalid
     role: Role
     status: UserStatus
     email_verified: bool

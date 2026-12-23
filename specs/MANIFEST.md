@@ -6,8 +6,8 @@ Identity, authentication, RBAC and trainer-tenancy service (Epic-01). It issues 
 
 | File | Purpose | Depends On | Last Updated |
 |------|---------|------------|--------------|
-| architect-architecture.md | System design, components, data flow | - | 2026-12-16 (TASK-003, D-05/D-06/D-08/D-10 revisit) |
-| api-designer-spec.md | Endpoints, schemas, authentication | architect-architecture | 2026-12-16 (TASK-003, admin deactivate/reactivate 403, cache wording, reason storage) |
+| architect-architecture.md | System design, components, data flow | - | 2026-12-23 (TASK-001, child login rejects impersonation) |
+| api-designer-spec.md | Endpoints, schemas, authentication | architect-architecture | 2026-12-23 (TASK-001, child login rejects impersonation) |
 | docs-generator-implementation.md | Build process, deployment, tooling | - | - |
 
 ## Key Decisions
