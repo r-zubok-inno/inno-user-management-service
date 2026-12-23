@@ -5,6 +5,7 @@ from fastapi import Depends
 from src.api.deps import SessionDep, StateDep, get_job_queue
 from src.core.ports import JobQueue
 from src.services.admin import AdminService
+from src.services.availability import AvailabilityService
 from src.services.child_login import ChildLoginService
 from src.services.contexts import ContextService
 from src.services.factory import ServiceBuilder
@@ -20,6 +21,10 @@ async def get_service_builder(
 
 
 BuilderDep = Annotated[ServiceBuilder, Depends(get_service_builder)]
+
+
+async def get_availability_service(builder: BuilderDep) -> AvailabilityService:
+    return builder.availability()
 
 
 async def get_context_service(builder: BuilderDep) -> ContextService:

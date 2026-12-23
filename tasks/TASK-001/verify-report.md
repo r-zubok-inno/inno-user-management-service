@@ -401,3 +401,35 @@
 - Open Minor review findings: removed child's username/email stay taken; removal/refresh deadlock; child impersonation sessions not closed; no route rate limit; no password recovery without a real email; duplicated impersonation check.
 - `specs/api-designer-spec.md` lines 1013 and 1021 still list the route as P4.
 - To confirm: the R-01 exception (no child-login creation under impersonation) has no recorded spec-owner confirmation.
+
+---
+
+## Verification Report: Tasks 17-18 availability
+
+**Tier:** Standard
+**Date:** 2026-12-23
+**Branch:** feature/epic-01-p2-part4 (uncommitted on `4278e55`)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL | 7 modified and 10 untracked task files, plus this report |
+| 2 | File naming | PASS | `tasks/TASK-001` and `specs/` files are skill-prefixed (README/MANIFEST exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run pytest --cov`: 491 passed, 1 warning (InsecureKeyLengthWarning, JWT test key); race tests 3 passed in each of 5 repeat runs |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 178 files already formatted |
+| 7 | Types | PASS | `mypy .` and `mypy src tests`: no issues in 174 source files |
+| 8 | Coverage | PASS | TOTAL 99%; new availability modules 100% except `src/services/availability.py` 99% (line 91 not run) |
+| 9 | OWASP (manual) | PASS | Role and tenant guards, ownership filtered in queries, strict request schema, bound SQL parameters, rows deleted on erasure; no issue found |
+| 10 | Self-review vs GOLDEN-PRINCIPLES | PASS | Manual read of new source; review file records 0 Critical |
+
+**Result:** FAIL (1 item: the work is not committed). All code gates pass.
+
+### Blocking Issues
+- Uncommitted changes: commit during `/finishing-branch`. No code fix is needed.
+
+### Open items (non-blocking)
+- The review's Major (privacy rules without tests): tests for ended links, erasure scope and dependents are present and pass. Mutations were not re-run in this verification.
+- Review Minors still open: end time of midnight not expressible; sub-minute times accepted; OpenAPI error lists inaccurate; the six new operations are not in `tests/e2e/test_r01_super_admin_forbidden.py`; `specs/api-designer-spec.md` does not record the `/me/availability` 404, the owner-timezone rule or deletion on erasure.
+- No test found for the `max_length=70` limit, the owner timezone in the trainer view, or the 404 when a player has no own profile (line 91).
+- Decision P2-D1 (empty week always conflicts): no confirmation from the Epic-02 owner is recorded.

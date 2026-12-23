@@ -11,13 +11,24 @@ from src.api.deps import (
     require_role,
     require_tenant_scope,
 )
-from src.api.providers import get_trainer_players_service
+from src.api.providers import get_availability_service, get_trainer_players_service
+from src.api.v1.common.availability import AvailabilityResponse, to_availability_response
 from src.api.v1.common.responses import error_responses
 from src.core.errors import ErrorCode
 from src.models.enums import Role
+from src.services.availability import AvailabilityService
 from src.services.trainer_players import TrainerPlayersService
 
-router = APIRouter(prefix="/trainer", tags=["trainer"])
+# Router-level dependencies make every route here trainer-only and tenant-scoped.
+router = APIRouter(
+    prefix="/trainer",
+    tags=["trainer"],
+    dependencies=[Depends(require_role(Role.TRAINER)), Depends(require_tenant_scope)],
+)
+
+_ScopeDep = Annotated[TenantScope, Depends(require_tenant_scope)]
+_AvailabilityDep = Annotated[AvailabilityService, Depends(get_availability_service)]
+_READ_ERRORS = error_responses(ErrorCode.UNAUTHENTICATED, ErrorCode.FORBIDDEN, ErrorCode.NOT_FOUND)
 
 
 @router.delete(
@@ -48,3 +59,31 @@ async def end_player_link(
         ctx=ctx,
     )
     return Response(status_code=HTTPStatus.NO_CONTENT)
+
+
+@router.get(
+    "/players/{player_id}/availability",
+    response_model=AvailabilityResponse,
+    summary="Availability of a linked player",
+    operation_id="trainer_player_availability",
+    responses=_READ_ERRORS,
+)
+async def player_availability(
+    player_id: UUID, scope: _ScopeDep, service: _AvailabilityDep
+) -> AvailabilityResponse:
+    return to_availability_response(
+        await service.get_for_trainer_player(scope.trainer_id, player_id)
+    )
+
+
+@router.get(
+    "/coaches/{coach_id}/availability",
+    response_model=AvailabilityResponse,
+    summary="Availability of one of my coaches",
+    operation_id="trainer_coach_availability",
+    responses=_READ_ERRORS,
+)
+async def coach_availability(
+    coach_id: UUID, scope: _ScopeDep, service: _AvailabilityDep
+) -> AvailabilityResponse:
+    return to_availability_response(await service.get_for_trainer_coach(scope.trainer_id, coach_id))
