@@ -1,8 +1,9 @@
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.models.identity import User
 from src.models.profiles import CoachProfile
 
 
@@ -23,3 +24,19 @@ class CoachRepository:
             )
         )
         return result.scalar_one_or_none()
+
+    async def is_active_coach_email(self, email: str) -> bool:
+        """Cross-tenant on purpose (FR-040): a coach is active under one trainer at a time.
+
+        `users.email` is CITEXT, so the comparison ignores case.
+        """
+        result = await self._session.execute(
+            select(
+                exists().where(
+                    CoachProfile.user_id == User.id,
+                    CoachProfile.is_active.is_(True),
+                    User.email == email,
+                )
+            )
+        )
+        return result.scalar_one()

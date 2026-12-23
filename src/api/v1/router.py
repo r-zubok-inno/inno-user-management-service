@@ -5,6 +5,7 @@ from src.api.v1.auth.routes import router as auth_router
 from src.api.v1.me.availability import router as availability_router
 from src.api.v1.me.players import router as players_router
 from src.api.v1.me.routes import router as me_router
+from src.api.v1.public.routes import router as public_router
 from src.api.v1.trainer.routes import router as trainer_router
 
 api_router = APIRouter()
@@ -14,3 +15,4 @@ api_router.include_router(players_router)
 api_router.include_router(availability_router)
 api_router.include_router(trainer_router)
 api_router.include_router(admin_router)
+api_router.include_router(public_router)

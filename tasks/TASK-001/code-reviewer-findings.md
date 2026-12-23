@@ -1112,3 +1112,63 @@ No defect was found in access control, tenant isolation, locking or erasure. 0 C
 | Service overlap check removed | not detected (the database constraint returns the same error code) |
 
 - DoD "no uncommitted changes" is not met: the work is uncommitted, including 9 untracked files.
+
+---
+
+# Task 19 review: share links and public preview (uncommitted on `a65a8a9`, worktree `epic-01-p2-part5`) — 2026-12-23
+
+## Summary
+The change matches the merged schema and the API spec. Tenant scoping, the R-02 trainer lock and the single `404 SHARE_LINK_INVALID` answer work as specified. No critical or major issues; 5 minor. Most are missing tests and documentation that is out of step with the code.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **Role guard on GET and DELETE has no test** - `tests/e2e/test_r01_super_admin_forbidden.py:35`, `src/api/v1/trainer/routes.py:27`. Only POST checks the role itself; GET and DELETE rely on the router-level guard. With that guard removed, the 30 related tests still pass. A coach token also carries a trainer scope, so losing the guard would let coaches list and revoke links.
+  **Fix:** add the three share-link routes to `_ROLE_GATED_ROUTES`, plus a coach-token 403 test for GET and DELETE.
+- [ ] **Four other behaviours have no test** - `src/api/v1/public/routes.py:14`, `src/services/share_links.py:60,119,127`. Not detected: public rate limit removed; `ua_hash` not recorded; `logo_url` always null. By reading, no test runs link creation against a concurrent erasure either; a probe showed that creation does wait for the trainer row lock.
+  **Fix:** add a 429 test, assert `ua_hash`, test a trainer with a `logo_key`, and add a creation case to `tests/integration/test_erasure_race.py`.
+- [ ] **Redundant query on create** - `src/services/share_links.py:78`, `src/repositories/share_links.py:36`. The flush already loads the server defaults, as its docstring says. All 20 share-link tests pass with `refresh` turned into a no-op.
+  **Fix:** delete the `refresh` call and the repository method.
+- [ ] **OpenAPI errors are incomplete** - `src/api/v1/trainer/share_links.py:59,83`, `src/api/v1/public/routes.py:22`. DELETE and the public preview document 422 as FastAPI's `HTTPValidationError`. DELETE really returns `ErrorResponse` for a malformed id; the preview has no 422 case. No trainer route lists `CONTEXT_NOT_LINKED`.
+  **Fix:** add `VALIDATION_ERROR` to DELETE and `CONTEXT_NOT_LINKED` to the three trainer routes. Remove or override the preview's 422.
+- [ ] **Spec and plan do not match the code** - `specs/api-designer-spec.md:683,812`, `tasks/TASK-001/writing-plans-plan-p2.md:5090`. The spec has `target_email: EmailStr | None` (the code correctly uses `str`), and omits the POST 404 and the 404 for an inactive trainer's link. Plan Task 19 still describes hashed tokens, `revoked_at` and `valid=false`. Task 21 depends on `claim_use` and a `FOR UPDATE` lookup, which this change does not provide.
+  **Fix:** correct the three spec points, and note in the plan what Task 21 must now add: the locked lookup and the conditional increment.
+
+### To confirm
+- A trainer can create any number of `player_static` links; the plan returned the existing one. The spec does not decide this. Each active link also blocks trainer erasure until it is revoked.
+- Every successful preview inserts a `share_link_events` row with `ip_hash` and `ua_hash`, up to 300 per minute per IP. I found no retention rule for this table in the specs. Confirm one with the DPO.
+- `409 COACH_ALREADY_ASSIGNED` tells any trainer that an email belongs to an active coach on the platform. The spec requires this response; confirm that the disclosure is accepted.
+
+### Positive Notes
+- Preview and trainer erasure share `redeemable_share_link_clause`, so the two rules cannot drift apart.
+- Creation takes the R-02 lock before any other check, in the same transaction as the insert.
+- Codes that cannot exist, including ones with NUL characters, are rejected before the database is queried.
+- The list keeps working after GDPR erasure replaces a target email, and a test covers it.
+
+## Verification Evidence
+- Worktree: `uv run pytest -q` 511 passed, 1 existing warning; `ruff check .` passed; `ruff format --check .` 187 files formatted; `mypy src tests` no issues in 183 files.
+- Coverage from the two new test files: 100% of lines in the new modules.
+- Mutations in a scratch copy, run against 4 related test files (30 tests):
+
+| Change | Result |
+|---|---|
+| `FOR SHARE` removed from the trainer lock | 1 failed (existing player-link race test) |
+| Trainer status filter removed from preview | 1 failed |
+| Coach `is_active` filter removed | 1 failed |
+| Tenant filter removed from list | 1 failed |
+| Tenant filter removed from delete | 1 failed |
+| Code shape check removed | 1 failed |
+| `kind` filter removed | 1 failed |
+| `is_active` filter removed | 1 failed |
+| Router-level trainer guards removed | not detected |
+| Public rate limit removed | not detected |
+| `ua_hash` not recorded | not detected |
+| `logo_url` always null | not detected |
+
+- DoD "no uncommitted changes" is not met: 5 modified files and the new share-link files are uncommitted.
