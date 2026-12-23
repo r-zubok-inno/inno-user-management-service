@@ -2,7 +2,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.pagination import PageRequest
@@ -56,6 +56,33 @@ class ShareLinkRepository:
         )
         row = result.one_or_none()
         return None if row is None else RedeemableLink(row[0], row[1])
+
+    async def find_trainer_id(self, code: str) -> UUID | None:
+        """Unlocked: only tells redemption which trainer row to lock first."""
+        result = await self._session.execute(
+            select(ShareLink.trainer_id).where(ShareLink.code == code)
+        )
+        return result.scalar_one_or_none()
+
+    async def lock_redeemable(self, code: str, *, now: datetime) -> ShareLink | None:
+        """`FOR UPDATE`. PostgreSQL re-checks the predicate after waiting for a competing lock."""
+        result = await self._session.execute(
+            select(ShareLink)
+            .where(ShareLink.code == code, redeemable_share_link_clause(now))
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        return result.scalar_one_or_none()
+
+    async def claim_use(self, link_id: UUID, *, now: datetime) -> bool:
+        """Second guard behind the row lock: a SQL increment, never read-modify-write."""
+        result = await self._session.execute(
+            update(ShareLink)
+            .where(ShareLink.id == link_id, redeemable_share_link_clause(now))
+            .values(use_count=ShareLink.use_count + 1)
+            .returning(ShareLink.id)
+        )
+        return result.scalar_one_or_none() is not None
 
     async def list_for_trainer(
         self,

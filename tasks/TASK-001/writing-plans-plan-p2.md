@@ -47,6 +47,13 @@ The documents leave these open or contradict each other. The plan follows the "C
 | P2-D10 | `trainer_profiles` columns | Only `business_name`, `slug`, `logo_key` in `0002`. `address`, `website`, `description`, brand colours arrive in the P3/P4 migrations that use them. | YAGNI, adding nullable columns later is a cheap migration. |
 | P2-D11 | Which links make a player "linked" to a trainer (tenant validity) | Active link on the player's **own** profile (`owner_user_id = user AND NOT is_dependent`) or, for a child login user, on the profile where `login_user_id = user`. Links on dependents alone do not give the parent a context. | Matches "each id in `trainer_ids[]` must already be linked to the caller" and "child: link on the child's own profile only". |
 | P2-D12 | Role mismatch on redemption | A non-player redeeming `player_static`, or a non-coach redeeming `coach_unique`, gets `409 WRONG_LINK_KIND`. | The spec names only the second case; the first needs a rule. |
+| P2-D13 | Signup without a share code | Not supported. `share_code` is required unless `camp_submission_id` (502 until P4). | API spec and FR-030. |
+| P2-D14 | `RegisterRequest` makes account fields required, yet `player_profile_ids` only makes sense for a signed-in parent | One model with optional fields: anonymous requires `email, password, first_name, last_name, timezone`; signed in allows only `player_profile_ids`. | The spec shape cannot express the parent case. OpenAPI loses the "required" markers. Accepted 2026-12-23. |
+| P2-D15 | What a signed-in parent links | Own profile plus the listed dependents. `linked_player_profile_ids` = created or reactivated now; `already_linked` = nothing changed (then no use counted, no event, no audit). | P2-D11: dependents alone give the parent no context. |
+| P2-D16 | Trace of who redeemed | Audit row `share_link.redeemed` (ids only) next to the `registered` event. | `share_link_events` has no `user_id`. |
+| P2-D17 | Redemption under impersonation | Allowed, `act_user_id` recorded in the audit row. | Same as other parent actions (TASK-002 R-01). |
+| P2-D18 | Rate limit for register | 10/min per IP (`register_rate_limit`, `REGISTER_PER_IP`), for anonymous and signed-in calls, instead of the default 300/min. Decided 2026-12-23. | It hashes passwords and can reveal registered emails. |
+| P2-D19 | New account's email verification with a coach link | Stays unverified; a verification mail is sent. | The trainer can copy the code, so holding it does not prove mailbox ownership. |
 
 ## Pre-checks already done (2026-12-14)
 
@@ -5645,102 +5652,1578 @@ git commit -m "feat(coaches): coach profile, trainer roster and audited deactiva
 
 ### Task 21: Registration (`POST /auth/register`) with share-link redemption and welcome mail
 
-Single endpoint, three behaviours (decisions P2-D3, P2-D8, P2-D12):
+Revised 2026-12-23 against the merged code (Task 19, migrations `0001`..`0004`) and `specs/api-designer-spec.md`. Decisions P2-D13..D19 apply.
 
-| Caller | Body | Result |
-|---|---|---|
-| anonymous | `email, password, first_name, last_name, timezone` | 201 `AuthResponse`, a trainer-less `PLAYER` account (own profile created, nothing linked) |
-| anonymous | same + `share_token` (player_static) | 201 `AuthResponse`; account created and linked to the trainer |
-| anonymous | same + `share_token` (coach_unique) | 201 `AuthResponse`; account created with role COACH under that trainer; link consumed |
-| authenticated PLAYER | `share_token` only | 200 `RegistrationResult` (existing user is linked or becomes a coach? No: see below) |
+**Contract**
 
-Rules for the authenticated branch: a player redeeming `player_static` gets (or reactivates) a link on their own profile, 200; redeeming `coach_unique` while authenticated as a PLAYER is `WRONG_LINK_KIND`... see D12: role/kind mismatch is 409 `WRONG_LINK_KIND`. A coach token needs a COACH-role account, so only anonymous registration (or a coach caller who is not yet assigned) may redeem it. A child login redeeming gets 403 `CHILD_CANNOT_REDEEM` (D8, the parent-notification job is deferred to P4). An anonymous caller whose email already exists gets 409 `ACCOUNT_EXISTS` with the hint to sign in and redeem, never a silent merge.
+`POST /api/v1/auth/register?share_code=<code>` (also accepts `camp_submission_id`, which is a P4 stub)
+
+| Caller | Body | Success |
+|:---|:---|:---|
+| anonymous, `player_static` | `email, password, first_name, last_name, timezone`, optional `phone` | `201 AuthResponse`: player account, own player profile, trainer link |
+| anonymous, `coach_unique` (email = `target_email`) | same | `201 AuthResponse`: coach account and `coach_profiles` row |
+| authenticated player, `player_static` | none, or `{"player_profile_ids": [...]}` | `200 RegistrationResult` |
+| authenticated coach, `coach_unique` | none | `200 RegistrationResult` with `linked_player_profile_ids: []` |
+
+There is no signup without a code. Errors: `404 SHARE_LINK_INVALID` / `NOT_FOUND`; `403 CHILD_CANNOT_REDEEM` / `EMAIL_NOT_VERIFIED` / `LINK_EMAIL_MISMATCH` / `PASSWORD_CHANGE_REQUIRED`; `409 ACCOUNT_EXISTS` / `WRONG_LINK_KIND` / `COACH_ALREADY_ASSIGNED`; `422 VALIDATION_ERROR` / `WEAK_PASSWORD`; `401`; `429`; `502 NOT_AVAILABLE`.
+
+**What already exists (do not recreate)**
+
+- `ShareLink.code` (stored as is, no hashing), `is_active`, `expires_at`, `max_uses`, `use_count`.
+- `redeemable_share_link_clause(now)` in `src/repositories/tenancy.py`: the only definition of "redeemable" (TASK-002 R-02).
+- `ShareLinkEventKind.REGISTERED`. The DB CHECK allows only `opened` and `registered`, and events have no `user_id`.
+- `UserRepository.lock_active_trainer_for_share`, all error codes used above, `JobName.SEND_WELCOME_EMAIL`, `EmailTemplate.WELCOME`.
+- `UnitOfWork` translates `uq_users_email` to `EMAIL_TAKEN` and `uq_coach_one_active_trainer` to `COACH_ALREADY_ASSIGNED`.
+- No migration is needed.
+
+**Lock order (load-bearing for Task 22):** caller's `users` row `FOR UPDATE` (authenticated only) -> trainer's `users` row `FOR SHARE` -> `share_links` row `FOR UPDATE` -> profile and link rows. Do not reorder.
+
+#### Task 21.1: Welcome mail job
 
 **Files:**
-- Create: `src/services/registration.py`, `src/jobs/` additions in `src/jobs/identity_jobs.py` (welcome), `tests/integration/test_registration_service.py`, `tests/e2e/test_register.py`
-- Modify: `src/api/v1/auth/schemas.py`, `src/api/v1/auth/routes.py`, `src/api/deps.py` (`get_optional_principal`), `src/core/rate_limit.py`, `src/services/factory.py`, `src/api/providers.py`, `src/jobs/worker.py`, templates (`WELCOME`), `src/core/ports.py` already has the enum values.
+- Modify: `src/jobs/identity_jobs.py`, `src/jobs/worker.py`
+- Test: `tests/integration/test_identity_jobs.py`
 
-**Step 1: Write the failing tests**
+**Step 1: Write the failing tests.** Add above the helpers, import `send_welcome_email` from `src.jobs.identity_jobs` and `UserStatus` from `src.models.enums`.
 
-`tests/integration/test_registration_service.py` cases (names exact):
+```python
+@mark.parametrize(
+    ("status", "email", "expected_recipients"),
+    [
+        (UserStatus.ACTIVE, "player@example.com", ["player@example.com"]),
+        (UserStatus.INACTIVE, "player@example.com", []),
+        (UserStatus.ACTIVE, "child+1@users.invalid", []),
+    ],
+)
+async def test__send_welcome_email__mails_only_an_active_user_with_a_mailbox(
+    db_session: AsyncSession,
+    settings: Settings,
+    clock: FrozenClock,
+    hasher: PasswordHasher,
+    session_factory_for_jobs: object,
+    status: UserStatus,
+    email: str,
+    expected_recipients: list[str],
+) -> None:
+    user = await create_user(db_session, hasher, email=email, status=status)
+    sender = RecordingEmailSender()
 
-1. `test__registration__plain_signup_creates_player_user_profile_and_own_player_profile_and_queues_welcome`: result has tokens, `User.role is PLAYER`, exactly one `player_profiles` row with `is_dependent=False` and `owner_user_id=user.id`, no links, `job_queue.sent` has `SEND_WELCOME_EMAIL` and `SEND_VERIFICATION_EMAIL`.
-2. `test__registration__player_static_token_links_the_new_player_to_the_trainer`: after signup `TenancyRepository.player_trainer_ids(user.id) == [trainer.id]` and a `share_link_events` row of kind `REDEEMED` exists with `user_id` set; `login` default tenant equals the trainer.
-3. `test__registration__coach_token_creates_coach_under_trainer_and_burns_the_link`: `User.role is COACH`, active `coach_profiles` row with the trainer; second redemption of the same token raises `INVALID_SHARE_LINK`; `use_count == 1`.
-4. `test__registration__coach_token_with_target_email_rejects_other_emails`: `INVALID_SHARE_LINK` and the link is still unused.
-5. `test__registration__expired_revoked_and_unknown_tokens_are_invalid_share_link` (parametrized; for expired use `clock.advance(timedelta(days=3))` on the `FrozenClock`).
-6. `test__registration__existing_email_is_account_exists_and_creates_nothing`.
-7. `test__registration__weak_password_is_rejected_before_any_write`.
-8. `test__registration__existing_player_redeems_static_link_and_is_idempotent`: `redeem_for(user)` twice returns `already_linked=True` the second time, reactivates an inactive link.
-9. `test__registration__wrong_kind_for_role_is_wrong_link_kind` (player + coach token; trainer + any token).
-10. `test__registration__child_login_cannot_redeem`: `CHILD_CANNOT_REDEEM`.
-11. `test__registration__event_log_records_failed_attempts_without_the_token`: an invalid token attempt for a known link (e.g. revoked) adds a `share_link_events` row of kind `REJECTED`; no event holds plaintext.
+    await send_welcome_email(
+        _ctx(session_factory_for_jobs, sender, settings, clock), user_id=str(user.id)
+    )
 
-e2e `tests/e2e/test_register.py`: anonymous 201 with `AuthResponse` shape (reuse the login response assertions), the 200 path with a bearer token, 409 `ACCOUNT_EXISTS`, 429 after 20 attempts from one IP (the `RateRule`), and `422` for unknown fields.
+    assert [(mail.to, mail.template) for mail in sender.sent] == [
+        (recipient, EmailTemplate.WELCOME) for recipient in expected_recipients
+    ]
 
-**Step 2:** Run. Expected: FAIL.
 
-**Step 3: Implement**
+async def test__send_welcome_email__delivery_failure_is_retried(
+    db_session: AsyncSession,
+    settings: Settings,
+    clock: FrozenClock,
+    hasher: PasswordHasher,
+    session_factory_for_jobs: object,
+) -> None:
+    user = await create_user(db_session, hasher)
+    sender = RecordingEmailSender(fail_times=1)
 
-`RegistrationService` constructor: `uow, users, links: ShareLinkRepository, coaches: CoachRepository, players: PlayerRepository, tenancy: TenancyRepository, sessions: SessionService, hasher, issuer, audit, cache, clock`. Public methods:
+    with raises(Retry):
+        await send_welcome_email(
+            _ctx(session_factory_for_jobs, sender, settings, clock), user_id=str(user.id)
+        )
+```
 
-- `register(request: NewRegistration, ctx) -> AuthResult`: (1) hash and policy-check the password OUTSIDE any transaction (`validate_policy(password, user_inputs=[email, first_name, last_name])` then `hash`); (2) one transaction: if `share_token`, `get_by_hash(..., for_update=True)` and evaluate `is_redeemable` (failure: write `REJECTED` event only when the link row exists, then raise `INVALID_SHARE_LINK` after commit; because raising inside `begin()` rolls the event back, return a `DomainError` from the transaction body and raise it after the `with`, exactly as `AuthService.refresh` does); check `target_email` match for coach links; `claim_use`; create `User` (role COACH for a coach link, else PLAYER), `Profile`, and, for players, the own `PlayerProfile` (`display_name = f"{first} {last}"`, `is_dependent=False`); add the `TrainerPlayerLink` (source `SHARE_LINK`) or `CoachProfile`; add a `REDEEMED` event; enqueue welcome and verification via the issuer; issue the session via `SessionService.issue` with the trainer as the default tenant (`TenantContextService.default_trainer_id`). A unique violation on `uq_users_email` arrives as `EMAIL_TAKEN` from the `UnitOfWork` (Task 8); catch it in the service and re-raise as `ACCOUNT_EXISTS`.
-- `redeem_for(user_id: UUID, role: Role, share_token: str, ctx) -> RedeemResult`: the authenticated branch. `forbid_child` first (`CHILD_CANNOT_REDEEM` is its own code: pass `ErrorCode.CHILD_CANNOT_REDEEM` through a keyword on `forbid_child` or check `PlayerRepository.is_child_login` directly here; do the latter so `CHILD_FORBIDDEN` keeps its meaning). Then the same link checks, `WRONG_LINK_KIND` when `(role, kind)` is not `(PLAYER, PLAYER_STATIC)` or `(COACH, COACH_UNIQUE)`, the link/coach row creation, principal cache invalidation for the user.
+**Step 2:** `uv run pytest tests/integration/test_identity_jobs.py -q`. Expected: FAIL (ImportError).
 
-Concurrency rule, load-bearing for Task 22: link selection uses `SELECT ... FOR UPDATE` on `share_links` and `claim_use` is a second guard; neither may be removed.
+**Step 3: Implement.** In `identity_jobs.py` import `UserStatus` and `is_synthetic_email` (`src.core.synthetic_email`), add the public job next to the other email jobs:
 
-Welcome job: `send_welcome_email(ctx, user_id)` in `identity_jobs.py`, template `EmailTemplate.WELCOME`, registered in `worker.py`. It takes `user_id` (no secret), so `enqueue_after_commit(JobName.SEND_WELCOME_EMAIL, job_id=f"welcome:{user_id}", user_id=str(user_id))`; add a fake-mailer assertion in the existing job test module pattern.
+```python
+async def send_welcome_email(ctx: Mapping[str, Any], *, user_id: str) -> None:
+    """Carries no secret, so the job takes the user id and reads the address at send time."""
+    settings: Settings = ctx["settings"]
+    sender: EmailSender = ctx["email_sender"]
+    session_factory: SessionFactory = ctx["session_factory"]
+    async with session_factory() as session, session.begin():
+        user = await UserRepository(session).get_by_id(UUID(user_id))
+        recipient = user.email if user and user.status is UserStatus.ACTIVE else None
+    if recipient is None or is_synthetic_email(recipient):
+        _logger.info("job.skipped", user_id=user_id)
+        return
+    try:
+        await sender.send(
+            to=recipient, template=EmailTemplate.WELCOME, link=settings.frontend_base_url
+        )
+    except EmailDeliveryError as exc:
+        _retry_or_give_up(ctx, exc, user_id=user_id)
+```
 
-Route: `RegisterRequest` is one model with `email, password, first_name, last_name, timezone` all optional and `share_token: str | None`, and a `model_validator` enforcing: either the five account fields are all present (anonymous) or only `share_token` is present (authenticated). `get_optional_principal` returns `Principal | None` (no header -> `None`; a bad token -> 401, never silently anonymous). Route returns `Response` with 201 + `AuthResponse` for anonymous and 200 + `RegistrationResult` for authenticated; declare both in `responses=` and use `response_model=AuthResponse | RegistrationResult`. An authenticated body that also carries account fields is 422; an anonymous body with only a token is 401 `UNAUTHENTICATED`. Rate limit: `REGISTER_PER_IP = RateRule("register_ip", 20, 60)` keyed on `ctx.ip`.
+Generalise the retry helper and change its one existing call in `_send` to `_retry_or_give_up(ctx, exc, ott_id=ott_id)`:
 
-**Step 4:** Run `uv run ruff format . && uv run pytest tests/integration/test_registration_service.py tests/e2e/test_register.py tests/integration/test_jobs.py -q && uv run mypy src tests`. Expected: PASS.
+```python
+def _retry_or_give_up(ctx: Mapping[str, Any], exc: EmailDeliveryError, **log_fields: str) -> None:
+    attempt = int(ctx.get("job_try", 1))
+    if attempt >= _MAX_TRIES:
+        _logger.error("job.dead_letter", attempts=attempt, **log_fields)
+        return
+    raise Retry(defer=_BACKOFF_BASE_SECONDS**attempt) from exc
+```
+
+In `worker.py` import `send_welcome_email` and add it to `WorkerSettings.functions`. The jobs now differ in keyword arguments, so mypy needs an explicit element type (import `Awaitable`, `Callable` from `collections.abc`):
+
+```python
+    functions: list[Callable[..., Awaitable[None]]] = [
+        send_password_reset,
+        send_verification_email,
+        send_trainer_invite,
+        send_welcome_email,
+    ]
+```
+
+**Step 4:** `uv run pytest tests/integration/test_identity_jobs.py -q && uv run mypy src tests`. Expected: PASS.
 
 **Step 5: Commit**
 
 ```bash
-git add -A
-git commit -m "feat(auth): register with share-link redemption and welcome mail (TASK-001 P2)"
+git add src/jobs tests/integration/test_identity_jobs.py
+git commit -m "feat(jobs): welcome email job (TASK-001 P2)"
+```
+
+#### Task 21.2: `RegistrationService`
+
+**Files:**
+- Create: `src/services/registration.py`, `tests/integration/test_registration_service.py`
+- Modify: `src/repositories/share_links.py`, `src/repositories/players.py`, `src/repositories/coaches.py`, `src/services/share_links.py`, `src/services/factory.py`
+
+**Step 1: Write the failing tests** (`tests/integration/test_registration_service.py`)
+
+```python
+from datetime import timedelta
+from uuid import UUID, uuid4
+
+from pytest import fixture, mark, raises
+from pytest_mock import MockerFixture
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.core.errors import DomainError, ErrorCode
+from src.core.ports import JobName
+from src.core.security import PasswordHasher
+from src.models.audit import AuditLog
+from src.models.enums import LinkStatus, Role, ShareLinkEventKind, ShareLinkKind, UserStatus
+from src.models.identity import User
+from src.models.profiles import (
+    CoachProfile,
+    PlayerProfile,
+    ShareLink,
+    ShareLinkEvent,
+    TrainerPlayerLink,
+)
+from src.repositories.share_links import ShareLinkRepository
+from src.repositories.users import UserRepository
+from src.services.factory import ServiceBuilder
+from src.services.registration import NewAccount, Redemption, RegistrationService
+from tests.conftest import STRONG_PASSWORD
+from tests.fakes.clock import FrozenClock
+from tests.fakes.queue import InMemoryJobQueue
+from tests.helpers import (
+    create_coach,
+    create_player_profile,
+    create_share_link,
+    create_trainer,
+    create_user,
+    link_player,
+    make_ctx,
+    read,
+)
+
+pytestmark = mark.integration
+
+_EMAIL = "new@example.com"
+
+
+@fixture
+async def trainer(db_session: AsyncSession, hasher: PasswordHasher) -> User:
+    return await create_trainer(db_session, hasher)
+
+
+@fixture
+async def static_link(db_session: AsyncSession, trainer: User) -> ShareLink:
+    return await create_share_link(db_session, trainer)
+
+
+@fixture
+async def coach_link(db_session: AsyncSession, trainer: User, clock: FrozenClock) -> ShareLink:
+    return await create_share_link(
+        db_session,
+        trainer,
+        kind=ShareLinkKind.COACH_UNIQUE,
+        target_email=_EMAIL,
+        expires_at=clock.now() + timedelta(days=7),
+    )
+
+
+async def test__registration__player_signup_builds_the_graph_and_queues_both_mails(
+    db_session: AsyncSession,
+    builder: ServiceBuilder,
+    trainer: User,
+    static_link: ShareLink,
+    job_queue: InMemoryJobQueue,
+) -> None:
+    result = await builder.registration().register(static_link.code, _account(), make_ctx())
+
+    profile = (await _rows(db_session, PlayerProfile))[0]
+    link = (await _rows(db_session, TrainerPlayerLink))[0]
+    event = (await _rows(db_session, ShareLinkEvent))[0]
+    audit = (await _rows(db_session, AuditLog))[0]
+    assert (result.user.role, result.tokens.trainer_id) == (Role.PLAYER, trainer.id)
+    assert (profile.owner_user_id, profile.is_dependent, profile.display_name) == (
+        result.user.id,
+        False,
+        "Nina Player",
+    )
+    assert (link.trainer_id, link.player_profile_id, link.share_link_id) == (
+        trainer.id,
+        profile.id,
+        static_link.id,
+    )
+    assert event.kind is ShareLinkEventKind.REGISTERED
+    assert (audit.action, audit.target_id) == ("share_link.redeemed", static_link.id)
+    assert await _use_count(db_session, static_link.id) == 1
+    assert {item.job for item in job_queue.sent} == {
+        JobName.SEND_WELCOME_EMAIL,
+        JobName.SEND_VERIFICATION_EMAIL,
+    }
+
+
+async def test__registration__coach_signup_creates_the_coach_and_uses_up_the_link(
+    db_session: AsyncSession, builder: ServiceBuilder, trainer: User, coach_link: ShareLink
+) -> None:
+    service = builder.registration()
+    # A rolled-back call expires loaded rows, so plain values are read up front.
+    code, trainer_id = coach_link.code, trainer.id
+
+    result = await service.register(code, _account("New@Example.com"), make_ctx())
+    user_id, role = result.user.id, result.user.role
+    with raises(DomainError) as raised:
+        await service.register(code, _account(), make_ctx())
+
+    coach = (await _rows(db_session, CoachProfile))[0]
+    assert (role, coach.user_id, coach.trainer_id) == (
+        Role.COACH,
+        user_id,
+        trainer_id,
+    )
+    assert await _rows(db_session, PlayerProfile) == []
+    assert raised.value.code is ErrorCode.SHARE_LINK_INVALID
+
+
+async def test__registration__coach_link_rejects_another_email(
+    db_session: AsyncSession, builder: ServiceBuilder, coach_link: ShareLink
+) -> None:
+    link_id = coach_link.id
+
+    with raises(DomainError) as raised:
+        await builder.registration().register(
+            coach_link.code, _account("other@example.com"), make_ctx()
+        )
+
+    assert raised.value.code is ErrorCode.LINK_EMAIL_MISMATCH
+    assert await _use_count(db_session, link_id) == 0
+
+
+@mark.parametrize("case", ["unknown", "malformed", "inactive", "expired", "exhausted", "trainer"])
+async def test__registration__unusable_code_is_one_error_and_creates_nothing(
+    db_session: AsyncSession,
+    builder: ServiceBuilder,
+    trainer: User,
+    clock: FrozenClock,
+    case: str,
+) -> None:
+    link = await create_share_link(
+        db_session,
+        trainer,
+        kind=ShareLinkKind.COACH_UNIQUE,
+        target_email=_EMAIL,
+        expires_at=clock.now() + timedelta(days=1),
+        use_count=1 if case == "exhausted" else 0,
+        is_active=case != "inactive",
+    )
+    code = {"unknown": "a" * 22, "malformed": "bad\x00code"}.get(case, link.code)
+    if case == "expired":
+        clock.advance(timedelta(days=1))
+    if case == "trainer":
+        async with db_session.begin():
+            locked = await UserRepository(db_session).get_for_update(trainer.id)
+            assert locked is not None
+            locked.status = UserStatus.INACTIVE
+
+    with raises(DomainError) as raised:
+        await builder.registration().register(code, _account(), make_ctx())
+
+    assert raised.value.code is ErrorCode.SHARE_LINK_INVALID
+    assert [user.id for user in await _rows(db_session, User)] == [trainer.id]
+
+
+async def test__registration__existing_email_is_account_exists_with_a_hint(
+    db_session: AsyncSession,
+    builder: ServiceBuilder,
+    static_link: ShareLink,
+    hasher: PasswordHasher,
+) -> None:
+    await create_user(db_session, hasher, email=_EMAIL)
+
+    link_id = static_link.id
+
+    with raises(DomainError) as raised:
+        await builder.registration().register(static_link.code, _account(), make_ctx())
+
+    assert raised.value.code is ErrorCode.ACCOUNT_EXISTS
+    assert raised.value.details == {"action": "login_then_redeem"}
+    assert await _use_count(db_session, link_id) == 0
+
+
+async def test__registration__lost_email_race_is_account_exists(
+    db_session: AsyncSession,
+    builder: ServiceBuilder,
+    static_link: ShareLink,
+    hasher: PasswordHasher,
+    mocker: MockerFixture,
+) -> None:
+    await create_user(db_session, hasher, email=_EMAIL)
+    # Simulates the other registration committing between the check and the insert.
+    mocker.patch.object(UserRepository, "find_by_email", return_value=None)
+
+    with raises(DomainError) as raised:
+        await builder.registration().register(static_link.code, _account(), make_ctx())
+
+    assert raised.value.code is ErrorCode.ACCOUNT_EXISTS
+
+
+async def test__registration__weak_password_writes_nothing(
+    db_session: AsyncSession, builder: ServiceBuilder, static_link: ShareLink
+) -> None:
+    link_id = static_link.id
+
+    with raises(DomainError) as raised:
+        await builder.registration().register(
+            static_link.code, _account(password="password1234"), make_ctx()
+        )
+
+    assert raised.value.code is ErrorCode.WEAK_PASSWORD
+    assert await _use_count(db_session, link_id) == 0
+
+
+async def test__registration__new_account_cannot_claim_dependents(
+    builder: ServiceBuilder, static_link: ShareLink
+) -> None:
+    with raises(DomainError) as raised:
+        await builder.registration().register(
+            static_link.code, _account(player_profile_ids=(uuid4(),)), make_ctx()
+        )
+
+    assert raised.value.code is ErrorCode.NOT_FOUND
+
+
+async def test__redeem__links_own_and_dependent_profiles_once(
+    db_session: AsyncSession,
+    builder: ServiceBuilder,
+    trainer: User,
+    static_link: ShareLink,
+    hasher: PasswordHasher,
+) -> None:
+    parent = await create_user(db_session, hasher, email_verified=True)
+    own = await create_player_profile(db_session, parent)
+    child = await create_player_profile(db_session, parent, display_name="Kid", is_dependent=True)
+    service = builder.registration()
+
+    first = await _redeem(service, static_link, parent, (child.id,))
+    second = await _redeem(service, static_link, parent, (child.id,))
+
+    assert (first.trainer_id, first.linked_player_profile_ids, first.already_linked) == (
+        trainer.id,
+        [own.id, child.id],
+        False,
+    )
+    assert (second.linked_player_profile_ids, second.already_linked) == ([], True)
+    assert await _use_count(db_session, static_link.id) == 1
+
+
+async def test__redeem__reactivates_an_ended_link(
+    db_session: AsyncSession,
+    builder: ServiceBuilder,
+    trainer: User,
+    static_link: ShareLink,
+    hasher: PasswordHasher,
+    clock: FrozenClock,
+) -> None:
+    player = await create_user(db_session, hasher, email_verified=True)
+    own = await create_player_profile(db_session, player)
+    await link_player(db_session, trainer, own, status=LinkStatus.INACTIVE, linked_at=clock.now())
+
+    result = await _redeem(builder.registration(), static_link, player)
+
+    links = await _rows(db_session, TrainerPlayerLink)
+    assert result.linked_player_profile_ids == [own.id]
+    assert [(link.status, link.share_link_id) for link in links] == [
+        (LinkStatus.ACTIVE, static_link.id)
+    ]
+
+
+async def test__redeem__foreign_dependent_is_not_found_and_nothing_is_linked(
+    db_session: AsyncSession,
+    builder: ServiceBuilder,
+    static_link: ShareLink,
+    hasher: PasswordHasher,
+) -> None:
+    parent = await create_user(db_session, hasher, email_verified=True)
+    stranger = await create_user(db_session, hasher, email="s@example.com")
+    foreign = await create_player_profile(db_session, stranger, is_dependent=True)
+
+    with raises(DomainError) as raised:
+        await _redeem(builder.registration(), static_link, parent, (foreign.id,))
+
+    assert raised.value.code is ErrorCode.NOT_FOUND
+    assert await _rows(db_session, TrainerPlayerLink) == []
+
+
+async def test__redeem__child_login_is_refused_before_the_verification_check(
+    db_session: AsyncSession,
+    builder: ServiceBuilder,
+    static_link: ShareLink,
+    hasher: PasswordHasher,
+) -> None:
+    parent = await create_user(db_session, hasher, email="p@example.com")
+    child = await create_user(db_session, hasher, email="child+1@users.invalid")
+    await create_player_profile(db_session, parent, is_dependent=True, login_user=child)
+
+    with raises(DomainError) as raised:
+        await _redeem(builder.registration(), static_link, child)
+
+    assert raised.value.code is ErrorCode.CHILD_CANNOT_REDEEM
+
+
+async def test__redeem__unverified_email_is_refused(
+    db_session: AsyncSession,
+    builder: ServiceBuilder,
+    static_link: ShareLink,
+    hasher: PasswordHasher,
+) -> None:
+    player = await create_user(db_session, hasher)
+
+    with raises(DomainError) as raised:
+        await _redeem(builder.registration(), static_link, player)
+
+    assert raised.value.code is ErrorCode.EMAIL_NOT_VERIFIED
+
+
+@mark.parametrize(
+    ("role", "kind"),
+    [
+        (Role.PLAYER, ShareLinkKind.COACH_UNIQUE),
+        (Role.COACH, ShareLinkKind.PLAYER_STATIC),
+        (Role.TRAINER, ShareLinkKind.PLAYER_STATIC),
+    ],
+)
+async def test__redeem__role_and_kind_mismatch_is_wrong_link_kind(
+    db_session: AsyncSession,
+    builder: ServiceBuilder,
+    trainer: User,
+    hasher: PasswordHasher,
+    clock: FrozenClock,
+    role: Role,
+    kind: ShareLinkKind,
+) -> None:
+    user = await create_user(db_session, hasher, email=_EMAIL, role=role, email_verified=True)
+    link = await create_share_link(
+        db_session,
+        trainer,
+        kind=kind,
+        target_email=_EMAIL if kind is ShareLinkKind.COACH_UNIQUE else None,
+        expires_at=clock.now() + timedelta(days=1) if kind is ShareLinkKind.COACH_UNIQUE else None,
+    )
+
+    with raises(DomainError) as raised:
+        await _redeem(builder.registration(), link, user)
+
+    assert raised.value.code is ErrorCode.WRONG_LINK_KIND
+
+
+async def test__redeem__coach_under_another_trainer_is_already_assigned(
+    db_session: AsyncSession,
+    builder: ServiceBuilder,
+    coach_link: ShareLink,
+    hasher: PasswordHasher,
+) -> None:
+    other = await create_trainer(db_session, hasher, email="o@example.com", slug="o")
+    coach, _ = await create_coach(db_session, hasher, other, email=_EMAIL)
+
+    link_id = coach_link.id
+
+    with raises(DomainError) as raised:
+        await _redeem(builder.registration(), coach_link, coach)
+
+    assert raised.value.code is ErrorCode.COACH_ALREADY_ASSIGNED
+    assert await _use_count(db_session, link_id) == 0
+
+
+async def test__redeem__deactivated_coach_joins_the_new_trainer(
+    db_session: AsyncSession,
+    builder: ServiceBuilder,
+    trainer: User,
+    coach_link: ShareLink,
+    hasher: PasswordHasher,
+) -> None:
+    other = await create_trainer(db_session, hasher, email="o@example.com", slug="o")
+    coach, _ = await create_coach(db_session, hasher, other, email=_EMAIL, is_active=False)
+
+    result = await _redeem(builder.registration(), coach_link, coach)
+
+    rows = await _rows(db_session, CoachProfile)
+    assert (result.trainer_id, result.already_linked) == (trainer.id, False)
+    assert [row.trainer_id for row in rows if row.is_active] == [trainer.id]
+
+
+async def test__share_link_repository__claim_use_refuses_an_exhausted_link(
+    db_session: AsyncSession, trainer: User, clock: FrozenClock
+) -> None:
+    link = await create_share_link(
+        db_session,
+        trainer,
+        kind=ShareLinkKind.COACH_UNIQUE,
+        expires_at=clock.now() + timedelta(days=1),
+        use_count=1,
+    )
+
+    async with db_session.begin():
+        claimed = await ShareLinkRepository(db_session).claim_use(link.id, now=clock.now())
+
+    assert claimed is False
+
+
+def _account(
+    email: str = _EMAIL,
+    *,
+    password: str = STRONG_PASSWORD,
+    player_profile_ids: tuple[UUID, ...] = (),
+) -> NewAccount:
+    return NewAccount(
+        email=email,
+        password=password,
+        first_name="Nina",
+        last_name="Player",
+        phone=None,
+        timezone="Europe/Minsk",
+        player_profile_ids=player_profile_ids,
+    )
+
+
+async def _redeem(
+    service: RegistrationService,
+    link: ShareLink,
+    user: User,
+    player_profile_ids: tuple[UUID, ...] = (),
+) -> Redemption:
+    return await service.redeem(
+        link.code, user_id=user.id, player_profile_ids=player_profile_ids, ctx=make_ctx()
+    )
+
+
+async def _rows[T](session: AsyncSession, model: type[T]) -> list[T]:
+    async def query(inner: AsyncSession) -> list[T]:
+        statement = select(model).execution_options(populate_existing=True)
+        return list((await inner.execute(statement)).scalars())
+
+    return await read(session, query)
+
+
+async def _use_count(session: AsyncSession, link_id: UUID) -> int:
+    async def query(inner: AsyncSession) -> int:
+        statement = select(ShareLink.use_count).where(ShareLink.id == link_id)
+        return (await inner.execute(statement)).scalar_one()
+
+    return await read(session, query)
+```
+
+**Step 2:** `uv run pytest tests/integration/test_registration_service.py -q`. Expected: FAIL (`ModuleNotFoundError: src.services.registration`).
+
+**Step 3: Repository additions**
+
+`src/repositories/share_links.py` (import `update` from `sqlalchemy`):
+
+```python
+    async def find_trainer_id(self, code: str) -> UUID | None:
+        """Unlocked: only tells redemption which trainer row to lock first."""
+        result = await self._session.execute(
+            select(ShareLink.trainer_id).where(ShareLink.code == code)
+        )
+        return result.scalar_one_or_none()
+
+    async def lock_redeemable(self, code: str, *, now: datetime) -> ShareLink | None:
+        """`FOR UPDATE`. PostgreSQL re-checks the predicate after waiting for a competing lock."""
+        result = await self._session.execute(
+            select(ShareLink)
+            .where(ShareLink.code == code, redeemable_share_link_clause(now))
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        return result.scalar_one_or_none()
+
+    async def claim_use(self, link_id: UUID, *, now: datetime) -> bool:
+        """Second guard behind the row lock: a SQL increment, never read-modify-write."""
+        result = await self._session.execute(
+            update(ShareLink)
+            .where(ShareLink.id == link_id, redeemable_share_link_clause(now))
+            .values(use_count=ShareLink.use_count + 1)
+            .returning(ShareLink.id)
+        )
+        return result.scalar_one_or_none() is not None
+```
+
+`src/repositories/players.py`:
+
+```python
+    async def flush(self) -> None:
+        """No ORM relationship ties a link to its profile, so the profile is flushed first."""
+        await self._session.flush()
+```
+
+`src/repositories/coaches.py`:
+
+```python
+    def add(self, coach: CoachProfile) -> None:
+        self._session.add(coach)
+```
+
+`src/services/share_links.py`: add the public function below (above the private helpers) and use it in `preview` instead of `_CODE_SHAPE.fullmatch(code) is None`:
+
+```python
+def is_code_shaped(code: str) -> bool:
+    """A code outside the alphabet cannot exist; a NUL byte would also fail in PostgreSQL."""
+    return _CODE_SHAPE.fullmatch(code) is not None
+```
+
+**Step 4: Service** (`src/services/registration.py`)
+
+```python
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import timedelta
+from uuid import UUID, uuid7
+
+from src.core.context import RequestContext
+from src.core.errors import DomainError, ErrorCode
+from src.core.ports import Clock, JobName, JobQueue
+from src.core.security import PasswordHasher
+from src.db.session import UnitOfWork
+from src.models.enums import (
+    LinkSource,
+    LinkStatus,
+    OneTimeTokenPurpose,
+    Role,
+    ShareLinkEventKind,
+    ShareLinkKind,
+    UserStatus,
+)
+from src.models.identity import Profile, User
+from src.models.profiles import (
+    CoachProfile,
+    PlayerProfile,
+    ShareLink,
+    ShareLinkEvent,
+    TrainerPlayerLink,
+)
+from src.repositories.coaches import CoachRepository
+from src.repositories.players import PlayerRepository
+from src.repositories.share_links import ShareLinkRepository
+from src.repositories.users import UserRepository
+from src.services.audit import AuditService
+from src.services.auth import AuthResult
+from src.services.principal_cache import PrincipalCache, invalidate_after_commit
+from src.services.sessions import SessionService
+from src.services.share_links import is_code_shaped
+from src.services.token_issuer import OneTimeTokenIssuer
+
+_AUDIT_REDEEMED = "share_link.redeemed"
+
+
+@dataclass(frozen=True)
+class NewAccount:
+    email: str
+    password: str
+    first_name: str
+    last_name: str
+    phone: str | None
+    timezone: str
+    player_profile_ids: Sequence[UUID] = ()
+
+
+@dataclass(frozen=True)
+class Redemption:
+    trainer_id: UUID
+    linked_player_profile_ids: list[UUID]  # created or reactivated by this call
+    already_linked: bool
+
+
+class RegistrationService:
+    """Share-link redemption for new and existing accounts (FR-030)."""
+
+    def __init__(
+        self,
+        *,
+        uow: UnitOfWork,
+        queue: JobQueue,
+        users: UserRepository,
+        links: ShareLinkRepository,
+        players: PlayerRepository,
+        coaches: CoachRepository,
+        sessions: SessionService,
+        hasher: PasswordHasher,
+        issuer: OneTimeTokenIssuer,
+        audit: AuditService,
+        principal_cache: PrincipalCache,
+        clock: Clock,
+        verify_ttl: timedelta,
+    ) -> None:
+        self._uow = uow
+        self._queue = queue
+        self._users = users
+        self._links = links
+        self._players = players
+        self._coaches = coaches
+        self._sessions = sessions
+        self._hasher = hasher
+        self._issuer = issuer
+        self._audit = audit
+        self._cache = principal_cache
+        self._clock = clock
+        self._verify_ttl = verify_ttl
+
+    async def register(self, code: str, account: NewAccount, ctx: RequestContext) -> AuthResult:
+        _require_code_shape(code)
+        # Policy and hashing run outside any transaction (CPU bound).
+        await self._hasher.validate_policy(
+            account.password,
+            user_inputs=[account.email, account.first_name, account.last_name],
+        )
+        password_hash = await self._hasher.hash(account.password)
+        try:
+            async with self._uow.begin():
+                return await self._create_account(code, account, password_hash, ctx)
+        except DomainError as exc:
+            if exc.code is ErrorCode.EMAIL_TAKEN:  # lost the race on uq_users_email
+                raise _account_exists() from exc
+            raise
+
+    async def redeem(
+        self,
+        code: str,
+        *,
+        user_id: UUID,
+        player_profile_ids: Sequence[UUID],
+        ctx: RequestContext,
+        act_user_id: UUID | None = None,
+    ) -> Redemption:
+        """Existing account. Idempotent: a repeat changes nothing and does not count as a use."""
+        _require_code_shape(code)
+        affected: list[UUID] = [user_id]
+        async with self._uow.begin():
+            user = await self._users.get_for_update(user_id)
+            if user is None or user.status is not UserStatus.ACTIVE:
+                raise DomainError(ErrorCode.UNAUTHENTICATED, "Authentication required.")
+            # Before the verification check: a child without a mailbox is never verified.
+            if await self._players.is_child_login(user_id):
+                raise DomainError(
+                    ErrorCode.CHILD_CANNOT_REDEEM, "Ask your parent to use this link."
+                )
+            if not user.is_email_verified:
+                raise DomainError(ErrorCode.EMAIL_NOT_VERIFIED, "Verify your email first.")
+            link = await self._lock_link(code)
+            match (user.role, link.kind):
+                case (Role.PLAYER, ShareLinkKind.PLAYER_STATIC):
+                    profiles = await self._profiles_to_link(user, player_profile_ids)
+                    linked = [p.id for p in profiles if await self._link_profile(link, p.id)]
+                    affected += [p.login_user_id for p in profiles if p.login_user_id]
+                    changed = bool(linked)
+                case (Role.COACH, ShareLinkKind.COACH_UNIQUE):
+                    if player_profile_ids:
+                        raise DomainError(
+                            ErrorCode.VALIDATION_ERROR, "Coaches cannot link player profiles."
+                        )
+                    _require_target(link, user.email)
+                    linked = []
+                    changed = await self._join_as_coach(link, user.id)
+                case _:
+                    raise DomainError(
+                        ErrorCode.WRONG_LINK_KIND, "This link is for a different account type."
+                    )
+            if changed:
+                await self._record_redemption(link, user.id, ctx, act_user_id=act_user_id)
+        if changed:
+            for affected_id in affected:
+                await invalidate_after_commit(
+                    self._cache.invalidate(affected_id), user_count=1, trainer_id=link.trainer_id
+                )
+        return Redemption(link.trainer_id, linked, not changed)
+
+    async def _create_account(
+        self, code: str, account: NewAccount, password_hash: str, ctx: RequestContext
+    ) -> AuthResult:
+        link = await self._lock_link(code)
+        coach = link.kind is ShareLinkKind.COACH_UNIQUE
+        if coach:
+            _require_target(link, account.email)  # before the lookup: no account oracle
+        if await self._users.find_by_email(account.email) is not None:
+            raise _account_exists()
+        if account.player_profile_ids:
+            raise _not_found()  # a new account owns no dependents yet
+        now = self._clock.now()
+        # Server defaults are set here too: reading an unloaded one would need implicit async IO.
+        user = User(
+            id=uuid7(),
+            email=account.email,
+            password_hash=password_hash,
+            role=Role.COACH if coach else Role.PLAYER,
+            status=UserStatus.ACTIVE,
+            is_email_verified=False,
+            must_change_password=False,
+            last_login_at=now,
+        )
+        await self._users.add(
+            user,
+            Profile(
+                user_id=user.id,
+                first_name=account.first_name,
+                last_name=account.last_name,
+                phone=account.phone,
+                timezone=account.timezone,
+            ),
+        )
+        if coach:
+            await self._join_as_coach(link, user.id)
+        else:
+            own = await self._new_own_profile(
+                user.id, f"{account.first_name} {account.last_name}"
+            )
+            await self._link_profile(link, own.id)
+        await self._record_redemption(link, user.id, ctx)
+        await self._issuer.issue(
+            user.id,
+            OneTimeTokenPurpose.EMAIL_VERIFY,
+            self._verify_ttl,
+            JobName.SEND_VERIFICATION_EMAIL,
+        )
+        self._queue.enqueue_after_commit(
+            JobName.SEND_WELCOME_EMAIL,
+            job_id=f"{JobName.SEND_WELCOME_EMAIL.value}:{user.id}",
+            user_id=str(user.id),
+        )
+        tokens = await self._sessions.issue_pair(user, trainer_id=link.trainer_id, ctx=ctx)
+        return AuthResult(user, tokens)
+
+    async def _lock_link(self, code: str) -> ShareLink:
+        """Trainer row first (TASK-002 R-02), then the link row."""
+        trainer_id = await self._links.find_trainer_id(code)
+        if trainer_id is None or not await self._users.lock_active_trainer_for_share(trainer_id):
+            raise _invalid_link()
+        link = await self._links.lock_redeemable(code, now=self._clock.now())
+        if link is None:
+            raise _invalid_link()
+        return link
+
+    async def _profiles_to_link(
+        self, user: User, player_profile_ids: Sequence[UUID]
+    ) -> list[PlayerProfile]:
+        """The own profile always: links on dependents alone give no tenant context (P2-D11)."""
+        own = await self._players.own_profile(user.id)
+        if own is None:
+            profile = await self._users.get_profile(user.id)
+            if profile is None:
+                raise _not_found()
+            own = await self._new_own_profile(
+                user.id, f"{profile.first_name} {profile.last_name}"
+            )
+        profiles = [own]
+        for player_id in dict.fromkeys(player_profile_ids):
+            dependent = await self._players.get_owned_dependent(
+                user.id, player_id, for_update=True
+            )
+            if dependent is None:
+                raise _not_found()
+            profiles.append(dependent)
+        return profiles
+
+    async def _new_own_profile(self, user_id: UUID, display_name: str) -> PlayerProfile:
+        profile = PlayerProfile(
+            id=uuid7(),
+            owner_user_id=user_id,
+            display_name=display_name[:100],  # column width; first + last can reach 201
+            is_dependent=False,
+        )
+        self._players.add(profile)
+        await self._players.flush()
+        return profile
+
+    async def _link_profile(self, share_link: ShareLink, player_id: UUID) -> bool:
+        """True when a link was created or reactivated."""
+        now = self._clock.now()
+        link = await self._players.get_link(share_link.trainer_id, player_id, for_update=True)
+        if link is None:
+            self._players.add_link(
+                TrainerPlayerLink(
+                    id=uuid7(),
+                    trainer_id=share_link.trainer_id,
+                    player_profile_id=player_id,
+                    source=LinkSource.SHARE_LINK,
+                    share_link_id=share_link.id,
+                    linked_at=now,
+                    status=LinkStatus.ACTIVE,
+                )
+            )
+            return True
+        if link.status is LinkStatus.ACTIVE:
+            return False
+        link.status = LinkStatus.ACTIVE
+        link.source = LinkSource.SHARE_LINK
+        link.share_link_id = share_link.id
+        link.linked_at = now
+        return True
+
+    async def _join_as_coach(self, link: ShareLink, user_id: UUID) -> bool:
+        """False when already this trainer's coach. No automatic move between trainers (P2-D3)."""
+        current = await self._coaches.get_active_by_user(user_id, for_update=True)
+        if current is not None:
+            if current.trainer_id == link.trainer_id:
+                return False
+            raise DomainError(
+                ErrorCode.COACH_ALREADY_ASSIGNED, "Coach is already active under a trainer."
+            )
+        self._coaches.add(CoachProfile(id=uuid7(), user_id=user_id, trainer_id=link.trainer_id))
+        return True
+
+    async def _record_redemption(
+        self,
+        link: ShareLink,
+        user_id: UUID,
+        ctx: RequestContext,
+        *,
+        act_user_id: UUID | None = None,
+    ) -> None:
+        now = self._clock.now()
+        if not await self._links.claim_use(link.id, now=now):
+            raise _invalid_link()
+        self._links.add_event(
+            ShareLinkEvent(
+                id=uuid7(),
+                share_link_id=link.id,
+                kind=ShareLinkEventKind.REGISTERED,
+                occurred_at=now,
+                ua_hash=ctx.ua_hash,
+                ip_hash=ctx.ip_hash,
+            )
+        )
+        # Events carry no user id, so the audit row is the only trace of who redeemed.
+        self._audit.record(
+            _AUDIT_REDEEMED,
+            actor_user_id=user_id,
+            act_user_id=act_user_id,
+            target_type="share_link",
+            target_id=link.id,
+            metadata={"trainer_id": str(link.trainer_id)},
+            ctx=ctx,
+        )
+
+
+def _require_code_shape(code: str) -> None:
+    if not is_code_shaped(code):
+        raise _invalid_link()
+
+
+def _require_target(link: ShareLink, email: str) -> None:
+    if (link.target_email or "").casefold() != email.casefold():
+        raise DomainError(ErrorCode.LINK_EMAIL_MISMATCH, "This invitation is for another email.")
+
+
+def _account_exists() -> DomainError:
+    return DomainError(
+        ErrorCode.ACCOUNT_EXISTS,
+        "An account with this email exists. Sign in, then open the link again.",
+        details={"action": "login_then_redeem"},
+    )
+
+
+def _invalid_link() -> DomainError:
+    return DomainError(ErrorCode.SHARE_LINK_INVALID, "This link is not valid.")
+
+
+def _not_found() -> DomainError:
+    return DomainError(ErrorCode.NOT_FOUND, "Not found.")
+```
+
+`src/services/factory.py` (import `RegistrationService`):
+
+```python
+    def registration(self) -> RegistrationService:
+        return RegistrationService(
+            uow=self._uow(),
+            queue=self._queue,
+            users=UserRepository(self._session),
+            links=ShareLinkRepository(self._session),
+            players=PlayerRepository(self._session),
+            coaches=CoachRepository(self._session),
+            sessions=self._session_service(),
+            hasher=self._deps.hasher,
+            issuer=self._issuer(),
+            audit=self._audit(),
+            principal_cache=self._cache(),
+            clock=self._deps.clock,
+            verify_ttl=timedelta(hours=self._deps.settings.email_verify_ttl_hours),
+        )
+```
+
+**Step 5:** `uv run ruff format . && uv run ruff check --fix . && uv run pytest tests/integration/test_registration_service.py tests/integration/test_share_link_service.py tests/e2e/test_share_links.py -q && uv run mypy src tests`. Expected: PASS.
+
+**Step 6: Commit**
+
+```bash
+git add src/services src/repositories tests/integration/test_registration_service.py
+git commit -m "feat(share-links): redemption for new and existing accounts (TASK-001 P2)"
+```
+
+#### Task 21.3: Route, schemas, optional principal
+
+**Files:**
+- Modify: `src/api/deps.py`, `src/api/providers.py`, `src/api/v1/auth/schemas.py`, `src/api/v1/auth/routes.py`
+- Test: `tests/e2e/test_register.py`
+
+**Step 1: Write the failing tests**
+
+```python
+from http import HTTPStatus
+
+from httpx import AsyncClient
+from pytest import fixture, mark
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.core.security import PasswordHasher
+from src.models.identity import User
+from src.models.profiles import ShareLink
+from tests.conftest import STRONG_PASSWORD
+from tests.e2e.conftest import bearer, login
+from tests.helpers import create_share_link, create_trainer, create_user
+
+pytestmark = mark.integration
+
+_URL = "/api/v1/auth/register"
+_ACCOUNT = {
+    "email": "new@example.com",
+    "password": STRONG_PASSWORD,
+    "first_name": "Nina",
+    "last_name": "Player",
+    "timezone": "Europe/Minsk",
+}
+
+
+@fixture
+async def trainer(db_session: AsyncSession, hasher: PasswordHasher) -> User:
+    return await create_trainer(db_session, hasher)
+
+
+@fixture
+async def link(db_session: AsyncSession, trainer: User) -> ShareLink:
+    return await create_share_link(db_session, trainer)
+
+
+async def test__register__anonymous_gets_201_and_a_working_token_for_the_trainer(
+    client: AsyncClient, trainer: User, link: ShareLink
+) -> None:
+    response = await client.post(_URL, params={"share_code": link.code}, json=_ACCOUNT)
+
+    body = response.json()
+    me = await client.get("/api/v1/me", headers=bearer(body["access_token"]))
+    assert response.status_code == HTTPStatus.CREATED, response.text
+    assert (body["trainer_id"], body["user"]["role"]) == (str(trainer.id), "player")
+    assert me.status_code == HTTPStatus.OK
+
+
+async def test__register__signed_in_player_gets_200_without_a_body(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    trainer: User,
+    link: ShareLink,
+) -> None:
+    await create_user(db_session, hasher, email_verified=True)
+    tokens = await login(client, "player@example.com")
+
+    response = await client.post(
+        _URL, params={"share_code": link.code}, headers=bearer(tokens["access_token"])
+    )
+
+    body = response.json()
+    assert response.status_code == HTTPStatus.OK, response.text
+    assert (body["trainer_id"], body["already_linked"]) == (str(trainer.id), False)
+    assert len(body["linked_player_profile_ids"]) == 1
+
+
+async def test__register__existing_email_is_409_with_the_next_action(
+    client: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher, link: ShareLink
+) -> None:
+    await create_user(db_session, hasher, email=_ACCOUNT["email"])
+
+    response = await client.post(_URL, params={"share_code": link.code}, json=_ACCOUNT)
+
+    body = response.json()
+    assert response.status_code == HTTPStatus.CONFLICT
+    assert (body["error_code"], body["details"]) == (
+        "ACCOUNT_EXISTS",
+        {"action": "login_then_redeem"},
+    )
+
+
+@mark.parametrize(
+    "payload",
+    [
+        None,
+        {"email": "new@example.com"},
+        {**_ACCOUNT, "role": "trainer"},
+        {**_ACCOUNT, "timezone": "Mars/Olympus"},
+        {**_ACCOUNT, "player_profile_ids": []},
+    ],
+)
+async def test__register__invalid_anonymous_body_is_422(
+    client: AsyncClient, link: ShareLink, payload: dict[str, object] | None
+) -> None:
+    response = await client.post(_URL, params={"share_code": link.code}, json=payload)
+
+    assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+    assert response.json()["error_code"] == "VALIDATION_ERROR"
+
+
+async def test__register__signed_in_caller_may_not_send_account_fields(
+    client: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher, link: ShareLink
+) -> None:
+    await create_user(db_session, hasher, email_verified=True)
+    tokens = await login(client, "player@example.com")
+
+    response = await client.post(
+        _URL,
+        params={"share_code": link.code},
+        json=_ACCOUNT,
+        headers=bearer(tokens["access_token"]),
+    )
+
+    assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+
+
+@mark.parametrize("authorization", ["Bearer not-a-token", "Basic abc", ""])
+async def test__register__bad_credentials_never_fall_back_to_anonymous(
+    client: AsyncClient, link: ShareLink, authorization: str
+) -> None:
+    response = await client.post(
+        _URL,
+        params={"share_code": link.code},
+        json=_ACCOUNT,
+        headers={"Authorization": authorization},
+    )
+
+    assert response.status_code == HTTPStatus.UNAUTHORIZED
+
+
+@mark.parametrize(
+    ("params", "status", "error_code"),
+    [
+        ({}, HTTPStatus.UNPROCESSABLE_ENTITY, "VALIDATION_ERROR"),
+        ({"share_code": "a" * 40}, HTTPStatus.NOT_FOUND, "SHARE_LINK_INVALID"),
+        (
+            {"camp_submission_id": "00000000-0000-0000-0000-000000000001"},
+            HTTPStatus.BAD_GATEWAY,
+            "NOT_AVAILABLE",
+        ),
+    ],
+)
+async def test__register__query_rules(
+    client: AsyncClient, params: dict[str, str], status: HTTPStatus, error_code: str
+) -> None:
+    response = await client.post(_URL, params=params, json=_ACCOUNT)
+
+    assert (response.status_code, response.json()["error_code"]) == (status, error_code)
+```
+
+**Step 2:** `uv run pytest tests/e2e/test_register.py -q`. Expected: FAIL (404/405 on the route).
+
+**Step 3: Implement**
+
+`src/api/deps.py`, after `get_gated_principal`:
+
+```python
+async def get_optional_principal(
+    request: Request,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
+    state: StateDep,
+    session: SessionDep,
+) -> Principal | None:
+    """None only without an Authorization header: a bad one is 401, never anonymous."""
+    if "authorization" not in request.headers:
+        return None
+    return await get_gated_principal(await get_principal(credentials, state, session))
+```
+
+`src/api/providers.py`:
+
+```python
+async def get_registration_service(builder: BuilderDep) -> RegistrationService:
+    return builder.registration()
+```
+
+`src/api/v1/auth/schemas.py` (extend imports: `field_validator`; `Timezone`, `known_timezone` from common; `ErrorCode`, `DomainError`, `ErrorDetailData` from `src.core.errors`; `NewAccount`, `Redemption` from the service):
+
+```python
+_REQUIRED_FOR_NEW_ACCOUNT = ("email", "password", "first_name", "last_name", "timezone")
+
+
+class RegisterRequest(StrictRequest):
+    """One model for both callers; which fields are required depends on authentication."""
+
+    email: EmailStr | None = None
+    password: Password | None = None
+    first_name: str | None = Field(default=None, min_length=1, max_length=100)
+    last_name: str | None = Field(default=None, min_length=1, max_length=100)
+    phone: str | None = Field(default=None, max_length=32)
+    timezone: Timezone | None = None
+    player_profile_ids: list[UUID] | None = Field(default=None, min_length=1, max_length=20)
+
+    @field_validator("timezone")
+    @classmethod
+    def _check_timezone(cls, zone: str | None) -> str | None:
+        return None if zone is None else known_timezone(zone)
+
+
+class RegistrationResult(BaseModel):
+    trainer_id: UUID
+    linked_player_profile_ids: list[UUID]
+    already_linked: bool
+
+
+def to_new_account(body: RegisterRequest | None) -> NewAccount:
+    request = body or RegisterRequest()
+    if (
+        request.email is None
+        or request.password is None
+        or request.first_name is None
+        or request.last_name is None
+        or request.timezone is None
+    ):
+        missing = [
+            ErrorDetailData(name, "Field required", "missing")
+            for name in _REQUIRED_FOR_NEW_ACCOUNT
+            if getattr(request, name) is None
+        ]
+        raise DomainError(ErrorCode.VALIDATION_ERROR, "Request validation failed.", details=missing)
+    return NewAccount(
+        email=str(request.email),
+        password=request.password,
+        first_name=request.first_name,
+        last_name=request.last_name,
+        phone=request.phone,
+        timezone=request.timezone,
+        player_profile_ids=tuple(request.player_profile_ids or ()),
+    )
+
+
+def redeemable_profile_ids(body: RegisterRequest | None) -> list[UUID]:
+    """A signed-in caller sends no account fields: ignoring a password silently would mislead."""
+    if body is None:
+        return []
+    if body.model_fields_set - {"player_profile_ids"}:
+        raise DomainError(
+            ErrorCode.VALIDATION_ERROR, "Only player_profile_ids is allowed when signed in."
+        )
+    return body.player_profile_ids or []
+
+
+def to_registration_result(redemption: Redemption) -> RegistrationResult:
+    return RegistrationResult(
+        trainer_id=redemption.trainer_id,
+        linked_player_profile_ids=redemption.linked_player_profile_ids,
+        already_linked=redemption.already_linked,
+    )
+```
+
+`src/api/v1/auth/routes.py` (import `UUID`, `get_optional_principal`, `get_registration_service`, `RegistrationService` and the new schema names):
+
+```python
+@router.post(
+    "/register",
+    status_code=HTTPStatus.CREATED,
+    response_model=AuthResponse | RegistrationResult,
+    summary="Register or redeem a share link",
+    operation_id="auth_register",
+    description="Anonymous: creates an account (201). Signed in: adds the missing link (200).",
+    dependencies=[Depends(register_rate_limit)],
+    responses={
+        HTTPStatus.OK.value: {"model": RegistrationResult},
+        **error_responses(
+            ErrorCode.UNAUTHENTICATED,
+            ErrorCode.PASSWORD_CHANGE_REQUIRED,
+            ErrorCode.CHILD_CANNOT_REDEEM,
+            ErrorCode.EMAIL_NOT_VERIFIED,
+            ErrorCode.LINK_EMAIL_MISMATCH,
+            ErrorCode.NOT_FOUND,
+            ErrorCode.SHARE_LINK_INVALID,
+            ErrorCode.ACCOUNT_EXISTS,
+            ErrorCode.WRONG_LINK_KIND,
+            ErrorCode.COACH_ALREADY_ASSIGNED,
+            ErrorCode.VALIDATION_ERROR,
+            ErrorCode.WEAK_PASSWORD,
+            ErrorCode.RATE_LIMITED,
+            ErrorCode.NOT_AVAILABLE,
+        ),
+    },
+)
+async def register(
+    response: Response,
+    ctx: RequestContextDep,
+    service: Annotated[RegistrationService, Depends(get_registration_service)],
+    principal: Annotated[Principal | None, Depends(get_optional_principal)],
+    body: RegisterRequest | None = None,
+    share_code: str | None = None,
+    camp_submission_id: UUID | None = None,
+) -> AuthResponse | RegistrationResult:
+    if camp_submission_id is not None:
+        raise DomainError(ErrorCode.NOT_AVAILABLE, "Camp registration is not available yet.")
+    if share_code is None:
+        raise DomainError(ErrorCode.VALIDATION_ERROR, "share_code is required.")
+    if principal is None:
+        result = await service.register(share_code, to_new_account(body), ctx)
+        return to_auth_response(result.user, result.tokens)
+    redemption = await service.redeem(
+        share_code,
+        user_id=principal.user_id,
+        player_profile_ids=redeemable_profile_ids(body),
+        ctx=ctx,
+        act_user_id=principal.act,
+    )
+    response.status_code = HTTPStatus.OK
+    return to_registration_result(redemption)
+```
+
+**Step 4:** `uv run ruff format . && uv run ruff check --fix . && uv run pytest -q && uv run mypy src tests`. Expected: PASS.
+
+**Step 5: Commit**
+
+```bash
+git add src/api tests/e2e/test_register.py
+git commit -m "feat(auth): POST /auth/register with share-link redemption (TASK-001 P2)"
 ```
 
 ---
 
 ### Task 22: Concurrency tests for redemption
 
-These tests need REAL commits (savepoint fixtures cannot interleave transactions), one session per task, and the `clean_committed_data` fixture that truncates after each test. Mark them `@mark.concurrency` and keep them in `tests/integration/test_share_link_concurrency.py`.
+**Files:**
+- Create: `tests/integration/test_registration_races.py`
+
+These use real commits (savepoint sessions cannot interleave), one `AsyncSession` and one job queue per caller (`discard()` on a shared queue would drop another caller's jobs), and `clean_committed_data`.
 
 **Step 1: Write the tests**
 
 ```python
-from asyncio import gather
+"""Share-link redemption under contention, on real committed transactions."""
 
-async def test__concurrency__single_use_coach_link_is_redeemed_exactly_once(...):
-    # 20 tasks, each with its own AsyncSession from the shared sessionmaker, its own builder,
-    # a unique ctx.ip (so the per-IP limiter never interferes) and a distinct email.
-    results = await gather(*(_try_register(i) for i in range(20)), return_exceptions=True)
-    successes = [r for r in results if not isinstance(r, Exception)]
-    failures = [r for r in results if isinstance(r, DomainError)]
-    assert len(successes) == 1
-    assert {f.code for f in failures} == {ErrorCode.INVALID_SHARE_LINK}
-    assert link.use_count == 1                       # re-read in a fresh session
-    assert coach_rows == 1                           # exactly one coach_profiles row
+from asyncio import Semaphore, create_task, gather, sleep, wait_for
+from collections import Counter
+from datetime import timedelta
+from uuid import UUID
 
-async def test__concurrency__static_player_link_handles_200_parallel_signups_without_lost_writes(...):
-    # 200 signups with distinct emails through one player_static token.
-    assert user_count == 200 and link_count == 200 and link.use_count == 200
+from pytest import mark
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+
+from src.core.errors import DomainError, ErrorCode
+from src.core.security import PasswordHasher
+from src.models.enums import ShareLinkKind, UserStatus
+from src.models.identity import User
+from src.models.profiles import CoachProfile, ShareLink, TrainerPlayerLink
+from src.repositories.users import UserRepository
+from src.services.factory import ServiceBuilder, ServiceDeps
+from src.services.registration import NewAccount
+from tests.conftest import START, STRONG_PASSWORD
+from tests.fakes.queue import InMemoryJobQueue
+from tests.helpers import create_share_link, create_trainer, create_user, make_ctx
+
+pytestmark = mark.integration
+
+# Below the pool limit (5 + 10 overflow): the pool must not be the thing under test.
+_PARALLEL = 10
+_EMAIL = "invitee@example.com"
+_BLOCKED_SECONDS = 0.3
+_TIMEOUT_SECONDS = 5
+
+
+async def test__registration_race__single_use_coach_link_has_one_winner(
+    migrated_engine: AsyncEngine,
+    clean_committed_data: None,
+    hasher: PasswordHasher,
+    service_deps: ServiceDeps,
+) -> None:
+    _, link = await _committed_link(migrated_engine, hasher, ShareLinkKind.COACH_UNIQUE)
+
+    outcomes = await _register_all(migrated_engine, service_deps, link.code, [_EMAIL] * 20)
+
+    assert Counter(outcomes) == {None: 1, ErrorCode.SHARE_LINK_INVALID: 19}
+    assert await _count(migrated_engine, CoachProfile) == 1
+    assert await _use_count(migrated_engine, link.id) == 1
+
+
+async def test__registration_race__static_link_loses_no_writes_over_200_signups(
+    migrated_engine: AsyncEngine,
+    clean_committed_data: None,
+    hasher: PasswordHasher,
+    service_deps: ServiceDeps,
+) -> None:
+    _, link = await _committed_link(migrated_engine, hasher, ShareLinkKind.PLAYER_STATIC)
+    emails = [f"player{number}@example.com" for number in range(200)]
+
+    outcomes = await _register_all(migrated_engine, service_deps, link.code, emails)
+
+    assert Counter(outcomes) == {None: 200}
+    assert await _count(migrated_engine, TrainerPlayerLink) == 200
+    assert await _use_count(migrated_engine, link.id) == 200
+
+
+async def test__registration_race__same_email_yields_one_account(
+    migrated_engine: AsyncEngine,
+    clean_committed_data: None,
+    hasher: PasswordHasher,
+    service_deps: ServiceDeps,
+) -> None:
+    _, link = await _committed_link(migrated_engine, hasher, ShareLinkKind.PLAYER_STATIC)
+
+    outcomes = await _register_all(migrated_engine, service_deps, link.code, [_EMAIL] * 10)
+
+    assert Counter(outcomes) == {None: 1, ErrorCode.ACCOUNT_EXISTS: 9}
+
+
+async def test__registration_race__repeated_redeem_by_one_player_counts_once(
+    migrated_engine: AsyncEngine,
+    clean_committed_data: None,
+    hasher: PasswordHasher,
+    service_deps: ServiceDeps,
+) -> None:
+    _, link = await _committed_link(migrated_engine, hasher, ShareLinkKind.PLAYER_STATIC)
+    async with AsyncSession(migrated_engine, expire_on_commit=False) as session:
+        player = await create_user(session, hasher, email_verified=True)
+
+    async def redeem() -> bool:
+        async with AsyncSession(migrated_engine, expire_on_commit=False) as session:
+            builder = ServiceBuilder(session=session, queue=InMemoryJobQueue(), deps=service_deps)
+            result = await builder.registration().redeem(
+                link.code, user_id=player.id, player_profile_ids=[], ctx=make_ctx()
+            )
+        return result.already_linked
+
+    outcomes = await gather(*(redeem() for _ in range(_PARALLEL)))
+
+    assert Counter(outcomes) == {False: 1, True: _PARALLEL - 1}
+    assert await _use_count(migrated_engine, link.id) == 1
+
+
+@mark.parametrize("target", ["trainer", "link"])
+async def test__registration_race__waits_for_a_competing_deactivation_and_fails(
+    migrated_engine: AsyncEngine,
+    clean_committed_data: None,
+    hasher: PasswordHasher,
+    service_deps: ServiceDeps,
+    target: str,
+) -> None:
+    trainer, link = await _committed_link(migrated_engine, hasher, ShareLinkKind.PLAYER_STATIC)
+    async with AsyncSession(migrated_engine, expire_on_commit=False) as holder:
+        async with holder.begin():
+            if target == "trainer":
+                locked = await UserRepository(holder).get_for_update(trainer.id)
+                assert locked is not None
+                locked.status = UserStatus.INACTIVE
+            else:
+                row = await holder.get(ShareLink, link.id)
+                assert row is not None
+                row.is_active = False
+            await holder.flush()
+            register = create_task(_register(migrated_engine, service_deps, link.code, _EMAIL))
+            await sleep(_BLOCKED_SECONDS)
+            assert not register.done()
+        outcome = await wait_for(register, _TIMEOUT_SECONDS)
+
+    assert outcome is ErrorCode.SHARE_LINK_INVALID
+
+
+async def _committed_link(
+    engine: AsyncEngine, hasher: PasswordHasher, kind: ShareLinkKind
+) -> tuple[User, ShareLink]:
+    coach = kind is ShareLinkKind.COACH_UNIQUE
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        trainer = await create_trainer(session, hasher)
+        link = await create_share_link(
+            session,
+            trainer,
+            kind=kind,
+            target_email=_EMAIL if coach else None,
+            expires_at=START + timedelta(days=7) if coach else None,
+        )
+    return trainer, link
+
+
+async def _register(
+    engine: AsyncEngine, deps: ServiceDeps, code: str, email: str
+) -> ErrorCode | None:
+    account = NewAccount(
+        email=email,
+        password=STRONG_PASSWORD,
+        first_name="Nina",
+        last_name="Player",
+        phone=None,
+        timezone="UTC",
+    )
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        builder = ServiceBuilder(session=session, queue=InMemoryJobQueue(), deps=deps)
+        try:
+            await builder.registration().register(code, account, make_ctx())
+        except DomainError as exc:
+            return exc.code
+    return None
+
+
+async def _register_all(
+    engine: AsyncEngine, deps: ServiceDeps, code: str, emails: list[str]
+) -> list[ErrorCode | None]:
+    gate = Semaphore(_PARALLEL)
+
+    async def limited(email: str) -> ErrorCode | None:
+        async with gate:
+            return await _register(engine, deps, code, email)
+
+    return await gather(*(limited(email) for email in emails))
+
+
+async def _count(engine: AsyncEngine, model: type[CoachProfile | TrainerPlayerLink]) -> int:
+    async with AsyncSession(engine) as session:
+        return (await session.execute(select(func.count()).select_from(model))).scalar_one()
+
+
+async def _use_count(engine: AsyncEngine, link_id: UUID) -> int:
+    async with AsyncSession(engine) as session:
+        statement = select(ShareLink.use_count).where(ShareLink.id == link_id)
+        return (await session.execute(statement)).scalar_one()
 ```
 
-Also `test__concurrency__same_email_registered_twice_in_parallel_yields_one_account`: 10 parallel registrations with the same email give exactly one success and nine `ACCOUNT_EXISTS`.
+**Step 2:** `uv run pytest tests/integration/test_registration_races.py -q`. Expected: PASS, with no new production code.
 
-For 200 parallel tasks use `asyncio.Semaphore(20)` so the pool (default size 5 + overflow 10) is not the thing under test; document that in a comment.
+**Step 3: Prove the tests bite.** Temporarily remove `.with_for_update()` from `ShareLinkRepository.lock_redeemable` and run again. Expected: `test__registration_race__single_use_coach_link_has_one_winner` FAILS (the losers get `ACCOUNT_EXISTS` instead of `SHARE_LINK_INVALID`). The deactivation tests keep passing because `claim_use` re-checks the predicate. Restore the line; `git diff src` must be empty.
 
-**Step 2:** Run `uv run pytest tests/integration/test_share_link_concurrency.py -q`. If the first test sees more than one success, the row lock or `claim_use` is missing from Task 21: fix there, not here.
-
-**Step 3/4:** No new production code expected. If the 200-way test shows `use_count < 200`, the increment is a read-modify-write: it must stay the SQL expression in `claim_use`.
-
-**Step 5: Commit**
+**Step 4: Commit**
 
 ```bash
-git add -A
+uv run ruff format . && uv run ruff check --fix . && uv run mypy src tests
+git add tests/integration/test_registration_races.py
 git commit -m "test(share-links): concurrency coverage for redemption (TASK-001 P2)"
 ```
 
@@ -5842,7 +7325,7 @@ git commit -m "test(security): tenant isolation, permission matrix and route-gua
 ### Task 26: Spec and documentation updates, final verification
 
 **Files:**
-- Modify: `specs/architect-architecture.md` (P2 data model, tenancy rules, switch-context sequence, ports), `specs/api-designer-spec.md` (corrections: `birth_date`/`gender` nullable, `Idempotency-Key` deferred, `UserBrief.email` is a plain string, `POST /auth/register` dual response, `WRONG_LINK_KIND`, `CHILD_CANNOT_REDEEM`, `ACCOUNT_EXISTS`), `specs/MANIFEST.md` (key decisions P2-D1..D12), `README.md` (run notes: `APP_PUBLIC_BASE_URL`, object storage not configured)
+- Modify: `specs/architect-architecture.md` (P2 data model, tenancy rules, switch-context sequence, ports), `specs/api-designer-spec.md` (corrections: `birth_date`/`gender` nullable, `Idempotency-Key` deferred, `UserBrief.email` is a plain string, `POST /auth/register` dual response and optional-field request model (P2-D13..D19), `share_link.redeemed` audit, `WRONG_LINK_KIND`, `CHILD_CANNOT_REDEEM`, `ACCOUNT_EXISTS`), `specs/MANIFEST.md` (key decisions P2-D1..D12), `README.md` (run notes: `APP_PUBLIC_BASE_URL`, object storage not configured)
 - Do NOT create new unprefixed `.md` files (AGENTS.md naming rule). Do not duplicate content: reference the plan's decision table by ID.
 
 **Step 1:** `grep -n "P2-D" specs/*.md` must be empty before and non-empty after, so the diff is reviewable.
@@ -5871,12 +7354,14 @@ git commit -m "docs(specs): record P2 tenancy, profile graph and API corrections
 | Risk | Mitigation |
 |---|---|
 | Switch-context replay can hand back a stale tenant | Task 6 reads the tenant from the successor row and re-guards it; Task 7 refuses a replay for a different tenant |
-| Single-use coach link redeemed twice under load | Row lock plus conditional `UPDATE ... RETURNING` (Task 19/21), proven by the 20-way test (Task 22) |
+| Single-use coach link redeemed twice under load | Row lock plus conditional `UPDATE ... RETURNING` (Task 21.2), proven by the 20-way test (Task 22) |
+| `share_code` is a query parameter, so access logs record it | Coach codes are also bound to `target_email` and single use; check proxy and uvicorn log retention before production |
+| `ACCOUNT_EXISTS` reveals that an email is registered to anyone holding a valid static code | Spec behaviour; bounded only by the per-IP limit (open item 6) |
 | Constraint name drift breaks error translation | `tests/unit/test_db_errors.py` plus the constraint tests in Task 3 use the real names; a rename fails both |
 | `EmailStr` rejects the synthetic child address in responses | `UserBrief.email` becomes `str` (Task 16); the e2e test covers `/me` for a child |
 | Object storage choice unmade | Port plus stub (D5); avatar endpoints return 502 until configured |
 | Principal cache stale after link/coach changes | Every mutating service invalidates the affected user (grep `invalidate(` in Tasks 13, 15, 20, 21) |
-| Raising inside `uow.begin()` rolls back audit/event rows | Services return the `DomainError` out of the block and raise after commit where the side effect must persist (Tasks 7, 21) |
+| Raising inside `uow.begin()` rolls back audit/event rows | Services return the `DomainError` out of the block and raise after commit where the side effect must persist (Task 7) |
 
 ## Open items for the user
 
@@ -5885,3 +7370,5 @@ git commit -m "docs(specs): record P2 tenancy, profile graph and API corrections
 3. P2-D4: `Idempotency-Key` deferred to P4: confirm.
 4. P2-D8: parent notification when a child tries to redeem is deferred to P4: confirm.
 5. P2-D10: `trainer_profiles` carries only `business_name`, `slug`, `logo_key`: confirm that no further trainer profile fields are needed in the UI.
+6. P2-D18: resolved 2026-12-23, stricter class of 10/min per IP.
+7. P2-D14: accepted 2026-12-23, single optional-field request model.

@@ -495,3 +495,33 @@
 - Public and own-profile responses validate stored certifications with the strict request model, so a malformed stored row would cause a 500 (not re-probed here).
 - OpenAPI error lists are incomplete.
 - Plan Task 20 and `specs/api-designer-spec.md` are out of step with the code.
+
+---
+
+## Verification Report: Task 21 `POST /auth/register`
+
+**Tier:** Standard
+**Date:** 2026-12-23
+**Branch:** feature/epic-01-p2-part7 (uncommitted on `a540fe4`)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | WARN | Before this report: 16 modified and 4 untracked files; the commit is still to be made |
+| 2 | File naming | PASS | `tasks/TASK-001` and `specs/` files are skill-prefixed (README/MANIFEST exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run pytest`: 612 passed, 1 warning |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 199 files already formatted |
+| 7 | Types | PASS | `mypy .`: no issues in 195 source files |
+| 8 | Coverage | PASS | Total 99%; `services/registration.py` 98%, auth `routes.py` 100%; `jobs/worker.py` is omitted by config |
+| 9 | OWASP review | PASS | Manual, of the `src` diff: bad bearer token is never treated as anonymous, 10/min per IP limit, one 404 for unusable codes, parameterised queries, job payload carries a user id only. Not exhaustive |
+| 10 | GOLDEN-PRINCIPLES | N/A | Not reviewed separately in this run; see the Task 21 code review |
+
+**Mutation check** (scratch copy, full suite per change): the tests now fail when any of these is removed: coach email match in `redeem`, password-change gate, `ACTIVE` check, `act_user_id` (service and route), cache invalidation (all, and child login), welcome job registration.
+
+**Result:** PASS (0 blocking issues)
+
+### Open, non-blocking
+- Four items of the review's Major finding still have no test (suite stays at 612 passed when each is broken): email target checked before account lookup, coach sending `player_profile_ids`, 100-character name cut, `last_login_at`.
+- Code review Minor findings were not re-probed here: trainer/trainer deadlock, hash before unknown-code 404, coach `redeem` retry returns 404, OpenAPI 201 union, incomplete spec status list.
+- Full-tier checks (CI, PR description) were not run.

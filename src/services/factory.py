@@ -34,6 +34,7 @@ from src.services.impersonation import ImpersonationService
 from src.services.players import PlayerService
 from src.services.principal_cache import PrincipalCache
 from src.services.profile import ProfileService
+from src.services.registration import RegistrationService
 from src.services.sessions import SessionService
 from src.services.share_links import ShareLinkService
 from src.services.tenancy import TenantContextService
@@ -143,6 +144,23 @@ class ServiceBuilder:
             users=UserRepository(self._session),
             storage=self._deps.storage,
             clock=self._deps.clock,
+        )
+
+    def registration(self) -> RegistrationService:
+        return RegistrationService(
+            uow=self._uow(),
+            queue=self._queue,
+            users=UserRepository(self._session),
+            links=ShareLinkRepository(self._session),
+            players=PlayerRepository(self._session),
+            coaches=CoachRepository(self._session),
+            sessions=self._session_service(),
+            hasher=self._deps.hasher,
+            issuer=self._issuer(),
+            audit=self._audit(),
+            principal_cache=self._cache(),
+            clock=self._deps.clock,
+            verify_ttl=timedelta(hours=self._deps.settings.email_verify_ttl_hours),
         )
 
     def trainer_players(self) -> TrainerPlayersService:

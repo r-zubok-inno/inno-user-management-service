@@ -8,8 +8,9 @@ from structlog import get_logger
 from src.core.config import Settings
 from src.core.ports import Clock, EmailDeliveryError, EmailSender, EmailTemplate
 from src.core.security import decrypt_delivery
+from src.core.synthetic_email import is_synthetic_email
 from src.db.session import SessionFactory
-from src.models.enums import OneTimeTokenPurpose
+from src.models.enums import OneTimeTokenPurpose, UserStatus
 from src.repositories.audit import AuditRepository
 from src.repositories.erasure import ErasureRepository
 from src.repositories.impersonation import ImpersonationRepository
@@ -53,6 +54,25 @@ async def send_trainer_invite(ctx: Mapping[str, Any], *, ott_id: str) -> None:
         EmailTemplate.TRAINER_INVITE,
         "trainer-setup",
     )
+
+
+async def send_welcome_email(ctx: Mapping[str, Any], *, user_id: str) -> None:
+    """Carries no secret, so the job takes the user id and reads the address at send time."""
+    settings: Settings = ctx["settings"]
+    sender: EmailSender = ctx["email_sender"]
+    session_factory: SessionFactory = ctx["session_factory"]
+    async with session_factory() as session, session.begin():
+        user = await UserRepository(session).get_by_id(UUID(user_id))
+        recipient = user.email if user and user.status is UserStatus.ACTIVE else None
+    if recipient is None or is_synthetic_email(recipient):
+        _logger.info("job.skipped", user_id=user_id)
+        return
+    try:
+        await sender.send(
+            to=recipient, template=EmailTemplate.WELCOME, link=settings.frontend_base_url
+        )
+    except EmailDeliveryError as exc:
+        _retry_or_give_up(ctx, exc, user_id=user_id)
 
 
 async def expire_impersonation_sessions(ctx: Mapping[str, Any]) -> None:
@@ -130,15 +150,15 @@ async def _send(
     try:
         await sender.send(to=recipient, template=template, link=link)
     except EmailDeliveryError as exc:
-        _retry_or_give_up(ctx, ott_id, exc)
+        _retry_or_give_up(ctx, exc, ott_id=ott_id)
         return
     await _forget_token(session_factory, token_id)
 
 
-def _retry_or_give_up(ctx: Mapping[str, Any], ott_id: str, exc: EmailDeliveryError) -> None:
+def _retry_or_give_up(ctx: Mapping[str, Any], exc: EmailDeliveryError, **log_fields: str) -> None:
     attempt = int(ctx.get("job_try", 1))
     if attempt >= _MAX_TRIES:
-        _logger.error("job.dead_letter", ott_id=ott_id, attempts=attempt)
+        _logger.error("job.dead_letter", attempts=attempt, **log_fields)
         return
     raise Retry(defer=_BACKOFF_BASE_SECONDS**attempt) from exc
 
