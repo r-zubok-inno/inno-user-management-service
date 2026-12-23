@@ -87,7 +87,10 @@ class ErasureService:
                 # so erasing the login alone would report success and keep the child's data.
                 raise DomainError(
                     ErrorCode.CHILD_LOGIN_ERASURE_UNSUPPORTED,
-                    "A child login cannot be erased on its own.",
+                    (
+                        "Erasing a child login on its own is not supported yet; "
+                        "nothing was changed. Refer the request to the Data Protection Officer."
+                    ),
                     details={"parent_user_id": str(parent_id)},
                 )
             if target.role is Role.TRAINER:

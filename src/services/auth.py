@@ -82,25 +82,30 @@ class AuthService:
         await self._limiter.hit(LOGIN_PER_IDENTIFIER, identifier)
         async with self._uow.begin():
             user = await self._users.find_by_login(identifier)
+        # Copied now: the locked re-read below refreshes this same ORM object in place.
+        verified_hash = user.password_hash if user else None
         password_ok = await self._verify_or_dummy(user, password)  # outside any transaction
         if user is None or not password_ok or user.status is not UserStatus.ACTIVE:
             await self._record_login_failure(user, password_ok, ctx)
             raise DomainError(ErrorCode.INVALID_CREDENTIALS, "Invalid credentials.")
         async with self._uow.begin():
-            # Deactivation or erasure may have committed while the password was being verified.
+            # Status or password may have changed while the password was being verified.
             locked = await self._users.get_for_update(user.id)
             if locked is not None and locked.status is UserStatus.ACTIVE:
-                locked.last_login_at = self._clock.now()
-                trainer_id = await self._tenancy.default_trainer_id(locked)
-                tokens = await self._sessions.issue_pair(locked, trainer_id=trainer_id, ctx=ctx)
-                self._audit.record(
-                    "auth.login_succeeded",
-                    actor_user_id=locked.id,
-                    target_type="user",
-                    target_id=locked.id,
-                    ctx=ctx,
-                )
-                return AuthResult(locked, tokens)
+                if locked.password_hash == verified_hash:
+                    locked.last_login_at = self._clock.now()
+                    trainer_id = await self._tenancy.default_trainer_id(locked)
+                    tokens = await self._sessions.issue_pair(locked, trainer_id=trainer_id, ctx=ctx)
+                    self._audit.record(
+                        "auth.login_succeeded",
+                        actor_user_id=locked.id,
+                        target_type="user",
+                        target_id=locked.id,
+                        ctx=ctx,
+                    )
+                    return AuthResult(locked, tokens)
+                # Only an active account: erasure replaces the hash too, and is not a wrong guess.
+                password_ok = False
         await self._record_login_failure(user, password_ok, ctx)
         raise DomainError(ErrorCode.INVALID_CREDENTIALS, "Invalid credentials.")
 
@@ -234,7 +239,8 @@ class AuthService:
         await self._limiter.check(LOGIN_PER_USER, str(user_id))
         async with self._uow.begin():
             user = await self._users.get_by_id(user_id)
-        if user is None or not await self._hasher.verify(user.password_hash, current_password):
+        verified_hash = user.password_hash if user else ""
+        if user is None or not await self._hasher.verify(verified_hash, current_password):
             await self._limiter.hit(LOGIN_PER_USER, str(user_id))  # only wrong guesses count: 5/min
             raise DomainError(ErrorCode.INVALID_CREDENTIALS, "Invalid credentials.")
         await self._hasher.validate_policy(new_password, user_inputs=[user.email])
@@ -243,6 +249,8 @@ class AuthService:
             locked = await self._users.get_for_update(user_id)
             if locked is None or locked.status is not UserStatus.ACTIVE:
                 raise DomainError(ErrorCode.UNAUTHENTICATED, "Authentication required.")
+            if locked.password_hash != verified_hash:  # replaced while the new one was hashed
+                raise DomainError(ErrorCode.INVALID_CREDENTIALS, "Invalid credentials.")
             locked.password_hash = new_hash
             locked.must_change_password = False
             await self._refresh_tokens.revoke_user_families(

@@ -35,3 +35,74 @@
 
 CI (no `.github/` directory), behaviour against a real Redis, `EXPLAIN` for the directory search (NFR-003), mutation checks
 for the M5 and n2 tests.
+
+## Update after commit `6a17b00`: R1-R3, R5 (2026-12-23)
+
+The report above describes the state before the commit; check 1 was resolved by it. These results include the uncommitted R1-R3 changes.
+
+| Check | Status | Details |
+|---|--------|---------|
+| Tests (`uv run pytest --cov`) | PASS | 357 passed, 1 warning; 98% total coverage |
+| Lint, format, types | PASS | `ruff check`, `ruff format --check`, `mypy .` (153 source files) |
+| Uncommitted changes | Open | R1-R3 and R5 are not committed |
+
+The three new tests failed before the fix. M5 stays open for the DPO.
+
+## Verification after the S1 assertion and S3 move (2026-12-23)
+
+**Tier:** Standard. **Branch:** `feature/task-003-p3-admin` (HEAD `0aa4671` plus uncommitted changes; 18 ahead, 0 behind `origin/development`).
+This section supersedes the figures above. Every gate below was run in this verification.
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL | 7 modified files: 3 source, 2 test, 2 task documents (the edit of this report included) |
+| 2 | File naming | PASS | All files in `tasks/` and `specs/` follow the convention |
+| 3 | Context Summary | PASS | Given in chat |
+| 4 | Tests (`uv run pytest --cov`) | PASS | 356 passed, 1 xfailed (strict, S1 erase case), 1 warning (18.23 s) |
+| 5 | Lint (`ruff check .`) | PASS | All checks passed |
+| 6 | Format (`ruff format --check .`) | PASS | 157 files already formatted |
+| 7 | Types (`mypy .`) | PASS | No issues in 153 source files |
+| 8 | Coverage | PASS | 98% total; `services/auth.py` 98%, `services/erasure.py` 95% |
+| 9 | OWASP Top 10 (manual) | PASS with known gap | Uncommitted source diff read; S1 is an audit accuracy gap (A09), no access or token impact |
+| 10 | Reviewed against GOLDEN-PRINCIPLES.md | PASS | R1-R3 reviewed in `code-reviewer-findings.md`; the S1 and S3 test changes self-reviewed only (this run) |
+
+**Result:** FAIL only on check 1. All code gates are green.
+
+### Open items
+
+- **S1:** a login racing an erasure is audited as `bad_password`; `audit_log` is append-only, so rows written this way stay wrong.
+- **M5:** child login erasure returns an interim 409; the DPO decision is open.
+- `code-reviewer-findings.md` still lists S1 and S3 as open with no note of this work: S3 is done (the test is in
+  `tests/e2e/test_admin_erasure.py`), S1 now has an assertion but no source fix.
+
+Not verified: CI (none configured), behaviour against a real Redis.
+
+## Verification after the S1 source fix (2026-12-23)
+
+**Tier:** Standard (pre-commit). **Branch:** `feature/task-003-p3-admin` (HEAD `0aa4671` plus uncommitted changes; 18 ahead, 0 behind `origin/development`).
+This section supersedes the statuses and figures above. Every gate below was run in this verification.
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL (expected before commit) | 7 modified files: 3 source, 2 test, 2 task documents |
+| 2 | File naming | PASS | All files in `tasks/` and `specs/` follow the convention |
+| 3 | Context Summary | PASS | Given in chat |
+| 4 | Tests (`uv run pytest --cov`) | PASS | 357 passed, 0 xfailed, 1 warning (17.86 s); no `xfail` marker left in `tests/` |
+| 5 | Lint (`ruff check .`) | PASS | All checks passed |
+| 6 | Format (`ruff format --check .`) | PASS | 157 files already formatted |
+| 7 | Types (`mypy .`) | PASS | No issues in 153 source files |
+| 8 | Coverage | PASS | 98% total; `services/auth.py` 98%, `services/erasure.py` 95% |
+| 9 | OWASP Top 10 (manual) | PASS | Uncommitted source diff read; the S1 audit accuracy gap is closed |
+| 10 | Reviewed against GOLDEN-PRINCIPLES.md | PASS | R1-R3 reviewed in `code-reviewer-findings.md`; the S1 source fix self-reviewed only (this run) |
+
+**Result:** FAIL only on check 1, which the commit resolves. All code gates are green.
+
+### Open items
+
+- **S1:** fixed. A hash mismatch counts as `bad_password` only on an active account; the race test asserts `inactive_account`
+  for both deactivation and erasure.
+- **M5:** child login erasure returns an interim 409; the DPO decision is open.
+- **S2:** the R4 text is missing from `code-reviewer-findings.md`.
+- n3-n5 and m1-m9 stay open as recorded in `code-reviewer-findings.md`.
+
+Not verified: CI (none configured), behaviour against a real Redis, mutation check of the S1 fix.

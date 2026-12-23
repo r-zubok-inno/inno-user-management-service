@@ -1,15 +1,16 @@
-"""Writers that race an admin deactivating or erasing the same account."""
+"""Writers that race an admin action or a password replacement on the same account."""
 
 from asyncio import Event, create_task, gather, wait_for
 from uuid import UUID, uuid4
 
 from pytest import mark, param
 from pytest_mock import MockerFixture
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from src.core.errors import DomainError, ErrorCode
 from src.core.security import PasswordHasher
+from src.models.audit import AuditLog
 from src.models.identity import ImpersonationSession, RefreshToken, User
 from src.services.factory import ServiceBuilder, ServiceDeps
 from src.services.tenancy import TenantContextService
@@ -22,6 +23,7 @@ pytestmark = mark.integration
 _TIMEOUT_SECONDS = 5
 _EMAIL = "raced.person@example.com"
 _NEW_PASSWORD = "another-long-passphrase-for-testing-47"
+_OTHER_PASSWORD = "a-third-long-passphrase-for-testing-58"
 _ADMIN_ACTIONS = ["deactivate", "erase"]
 
 
@@ -106,6 +108,7 @@ async def test__login__account_disabled_during_password_check_gets_no_tokens(
     code = outcome.code if isinstance(outcome, DomainError) else None
     live_tokens = await _live_token_count(migrated_engine, target)
     assert (code, live_tokens) == (ErrorCode.INVALID_CREDENTIALS, 0)
+    assert await _login_failure_reasons(migrated_engine, target) == ["inactive_account"]
 
 
 @mark.parametrize("action", [param(name, id=name) for name in _ADMIN_ACTIONS])
@@ -150,6 +153,81 @@ async def test__change_password__account_disabled_during_hashing_keeps_the_passw
     assert (isinstance(outcome, DomainError), unchanged) == (True, True)
 
 
+async def test__login__password_replaced_during_password_check_gets_no_tokens(
+    migrated_engine: AsyncEngine,
+    clean_committed_data: None,
+    hasher: PasswordHasher,
+    service_deps: ServiceDeps,
+    job_queue: InMemoryJobQueue,
+    mocker: MockerFixture,
+) -> None:
+    _, target = await _admin_and_target(migrated_engine, hasher)
+    replacement_hash = await hasher.hash(_OTHER_PASSWORD)
+    reached, release = Event(), Event()
+    original = PasswordHasher.verify
+
+    async def _paused(self: PasswordHasher, password_hash: str, password: str) -> bool:
+        reached.set()
+        await release.wait()
+        return await original(self, password_hash, password)
+
+    mocker.patch.object(PasswordHasher, "verify", _paused)
+    async with AsyncSession(migrated_engine, expire_on_commit=False) as writer:
+        login = create_task(
+            ServiceBuilder(session=writer, queue=job_queue, deps=service_deps)
+            .auth()
+            .login(_EMAIL, STRONG_PASSWORD, make_ctx())
+        )
+        await wait_for(reached.wait(), _TIMEOUT_SECONDS)
+        await _replace_password_hash(migrated_engine, target, replacement_hash)
+        release.set()
+        (outcome,) = await wait_for(gather(login, return_exceptions=True), _TIMEOUT_SECONDS)
+
+    code = outcome.code if isinstance(outcome, DomainError) else None
+    live_tokens = await _live_token_count(migrated_engine, target)
+    assert (code, live_tokens) == (ErrorCode.INVALID_CREDENTIALS, 0)
+
+
+async def test__change_password__password_replaced_during_hashing_keeps_the_newer_hash(
+    migrated_engine: AsyncEngine,
+    clean_committed_data: None,
+    hasher: PasswordHasher,
+    service_deps: ServiceDeps,
+    job_queue: InMemoryJobQueue,
+    mocker: MockerFixture,
+) -> None:
+    _, target = await _admin_and_target(migrated_engine, hasher)
+    replacement_hash = await hasher.hash(_OTHER_PASSWORD)
+    reached, release = Event(), Event()
+    original = PasswordHasher.hash
+
+    async def _paused(self: PasswordHasher, password: str) -> str:
+        reached.set()
+        await release.wait()
+        return await original(self, password)
+
+    mocker.patch.object(PasswordHasher, "hash", _paused)
+    async with AsyncSession(migrated_engine, expire_on_commit=False) as writer:
+        change = create_task(
+            ServiceBuilder(session=writer, queue=job_queue, deps=service_deps)
+            .auth()
+            .change_password(
+                user_id=target,
+                family_id=uuid4(),
+                current_password=STRONG_PASSWORD,
+                new_password=_NEW_PASSWORD,
+            )
+        )
+        await wait_for(reached.wait(), _TIMEOUT_SECONDS)
+        await _replace_password_hash(migrated_engine, target, replacement_hash)
+        release.set()
+        (outcome,) = await wait_for(gather(change, return_exceptions=True), _TIMEOUT_SECONDS)
+
+    code = outcome.code if isinstance(outcome, DomainError) else None
+    stored_hash = await _password_hash(migrated_engine, target)
+    assert (code, stored_hash) == (ErrorCode.INVALID_CREDENTIALS, replacement_hash)
+
+
 async def _admin_and_target(engine: AsyncEngine, hasher: PasswordHasher) -> tuple[UUID, UUID]:
     async with AsyncSession(engine, expire_on_commit=False) as setup:
         admin = await create_admin(setup, hasher)
@@ -171,6 +249,13 @@ async def _disable(
         await operation(admin_id=admin_id, user_id=user_id, reason=None, ctx=make_ctx())
 
 
+async def _replace_password_hash(engine: AsyncEngine, user_id: UUID, password_hash: str) -> None:
+    async with AsyncSession(engine) as session, session.begin():
+        await session.execute(
+            update(User).where(User.id == user_id).values(password_hash=password_hash)
+        )
+
+
 async def _live_token_count(engine: AsyncEngine, user_id: UUID) -> int:
     async with AsyncSession(engine) as check:
         return (
@@ -180,6 +265,16 @@ async def _live_token_count(engine: AsyncEngine, user_id: UUID) -> int:
                 .where(RefreshToken.user_id == user_id, RefreshToken.revoked_at.is_(None))
             )
         ).scalar_one()
+
+
+async def _login_failure_reasons(engine: AsyncEngine, user_id: UUID) -> list[str]:
+    async with AsyncSession(engine) as check:
+        rows = await check.execute(
+            select(AuditLog.metadata_).where(
+                AuditLog.action == "auth.login_failed", AuditLog.target_id == user_id
+            )
+        )
+        return [str((metadata or {}).get("reason")) for metadata in rows.scalars()]
 
 
 async def _password_hash(engine: AsyncEngine, user_id: UUID) -> str:

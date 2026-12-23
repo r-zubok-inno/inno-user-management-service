@@ -1,15 +1,95 @@
 # Code Review: TASK-003 (P3 admin phase)
 
-This file holds two reviews. The re-review of the fixes comes first; the original review follows, with M1-M4 and M6 ticked.
+This file holds the current status, the review of the R1-R3 and R5 fixes, then two earlier reviews kept as written: the re-review of
+the M1-M6 fixes and the original review.
 
-# Decisions on M5 and n2 (2026-12-23)
+# Current status (2026-12-23)
 
-Not yet re-reviewed. The sections below describe the state before these changes.
+This section supersedes the statuses, counts and verification figures below.
 
-- **M5: interim.** `DELETE /admin/users/{id}` on a child login returns `409 CHILD_LOGIN_ERASURE_UNSUPPORTED` and changes nothing.
-  It destroys no data and can be replaced by anonymisation later. **Open for the DPO:** a child's data cannot be erased on its
-  own; the only path is parent erasure, which also erases the parent.
-- **n2: fixed.** `login` and `change_password` lock the user in their second transaction and require `ACTIVE`.
+| Finding | Status |
+|:---|:---|
+| M1-M4, M6 | Fixed (`6a17b00`) |
+| M5 child login erasure | Interim, **open for the DPO**: `409 CHILD_LOGIN_ERASURE_UNSUPPORTED`, nothing is changed. A child's data cannot be erased on its own; only parent erasure removes it, which also erases the parent. Listed under "Open" in `specs/architect-architecture.md` |
+| n1 ineffective test | Fixed (`6a17b00`) |
+| n2 status read before hashing | Fixed (`6a17b00`) |
+| R1 password replaced during `login` or `change_password` | Fixed: the verified hash is compared under the row lock |
+| R2 409 missing from OpenAPI | Fixed |
+| R3 unclear 409 message | Fixed |
+| R5 stale review records | Fixed by this section |
+| n3-n5, m1-m9 | Open |
+| S1 audit reason for a login racing erasure | Fixed: a hash mismatch counts as `bad_password` only on an active account (not re-reviewed) |
+| S2 R4 missing from this table | Open: the R4 text was never saved to this file |
+| S3 OpenAPI test location | Fixed: moved to `tests/e2e/test_admin_erasure.py` |
+
+# Review of the R1-R3 and R5 fixes (2026-12-23)
+
+Reviewed: uncommitted changes on `feature/task-003-p3-admin` (base `0aa4671`): 3 source files, 2 test files, 2 task documents.
+
+## Summary
+
+R1, R2 and R3 are fixed. R5 is fixed except for one gap (S2). No critical or major issue was found in this change. It has one small
+side effect: a login that races an erasure is now audited with the wrong reason (S1). M5 stays open for the DPO.
+
+Counts: Critical 0, Major 0 new (M5 still open), Minor 3 (S1-S3).
+
+## Issues Found
+
+### Critical (Must Fix)
+
+None.
+
+### Major (Should Fix)
+
+None new. M5 is unchanged: interim 409, DPO decision needed.
+
+### Minor (Consider)
+
+- [x] **S1. A login that races an erasure is audited as `bad_password`.** `src/services/auth.py:94`, `:107`.
+  Erasure replaces the password hash as well as the status, so the new comparison sets `password_ok = False`, and
+  `_record_login_failure` checks that before the status. Reproduced: the reason is `bad_password` now and was `inactive_account` at
+  `6a17b00`. A racing deactivation is still recorded correctly. The client response and token safety are not affected; only the
+  audit row is wrong, and `audit_log` is append-only.
+  **Fix:** on the locked path, let a non-active status take priority over a hash mismatch, and assert the audit reason in
+  `test__login__account_disabled_during_password_check_gets_no_tokens`.
+
+- [ ] **S2. R4 is missing from the status table.** `tasks/TASK-003/code-reviewer-findings.md`, "Current status".
+  The table lists R1, R2, R3 and R5. The review that raised R1-R5 was never saved to this file, so neither the content nor the
+  status of R4 can be recovered from the repository.
+  **Fix:** add a row for R4 with its description and status (open, declined or not applicable).
+
+- [x] **S3. The admin OpenAPI test is in the auth session test file.** `tests/e2e/test_auth_session_routes.py:246`.
+  It checks `DELETE /admin/users/{user_id}`.
+  **Fix:** move it to `tests/e2e/test_admin_erasure.py`.
+
+### Positive Notes
+
+- The verified hash is copied before the locked re-read. `populate_existing` refreshes the same ORM object, so comparing against `user.password_hash`
+  would always match. The code comment explains this and the tests detect it.
+- The comparison runs under `FOR UPDATE`, the lock that password reset, setup and erasure also take. Either the replacement commits
+  first and the stale request is refused, or the login commits first and the reset revokes its tokens.
+- `change_password` checks the status before the hash, so a disabled account still gets `UNAUTHENTICATED`.
+- The 409 message says that nothing was changed and what the admin should do next.
+
+## Verification Evidence
+
+Run in the worktree, including the uncommitted changes.
+
+| Check | Result |
+|:---|:---|
+| `uv run pytest -q -rxXs --cov` | 357 passed, 1 warning (15.31 s); 98% total coverage, `services/auth.py` 98% |
+| `uv run ruff check .` | All checks passed |
+| `uv run ruff format --check .` | 157 files already formatted |
+| `uv run mypy .` | Success, 153 source files |
+| `TODO/FIXME/HACK` in `src` | None |
+| Mutation: `login` hash comparison removed | Its race test fails, as expected |
+| Mutation: `change_password` hash comparison removed | Its race test fails, as expected |
+| Mutation: compare against the refreshed ORM object | Both race tests fail, as expected |
+| Mutation: code removed from the route's OpenAPI responses | The OpenAPI test fails, as expected |
+| Uncommitted task files | 7 modified files; the DoD Minimum tier needs them committed |
+
+Mutations and the S1 probe ran in a scratch copy, not in the repository. Not verified: behaviour against a real Redis, and CI
+(none is configured).
 
 # Re-review of the M1-M6 fixes (2026-12-23)
 

@@ -290,6 +290,14 @@ async def test__erase__requires_admin_and_rejects_impersonated_principal(
     assert response.json()["error_code"] == ErrorCode.IMPERSONATION_FORBIDDEN
 
 
+async def test__openapi__erasure_lists_child_login_conflict(client: AsyncClient) -> None:
+    schema = (await client.get("/api/v1/openapi.json")).json()
+
+    erase = schema["paths"]["/api/v1/admin/users/{user_id}"]["delete"]
+
+    assert "CHILD_LOGIN_ERASURE_UNSUPPORTED" in erase["responses"]["409"]["description"]
+
+
 async def _admin_id(session: AsyncSession) -> UUID:
     async def query(inner: AsyncSession) -> UUID:
         statement = select(User.id).where(User.email == "admin@example.com")
