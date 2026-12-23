@@ -1,4 +1,5 @@
 from http import HTTPStatus
+from uuid import uuid4
 
 from httpx import AsyncClient
 from pytest import mark
@@ -175,3 +176,48 @@ async def test__resend_invite__rejects_non_pending_or_non_trainer_and_rate_limit
     assert active_response.json()["error_code"] == ErrorCode.INVALID_STATE_TRANSITION
     assert player_response.json()["error_code"] == ErrorCode.INVALID_STATE_TRANSITION
     assert codes == [HTTPStatus.ACCEPTED] * 3 + [HTTPStatus.TOO_MANY_REQUESTS]
+
+
+async def test__resend_invite__unknown_user_is_404(
+    client: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher
+) -> None:
+    headers = await _admin(client, db_session, hasher)
+
+    response = await client.post(f"/api/v1/admin/users/{uuid4()}/resend-invite", headers=headers)
+
+    assert (response.status_code, response.json()["error_code"]) == (
+        HTTPStatus.NOT_FOUND,
+        ErrorCode.NOT_FOUND,
+    )
+
+
+async def test__erase_pending_trainer__invite_token_is_purged_and_cannot_complete_setup(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    job_queue: InMemoryJobQueue,
+    settings: Settings,
+) -> None:
+    headers = await _admin(client, db_session, hasher)
+    created = (await client.post(_PROVISION, json=_BODY, headers=headers)).json()
+    token = await reveal_token(db_session, settings, job_queue, JobName.SEND_TRAINER_INVITE)
+
+    erased = await client.delete(f"/api/v1/admin/users/{created['id']}", headers=headers)
+    setup = await client.post(
+        "/api/v1/auth/setup", json={"token": token, "new_password": STRONG_PASSWORD}
+    )
+
+    async def stored_token_data(
+        session: AsyncSession,
+    ) -> list[tuple[object, bytes | None, bool]]:
+        rows = await session.execute(
+            select(OneTimeToken.payload, OneTimeToken.delivery_ciphertext, OneTimeToken.used_at)
+        )
+        return [(payload, blob, used_at is not None) for payload, blob, used_at in rows]
+
+    assert erased.status_code == HTTPStatus.OK
+    assert await read(db_session, stored_token_data) == [(None, None, True)]
+    assert (setup.status_code, setup.json()["error_code"]) == (
+        HTTPStatus.BAD_REQUEST,
+        ErrorCode.TOKEN_INVALID,
+    )

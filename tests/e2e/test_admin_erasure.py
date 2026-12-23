@@ -304,3 +304,46 @@ async def _admin_id(session: AsyncSession) -> UUID:
         return (await inner.execute(statement)).scalar_one()
 
     return await read(session, query)
+
+
+async def test__erase_coach__anonymises_every_coach_profile_and_leaves_no_personal_text(
+    client: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher
+) -> None:
+    headers = await _admin(client, db_session, hasher)
+    trainer = await create_trainer(db_session, hasher)
+    other_trainer = await create_trainer(db_session, hasher, email="t2@example.com", slug="other")
+    coach, current = await create_coach(db_session, hasher, trainer)
+    coach_id = coach.id  # later commits expire ORM instances
+    former = CoachProfile(user_id=coach_id, trainer_id=other_trainer.id, is_active=False)
+    async with db_session.begin():
+        db_session.add(former)
+    async with db_session.begin():
+        await db_session.execute(
+            update(CoachProfile)
+            .where(CoachProfile.user_id == coach_id)
+            .values(
+                bio="Secretbio of the coach",
+                credentials="Secretcredential",
+                certifications=[{"name": "Secretcertificate", "year": 2020}],
+                is_public=True,
+            )
+        )
+
+    response = await client.delete(f"{_USERS}/{coach_id}", headers=headers)
+
+    async def profiles(session: AsyncSession) -> list[tuple[object, ...]]:
+        rows = await session.execute(
+            select(
+                CoachProfile.bio,
+                CoachProfile.credentials,
+                CoachProfile.certifications,
+                CoachProfile.is_public,
+                CoachProfile.is_active,
+            ).where(CoachProfile.user_id == coach_id)
+        )
+        return [tuple(row) for row in rows]
+
+    assert response.status_code == HTTPStatus.OK
+    assert await read(db_session, profiles) == [(None, None, [], False, False)] * 2
+    for needle in ("Secretbio", "Secretcredential", "Secretcertificate"):
+        assert await text_columns_containing(db_session, needle) == []

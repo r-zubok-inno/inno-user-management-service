@@ -1,7 +1,7 @@
 # Code Review: TASK-003 (P3 admin phase)
 
-This file holds the current status, the review of commit `edb54f0`, then three earlier reviews: the R1-R3 and R5 fixes, the
-re-review of the M1-M6 fixes and the original review.
+This file holds the current status, then the reviews, newest first: commit `0d6c598`, commit `edb54f0`, the R1-R3 and R5 fixes,
+the re-review of the M1-M6 fixes and the original review.
 
 # Current status (2026-12-23)
 
@@ -23,6 +23,51 @@ This section supersedes the statuses, counts and verification figures below.
 | S3 OpenAPI test location | Fixed: moved to `tests/e2e/test_admin_erasure.py` |
 | T1 audit reason untested when the password is replaced during `login` | Fixed: the race test asserts `bad_password`; with `password_ok = False` removed it now fails |
 | T2 nesting in `login` | Open (optional) |
+
+# Review of commit `0d6c598` (2026-12-23)
+
+Reviewed: `edb54f0..0d6c598` on `feature/task-003-p3-admin`: one test assertion and two task documents. No source change.
+
+## Summary
+
+T1 is closed. The new assertion fails when `password_ok = False` is removed from `login`, and passes on the committed code. The
+review and verification records match the code.
+
+Counts: Critical 0, Major 0 new (M5 still open for the DPO), Minor 0 new. S2, T2, n3-n5 and m1-m9 are still open.
+
+## Issues Found
+
+### Critical (Must Fix)
+
+None.
+
+### Major (Should Fix)
+
+None new.
+
+### Minor (Consider)
+
+None new.
+
+### Positive Notes
+
+- The assertion compares the full list of reasons, so a missing or duplicate audit row also fails it.
+- Both outcomes of the locked re-check in `login` (`inactive_account` and `bad_password`) now have a race test for the audit reason.
+
+## Verification Evidence
+
+Run at `0d6c598` with a clean worktree, before this section was added.
+
+| Check | Result |
+|:---|:---|
+| `uv run pytest -q -rxXs --cov` | 357 passed, 1 warning (17.40 s); 98% total coverage, `services/auth.py` 98% |
+| `uv run ruff check .` | All checks passed |
+| `uv run ruff format --check .` | 157 files already formatted |
+| `uv run mypy .` | Success, 153 source files |
+| `TODO/FIXME/HACK` in `src` | None |
+| Mutation (scratch copy, full suite): `password_ok = False` removed | 1 failed, 356 passed: `['inactive_account'] == ['bad_password']` in the T1 test |
+
+Not verified: behaviour against a real Redis, and CI (none is configured).
 
 # Review of commit `edb54f0` (2026-12-23)
 

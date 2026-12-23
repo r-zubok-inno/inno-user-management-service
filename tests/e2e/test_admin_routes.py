@@ -235,3 +235,16 @@ async def test__admin_patch__erased_user_is_409(
         HTTPStatus.CONFLICT,
         ErrorCode.USER_ERASED,
     )
+
+
+async def test__admin_patch__unknown_user_is_404(
+    client: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher
+) -> None:
+    headers = await _admin(client, db_session, hasher)
+
+    response = await client.patch(f"{_USERS}/{uuid4()}", json={"first_name": "A"}, headers=headers)
+
+    assert (response.status_code, response.json()["error_code"]) == (
+        HTTPStatus.NOT_FOUND,
+        ErrorCode.NOT_FOUND,
+    )

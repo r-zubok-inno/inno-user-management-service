@@ -137,3 +137,30 @@ Mutation check (scratch copy): with `password_ok = False` removed from `login`, 
 - **S2:** the R4 text is missing from `code-reviewer-findings.md`. T2 (optional), n3-n5 and m1-m9 stay open.
 
 Not verified: CI (none configured), behaviour against a real Redis.
+
+## Verification after the coverage-gap tests (2026-12-23)
+
+**Tier:** Standard (pre-commit). **Branch:** `feature/task-003-p3-admin` (HEAD `0d6c598` plus uncommitted changes; 0 behind the local `origin/development` ref).
+This section supersedes the statuses and figures above. Every gate below was run in this verification.
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL (expected before commit) | 6 modified files: 4 test, 2 task documents (this report included) |
+| 2 | File naming | PASS | All files in `tasks/` and `specs/` follow the convention |
+| 3 | Context Summary | PASS | Given in chat |
+| 4 | Tests (`uv run pytest --cov`) | PASS | 363 passed, 1 warning (19.35 s) |
+| 5 | Lint (`ruff check .`) | PASS | All checks passed |
+| 6 | Format (`ruff format --check .`) | PASS | 157 files already formatted |
+| 7 | Types (`mypy .`) | PASS | No issues in 153 source files |
+| 8 | Coverage | PASS | 98% total; `services/auth.py` 98%, `services/admin.py` 99%, `services/erasure.py` 99% |
+| 9 | OWASP Top 10 (manual) | PASS | No source change since `0d6c598`; the test diff was read |
+| 10 | Reviewed against GOLDEN-PRINCIPLES.md | PASS | The 6 new tests self-reviewed only (this run), no independent review |
+
+**Result:** FAIL only on check 1, which a commit resolves. All code gates are green.
+
+### Open items
+
+- **M5:** child login erasure returns an interim 409; the DPO decision is open.
+- **S2**, T2 (optional), n3-n5 and m1-m9 stay open as recorded in `code-reviewer-findings.md`.
+
+Not verified: CI (none configured), behaviour against a real Redis, mutation checks for the 6 new tests.
