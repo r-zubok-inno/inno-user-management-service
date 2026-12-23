@@ -18,6 +18,7 @@ from src.repositories.impersonation import ImpersonationRepository
 from src.repositories.one_time_tokens import OneTimeTokenRepository
 from src.repositories.players import PlayerRepository
 from src.repositories.refresh_tokens import RefreshTokenRepository
+from src.repositories.share_links import ShareLinkRepository
 from src.repositories.tenancy import TenancyRepository
 from src.repositories.users import UserRepository
 from src.services.admin import AdminService
@@ -33,6 +34,7 @@ from src.services.players import PlayerService
 from src.services.principal_cache import PrincipalCache
 from src.services.profile import ProfileService
 from src.services.sessions import SessionService
+from src.services.share_links import ShareLinkService
 from src.services.tenancy import TenantContextService
 from src.services.token_issuer import OneTimeTokenIssuer
 from src.services.trainer_players import TrainerPlayersService
@@ -121,6 +123,16 @@ class ServiceBuilder:
             issuer=self._issuer(),
             audit=self._audit(),
             verify_ttl=timedelta(hours=self._deps.settings.email_verify_ttl_hours),
+        )
+
+    def share_links(self) -> ShareLinkService:
+        return ShareLinkService(
+            uow=self._uow(),
+            links=ShareLinkRepository(self._session),
+            coaches=CoachRepository(self._session),
+            users=UserRepository(self._session),
+            storage=self._deps.storage,
+            clock=self._deps.clock,
         )
 
     def trainer_players(self) -> TrainerPlayersService:

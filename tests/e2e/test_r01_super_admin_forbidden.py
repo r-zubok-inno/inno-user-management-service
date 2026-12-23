@@ -33,6 +33,9 @@ _NEW_PLAYER = {"display_name": "Mia Doe", "birth_date": "2016-06-01", "gender": 
 _ROLE_GATED_ROUTES = [
     (HTTPMethod.GET, "/api/v1/me/contexts", None),  # player, coach
     (HTTPMethod.DELETE, f"/api/v1/trainer/players/{uuid4()}", None),  # trainer
+    (HTTPMethod.GET, "/api/v1/trainer/share-links", None),  # trainer
+    (HTTPMethod.POST, "/api/v1/trainer/share-links", {"kind": "player_static"}),  # trainer
+    (HTTPMethod.DELETE, f"/api/v1/trainer/share-links/{uuid4()}", None),  # trainer
     (HTTPMethod.GET, _PLAYERS, None),  # player
     (HTTPMethod.POST, _PLAYERS, _NEW_PLAYER),  # player
     (HTTPMethod.GET, f"{_PLAYERS}/{uuid4()}", None),  # player

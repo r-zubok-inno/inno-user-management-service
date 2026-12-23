@@ -11,6 +11,7 @@ from src.services.contexts import ContextService
 from src.services.factory import ServiceBuilder
 from src.services.impersonation import ImpersonationService
 from src.services.players import PlayerService
+from src.services.share_links import ShareLinkService
 from src.services.trainer_players import TrainerPlayersService
 
 
@@ -37,6 +38,10 @@ async def get_player_service(builder: BuilderDep) -> PlayerService:
 
 async def get_child_login_service(builder: BuilderDep) -> ChildLoginService:
     return builder.child_logins()
+
+
+async def get_share_link_service(builder: BuilderDep) -> ShareLinkService:
+    return builder.share_links()
 
 
 async def get_trainer_players_service(builder: BuilderDep) -> TrainerPlayersService:

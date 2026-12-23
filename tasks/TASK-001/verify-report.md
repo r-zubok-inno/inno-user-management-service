@@ -433,3 +433,35 @@
 - Review Minors still open: end time of midnight not expressible; sub-minute times accepted; OpenAPI error lists inaccurate; the six new operations are not in `tests/e2e/test_r01_super_admin_forbidden.py`; `specs/api-designer-spec.md` does not record the `/me/availability` 404, the owner-timezone rule or deletion on erasure.
 - No test found for the `max_length=70` limit, the owner timezone in the trainer view, or the 404 when a player has no own profile (line 91).
 - Decision P2-D1 (empty week always conflicts): no confirmation from the Epic-02 owner is recorded.
+
+---
+
+## Verification Report: Task 19 share links and public preview
+
+**Tier:** Standard
+**Date:** 2026-12-23
+**Branch:** feature/epic-01-p2-part5 (uncommitted on `a65a8a9`)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL | 8 modified files and the new share-link source and test files are untracked; this report adds `verify-report.md` |
+| 2 | File naming | PASS | `tasks/` and `specs/` files are skill-prefixed (README/MANIFEST exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run pytest --cov=src`: 520 passed, 1 warning; `test_erasure_race.py` passed 4/4 in each of 5 repeat runs |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 187 files already formatted |
+| 7 | Types | PASS | `mypy .`: no issues in 183 source files |
+| 8 | Coverage | PASS | 99% total; all new share-link modules 100% |
+| 9 | OWASP (manual) | PASS | Role and tenant guards, tenant filter in queries, strict request schema, bound SQL parameters, per-IP limit on the public route. Not exhaustive |
+| 10 | Review against GOLDEN-PRINCIPLES | PASS | Task 19 review: 0 Critical, 0 Major |
+
+**Mutation probe** (44 tests in 4 files, all passing unmodified): removing the trainer role guard (6 failed), the public rate limit (1), `ua_hash` (1), `logo_url` (1) or the trainer lock on create (3) is now detected.
+
+**Result:** FAIL (1 item: the work is not committed). All code gates pass.
+
+### Blocking Issues
+- Commit the work, including the untracked files. No code fix is needed.
+
+### Open items (non-blocking, from the Task 19 review)
+- Redundant `refresh` on create; incomplete OpenAPI error lists; spec and plan out of step with the code (including what Task 21 must add). Not re-probed here.
+- To confirm: unlimited `player_static` links per trainer; retention of `share_link_events` hashes (DPO); email disclosure through `409 COACH_ALREADY_ASSIGNED`.
