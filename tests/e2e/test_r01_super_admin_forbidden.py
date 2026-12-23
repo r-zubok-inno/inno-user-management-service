@@ -48,6 +48,10 @@ _ROLE_GATED_ROUTES = [
         f"{_PLAYERS}/{uuid4()}/login",
         {"username": "mia.d", "password": STRONG_PASSWORD},
     ),  # player
+    (HTTPMethod.GET, "/api/v1/me/coach-profile", None),  # coach
+    (HTTPMethod.PATCH, "/api/v1/me/coach-profile", {"bio": "x"}),  # coach
+    (HTTPMethod.GET, "/api/v1/trainer/coaches", None),  # trainer
+    (HTTPMethod.POST, f"/api/v1/trainer/coaches/{uuid4()}/deactivate", None),  # trainer
 ]
 
 

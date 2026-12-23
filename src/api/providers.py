@@ -7,6 +7,7 @@ from src.core.ports import JobQueue
 from src.services.admin import AdminService
 from src.services.availability import AvailabilityService
 from src.services.child_login import ChildLoginService
+from src.services.coaches import CoachService
 from src.services.contexts import ContextService
 from src.services.factory import ServiceBuilder
 from src.services.impersonation import ImpersonationService
@@ -26,6 +27,10 @@ BuilderDep = Annotated[ServiceBuilder, Depends(get_service_builder)]
 
 async def get_availability_service(builder: BuilderDep) -> AvailabilityService:
     return builder.availability()
+
+
+async def get_coach_service(builder: BuilderDep) -> CoachService:
+    return builder.coaches()
 
 
 async def get_context_service(builder: BuilderDep) -> ContextService:

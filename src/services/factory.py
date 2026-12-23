@@ -26,6 +26,7 @@ from src.services.audit import AuditService
 from src.services.auth import AuthService
 from src.services.availability import AvailabilityService
 from src.services.child_login import ChildLoginService
+from src.services.coaches import CoachService
 from src.services.commitments import CommitmentGuard
 from src.services.contexts import ContextService
 from src.services.erasure import ErasureService
@@ -91,6 +92,15 @@ class ServiceBuilder:
             players=PlayerRepository(self._session),
             coaches=CoachRepository(self._session),
             users=UserRepository(self._session),
+        )
+
+    def coaches(self) -> CoachService:
+        return CoachService(
+            uow=self._uow(),
+            coaches=CoachRepository(self._session),
+            users=UserRepository(self._session),
+            audit=self._audit(),
+            principal_cache=self._cache(),
         )
 
     def contexts(self) -> ContextService:
