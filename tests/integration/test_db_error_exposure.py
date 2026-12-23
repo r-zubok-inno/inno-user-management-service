@@ -29,17 +29,6 @@ _SERVER_LOG = "server-log"
 _UVICORN_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access")
 
 
-class _RowValueExposedError(Exception):
-    """Raised by the marker check only, so that no other failure counts as the expected one."""
-
-
-_DRIVER_LEAK = mark.xfail(
-    raises=_RowValueExposedError,
-    strict=True,
-    reason="hide_parameters does not cover the driver's own message (review of 3359a83, Minor)",
-)
-
-
 @dataclass(
     kw_only=True,
     frozen=True,
@@ -90,13 +79,16 @@ def logs(monkeypatch: MonkeyPatch) -> Iterator[CapturedLogs]:
             "INSERT INTO exposure_probe (name) VALUES (:row_value)",
             "23502",
             id="constraint-detail",
-            marks=_DRIVER_LEAK,
         ),
         param(
             "SELECT CAST(:row_value AS integer)",
             "22000",  # raised by asyncpg while encoding the argument
             id="argument-type",
-            marks=_DRIVER_LEAK,
+        ),
+        param(
+            "SELECT CAST(CAST(:row_value AS text) AS integer)",
+            "22P02",
+            id="value-in-message",
         ),
     ],
 )
@@ -126,8 +118,7 @@ async def test__database_error__log_output_hides_row_values(
         output = logs.server.getvalue()
         assert "Exception in ASGI application" in output
 
-    if _ROW_VALUE in output:
-        raise _RowValueExposedError(f"row value found in the {log_path}")
+    assert _ROW_VALUE not in output
 
 
 def _build_failing_app(

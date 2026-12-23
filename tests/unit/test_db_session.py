@@ -5,6 +5,7 @@ from src.db.session import create_engine
 
 def test__create_engine__bounds_the_connect_timeout(mocker: MockerFixture) -> None:
     factory = mocker.patch("src.db.session.create_async_engine")
+    mocker.patch("src.db.session.event")  # listeners cannot attach to a mocked engine
 
     create_engine("postgresql+asyncpg://unused@localhost/unused")
 

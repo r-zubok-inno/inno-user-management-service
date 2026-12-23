@@ -245,3 +245,32 @@
 - Driver messages can carry personal data into logs.
 - The server-log case configures uvicorn's `LOGGING_CONFIG` but does not run a real uvicorn process; the arq worker log path is not tested.
 - The formatter finding is still unchecked in `code-reviewer-findings.md`. Other earlier findings were not re-probed.
+
+---
+
+## Verification Report: driver messages redacted in database errors
+
+**Tier:** Standard
+**Date:** 2026-12-23
+**Branch:** feature/epic-01-p2 (`c064e94` plus uncommitted changes; 6 ahead of local `development`, 0 behind)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | PENDING | Expected, commit not requested in this run: 4 modified files, untracked `src/db/redaction.py` and `tests/unit/test_db_redaction.py` (both must be staged); this report modifies `verify-report.md` |
+| 2 | File naming | PASS | `tasks/` and `specs/` files are skill-prefixed (README/MANIFEST exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run pytest -q --cov=src`: 410 passed, no xfails, 1 warning (JWT test key length) |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 164 files already formatted |
+| 7 | mypy | PASS | `mypy .`: no issues in 160 source files |
+| 8 | Coverage | PASS | 99% total; `src/db/redaction.py` 100% |
+| 9 | OWASP review | PASS | A09: row-value cases now pass as ordinary tests for app and server logs. Manual review, not exhaustive |
+| 10 | GOLDEN-PRINCIPLES review | PASS | No blocking deviations in the diff |
+
+**Result:** PASS for commit (0 blocking issues)
+
+### Non-blocking
+- `src/db/migrations/env.py` builds its own engine with neither `hide_parameters` nor the listener, so a failing data migration could print row values.
+- A real uvicorn process and the arq worker log path were not run. The worker uses `create_engine`, so the listener applies to it.
+- Redaction removes the driver's message text, so database errors are diagnosed from the SQLSTATE and schema identifiers only.
+- The Minor from the review of `c064e94` (the `logs` fixture does not restore all logging state) is still unchecked; the diff does not change that fixture.

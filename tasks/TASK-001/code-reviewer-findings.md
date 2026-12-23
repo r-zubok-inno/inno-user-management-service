@@ -757,3 +757,49 @@ The first Minor of the `c679516` review is fixed: the xfails now accept only the
 
 - The probes did not run a real uvicorn process or the arq worker.
 - File naming follows the skill-prefix convention. This file is an uncommitted change after the review.
+
+---
+
+# Review of `c064e94` (server-log cases read the uvicorn handler, branch `feature/epic-01-p2`) — 2026-12-23
+
+Scope: the commit diff against `757924a`: `tests/integration/test_db_error_exposure.py`, the `757924a` review findings and the verify report. No production code changed.
+
+## Summary
+The Minor of the `757924a` review is fixed: a redacting formatter on the server log now makes both server-log xfails fail the suite. The new fixture has one side effect on pytest's own log handlers, which matters only when pytest writes a log file. The leak itself is still open. 0 Critical, 0 Major, 1 new Minor.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **The `logs` fixture changes logging state that it does not restore** - `tests/integration/test_db_error_exposure.py:60-81`.
+  - `dictConfig` closes every handler that exists in the process, including pytest's log file handler. Reproduced: with `--log-file`, a record logged by a later test is missing from the file. On `757924a` the same record is written. The project does not configure a log file today, so the current runs are not affected.
+  - The root logger is not saved. `configure_logging` does not change it under pytest today, because `basicConfig` does nothing when root already has handlers. If it later uses `force=True`, pytest's file handler is removed from root and a handler bound to the test's `StringIO` stays there for the rest of the run (reproduced).
+
+  **Fix:** add the root logger to the saved loggers. For the closed handlers, either run the server-log cases against a uvicorn subprocess, or accept the limit and state it in the fixture comment.
+
+### Status of earlier findings
+- Closed: "The server-log cases do not detect a formatter-level fix" (`757924a`).
+- Still open, confirmed: driver messages can put row values in the logs (the four xfails); the comment on `hide_parameters` in `src/db/session.py:24` does not say that driver messages are not covered.
+- Still open, not re-probed: NUL check inside lists and dicts, NUL rule missing from the API spec, and the six Minors of the post-merge review.
+
+### Positive Notes
+- The fixture uses uvicorn's own `LOGGING_CONFIG` in the same order as a real start, and copies it, so the shared dictionary is not changed.
+- The output is checked for the log message before the marker check, so an empty capture fails the test and is not hidden by the xfail.
+
+## Verification Evidence
+- On `c064e94` with a clean tree: `uv run pytest -q` 402 passed, 4 xfailed, 1 existing warning; `uv run ruff check .` passed; `uv run ruff format --check .` 162 files formatted; `uv run mypy src tests` no issues in 158 files. 6 commits ahead of local `development`, 0 behind.
+- Changed copies of the commit, run in a scratch directory and not in the repository:
+
+| Change in `configure_logging` | Result |
+|---|---|
+| Redacting formatter on the `uvicorn` handler | 2 server-log cases XPASS (strict failure); 2 app-log cases XFAIL, correct because that path still leaks |
+| `uvicorn` loggers propagate to a redacting root handler (`force=True`) | 2 server-log cases XPASS (strict failure); 2 app-log cases XFAIL |
+
+- A real uvicorn process with the application's exception handlers and `configure_logging` wrote `ERROR:    Exception in ASGI application` and the exception text to stderr, and the structlog line to stdout. This confirms that the test imitates the server log path correctly. The probe raised a plain `RuntimeError`, not a database error.
+- The arq worker log path was not run.
+- File naming follows the skill-prefix convention. This file is an uncommitted change after the review.
