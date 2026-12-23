@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.security import PasswordHasher
 from src.models.identity import User
+from tests.conftest import STRONG_PASSWORD
 from tests.e2e.conftest import bearer, login
 from tests.fakes.clock import FrozenClock
 from tests.fakes.rsvp import FakeRsvpGateway
@@ -455,3 +456,96 @@ async def test__me_players__other_parents_trainer_links_are_404_and_untouched(
     assert response.status_code == HTTPStatus.NOT_FOUND
     assert response.json()["error_code"] == "NOT_FOUND"
     assert unchanged.json() == created.json()
+
+
+async def test__me_players__child_login_lets_the_child_sign_in_and_blocks_child_actions(
+    client: AsyncClient, headers: dict[str, str]
+) -> None:
+    contexts = await client.get("/api/v1/me/contexts", headers=headers)
+    trainer_id = contexts.json()["items"][0]["trainer_id"]
+    player = await client.post(
+        _PLAYERS, json=_BODY | {"trainer_ids": [trainer_id]}, headers=headers
+    )
+    player_id = player.json()["id"]
+
+    created = await client.post(
+        f"{_PLAYERS}/{player_id}/login",
+        json={"username": "mia.d", "password": STRONG_PASSWORD},
+        headers=headers,
+    )
+    child = await login(client, "mia.d")
+    child_headers = bearer(child["access_token"])
+    child_create = await client.post(_PLAYERS, json=_BODY, headers=child_headers)
+    me = await client.get("/api/v1/me", headers=child_headers)
+
+    assert created.status_code == HTTPStatus.CREATED
+    assert created.json() == {
+        "player_profile_id": player_id,
+        "user_id": me.json()["user"]["id"],
+        "username": "mia.d",
+    }
+    assert child["trainer_id"] == trainer_id
+    assert child_create.status_code == HTTPStatus.FORBIDDEN
+    assert child_create.json()["error_code"] == "CHILD_FORBIDDEN"
+    assert me.status_code == HTTPStatus.OK  # UserBrief must accept the synthetic *.invalid email
+
+
+async def test__me_players__removing_the_dependent_ends_the_child_sessions(
+    client: AsyncClient, headers: dict[str, str]
+) -> None:
+    player_id = (await client.post(_PLAYERS, json=_BODY, headers=headers)).json()["id"]
+    await client.post(
+        f"{_PLAYERS}/{player_id}/login",
+        json={"username": "mia.d", "password": STRONG_PASSWORD},
+        headers=headers,
+    )
+    child = await login(client, "mia.d")
+
+    await client.delete(f"{_PLAYERS}/{player_id}", headers=headers)
+    me = await client.get("/api/v1/me", headers=bearer(child["access_token"]))
+    refreshed = await client.post(
+        "/api/v1/auth/refresh", json={"refresh_token": child["refresh_token"]}
+    )
+    signed_in = await client.post(
+        "/api/v1/auth/login", json={"identifier": "mia.d", "password": STRONG_PASSWORD}
+    )
+
+    assert [me.status_code, refreshed.status_code, signed_in.status_code] == [
+        HTTPStatus.UNAUTHORIZED
+    ] * 3
+
+
+async def test__me_players__child_cannot_create_a_login(
+    client: AsyncClient, headers: dict[str, str]
+) -> None:
+    player_id = (await client.post(_PLAYERS, json=_BODY, headers=headers)).json()["id"]
+    await client.post(
+        f"{_PLAYERS}/{player_id}/login",
+        json={"username": "mia.d", "password": STRONG_PASSWORD},
+        headers=headers,
+    )
+    child = await login(client, "mia.d")
+
+    response = await client.post(
+        f"{_PLAYERS}/{player_id}/login",
+        json={"username": "mia.two", "password": STRONG_PASSWORD},
+        headers=bearer(child["access_token"]),
+    )
+
+    assert response.status_code == HTTPStatus.FORBIDDEN
+    assert response.json()["error_code"] == "CHILD_FORBIDDEN"
+
+
+@mark.parametrize("username", ["ab", "Mia.D", "mia@example.com"])
+async def test__me_players__child_login_rejects_an_unusable_username(
+    username: str, client: AsyncClient, headers: dict[str, str]
+) -> None:
+    player_id = (await client.post(_PLAYERS, json=_BODY, headers=headers)).json()["id"]
+
+    response = await client.post(
+        f"{_PLAYERS}/{player_id}/login",
+        json={"username": username, "password": STRONG_PASSWORD},
+        headers=headers,
+    )
+
+    assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY

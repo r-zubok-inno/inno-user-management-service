@@ -336,3 +336,68 @@
 - Addressed by new tests, which pass: cross-parent 404 (Major), R-01 entries, `linked_at` refresh, Redis failure, unlink race. Mutation checks were not re-run here.
 - Open (Minor): reactivation keeps the old link `source`; `specs/api-designer-spec.md` omits 403 `CHILD_FORBIDDEN` (POST, DELETE) and 422 (POST); one parametrised service test holds two setups.
 - Open, existing code: `delete` calls `PrincipalCache.invalidate` directly, so a Redis failure after commit returns 500.
+
+---
+
+## Verification Report: Task 16 child login
+
+**Tier:** Standard
+**Date:** 2026-12-23
+**Branch:** feature/epic-01-p2-part3 (`aeea27e` plus uncommitted changes; level with local `development`)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL | 10 modified files (this report makes 11); 4 untracked that must be staged: `src/core/synthetic_email.py`, `src/services/child_login.py`, `tests/integration/test_child_login.py`, `tests/integration/test_child_login_races.py` |
+| 2 | File naming | PASS | `tasks/` and `specs/` files are skill-prefixed (README/MANIFEST exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run pytest -q --cov=src`: 453 passed, 1 warning |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 168 files already formatted |
+| 7 | mypy | PASS | `mypy .`: no issues in 164 source files |
+| 8 | Coverage | PASS | 99% total; `services/child_login.py` 100%, `services/players.py` 99% |
+| 9 | OWASP review | FAIL | A01/A07: `POST /me/players/{player_id}/login` does not reject `principal.act`, so an impersonating admin can set a child's password that keeps working after impersonation ends (open Major from the Task 16 review; confirmed by reading `me/players.py` and `deps.py`, not re-probed) |
+| 10 | GOLDEN-PRINCIPLES review | PASS | No blocking deviations seen in the `src` diff |
+
+**Result:** FAIL (1 code blocker, plus uncommitted files)
+
+### Blocking Issues
+- Reject impersonated calls on the child login route (`403 IMPERSONATION_FORBIDDEN`), update the spec and add a test. The spec owner should confirm; if support staff must keep this ability, audit it with `act_user_id` and request context instead and record the risk as accepted.
+- Commit the code, tests and task docs.
+
+### Non-blocking, open from the Task 16 review
+- Removed child's username and email stay taken; possible deadlock between removal and child refresh; child impersonation sessions not closed on removal; no specific rate limit on the new route; no password recovery for a child without a real email.
+- The new route is still missing from `tests/e2e/test_r01_super_admin_forbidden.py`.
+- Tests added after the review (child 403, password inputs, audit rows, row locks) pass; they were not reviewed, and the mutation probes were not re-run.
+
+---
+
+## Verification Report: Task 16 child login (timezone and Redis-failure tests)
+
+**Tier:** Standard
+**Date:** 2026-12-23
+**Branch:** feature/epic-01-p2-part3 (uncommitted on `aeea27e`)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL | 15 modified and 4 untracked files (`src/core/synthetic_email.py`, `src/services/child_login.py`, `tests/integration/test_child_login.py`, `test_child_login_races.py`) |
+| 2 | File naming | PASS | `tasks/` and `specs/` files are skill-prefixed (README/MANIFEST exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run pytest`: 457 passed, 1 warning |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 168 files already formatted |
+| 7 | Types | PASS | `mypy .`: no issues in 164 source files |
+| 8 | Coverage | PASS | TOTAL 99%; `child_login.py` 100%, `synthetic_email.py` 100%, `players.py` 99% |
+| 9 | OWASP | PASS | Manual review of the diff: ownership checks, child and impersonation blocks, password policy. Open Minor: no route-specific rate limit |
+| 10 | Review against GOLDEN-PRINCIPLES | PASS | Task 16 review and follow-up in `code-reviewer-findings.md`: 0 Critical, 0 Major open (not repeated here) |
+
+**New tests checked by mutation** (scratch copy, `test_child_login.py`): hard-coding the child's timezone to `UTC` fails the timezone test; calling the cache directly in `delete` fails the Redis test; restored code: 14 passed.
+
+**Result:** FAIL (1 blocking issue: the work is not committed). All code gates pass.
+
+### Blocking Issues
+- Commit the 19 files, including the 4 untracked ones. No code fix is needed.
+
+### Not blocking
+- Open Minor review findings: removed child's username/email stay taken; removal/refresh deadlock; child impersonation sessions not closed; no route rate limit; no password recovery without a real email; duplicated impersonation check.
+- `specs/api-designer-spec.md` lines 1013 and 1021 still list the route as P4.
+- To confirm: the R-01 exception (no child-login creation under impersonation) has no recorded spec-owner confirmation.

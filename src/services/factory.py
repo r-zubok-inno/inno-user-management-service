@@ -21,6 +21,7 @@ from src.repositories.users import UserRepository
 from src.services.admin import AdminService
 from src.services.audit import AuditService
 from src.services.auth import AuthService
+from src.services.child_login import ChildLoginService
 from src.services.commitments import CommitmentGuard
 from src.services.contexts import ContextService
 from src.services.erasure import ErasureService
@@ -91,9 +92,23 @@ class ServiceBuilder:
             players=PlayerRepository(self._session),
             users=UserRepository(self._session),
             tenancy=TenancyRepository(self._session),
+            refresh_tokens=RefreshTokenRepository(self._session),
+            audit=self._audit(),
             rsvp=self._deps.rsvp,
             principal_cache=self._cache(),
             clock=self._deps.clock,
+        )
+
+    def child_logins(self) -> ChildLoginService:
+        return ChildLoginService(
+            uow=self._uow(),
+            users=UserRepository(self._session),
+            players=PlayerRepository(self._session),
+            player_service=self.players(),
+            hasher=self._deps.hasher,
+            issuer=self._issuer(),
+            audit=self._audit(),
+            verify_ttl=timedelta(hours=self._deps.settings.email_verify_ttl_hours),
         )
 
     def trainer_players(self) -> TrainerPlayersService:

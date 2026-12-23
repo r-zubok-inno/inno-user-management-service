@@ -917,3 +917,131 @@ The code is correct in every case tried, including concurrent calls and races wi
 - Mutations caught by the tests: child check removed (add and remove), parent lock removed, parent-trainer link check removed.
 - Not probed: an impersonated call to the new routes.
 - Branch is level with local `development`. DoD "no uncommitted changes" is not met: the work is uncommitted.
+
+---
+
+# Task 16 review: child login (uncommitted on `aeea27e`, worktree `epic-01-p2-part3`) — 2026-12-23
+
+Scope: `src/services/child_login.py`, `src/core/synthetic_email.py`, `POST /me/players/{player_id}/login`, the login shutdown in `PlayerService.delete`, `resend_verification`, `UserBrief.email`, the spec change and the new tests.
+
+## Summary
+Creation and removal work as specified, including concurrent creates and races with removal and parent erasure. The one Major is that an impersonating admin can set a child's password and keep using that login after the impersonation ends. 0 Critical, 1 Major, 7 Minor.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- [x] **An impersonating admin can create credentials that outlive the impersonation** - `src/api/v1/me/players.py:197` (`create_child_login`), `src/services/child_login.py:99`. Reproduced: an admin impersonating a parent created a child login with a chosen password, exited, and signed in as the child. That session has no `act` claim, so it is not limited to 60 minutes and its requests are not audited as impersonation. The `player.child_login_created` row names only the parent; `act_user_id` and `request_id` are empty. Only the separate `impersonation.request` row shows the admin.
+  **Fix:** reject the route when `principal.act` is set (`403 IMPERSONATION_FORBIDDEN`), and add the code to the spec and a test. The spec currently uses that code only for `/admin/*`, so the spec owner should confirm. If support staff must be able to do this, at least pass `act_user_id` and `ctx` to the audit record, as `TrainerPlayersService` does.
+
+### Minor (Consider)
+- [ ] **A removed child's username and email stay taken** - `src/services/players.py:251` (`_disable_child_login`). Reproduced: after removing and re-adding a dependent, the same username returns `USERNAME_TAKEN` and the same email returns `EMAIL_TAKEN`. The parent has no way to release them, and the child's real email stays stored until the parent is erased. The spec does not cover this.
+  **Fix:** decide the rule. Either release both on removal (`username = None`, a synthetic email), or state in the spec that they stay reserved.
+- [ ] **Removal can fail with a deadlock while the child refreshes a session** - `src/services/players.py:255-259`. `delete` locks the user row and then the tokens; `refresh` locks the token and then needs the user row for the insert. Reproduced with a forced pause in `refresh`: PostgreSQL aborts `delete`, the transaction rolls back, and the dependent and its login stay active. The error is not translated, so the client would get a 500; a retry is safe. Admin deactivation already has the same problem, so this is an existing pattern that now also affects `delete`.
+  **Fix:** make refresh take the user row lock before the token lock, which fixes both paths. Add a race test.
+- [ ] **Open impersonation sessions of the child are not closed** - `src/services/players.py:251`. Admin deactivation and erasure call `close_for_targets`; removal does not. The token is refused while the login is inactive, but the session row stays open. Reproduced: after an admin reactivated the login, the old impersonation token worked again.
+  **Fix:** call `close_for_targets([child.id], now, "deactivated")` in the same transaction.
+- [ ] **No specific rate limit on the new route** - `src/api/v1/me/players.py:179`. Only the default 300 requests per minute applies. Each call that passes the first checks runs zxcvbn and argon2, and `USERNAME_TAKEN` / `EMAIL_TAKEN` show whether an account exists. 25 calls in a row were all answered with 409.
+  **Fix:** add a per-parent `RateRule`, checked before hashing.
+- [x] **The new route is missing from the R-01 list** - `tests/e2e/test_r01_super_admin_forbidden.py:30`. It returned `403 FORBIDDEN` for a direct super_admin token in a probe.
+  **Fix:** add the entry.
+- [x] **Several behaviours are not protected by tests** - `tests/integration/test_child_login.py`, `tests/e2e/test_me_players.py`. The mutation table below lists the changes that leave the 76 related tests green. The most useful to cover: a child calling this route must get `403 CHILD_FORBIDDEN` (FR-036 asks for a 403 test on each blocked endpoint; the current e2e test only calls `POST /me/players`), the password must not be based on the username or child's name, and both audit rows must exist.
+  **Fix:** add those three tests, and one race test for the owner and dependent locks.
+- [ ] **A child without a real email has no way to recover a password** - `src/services/child_login.py:76`. A synthetic address cannot receive a reset, and a second `POST` returns `INVALID_STATE_TRANSITION`. The parent's only option is to remove and re-add the dependent, which also loses the username. This is a gap in the spec, not a defect in the code.
+  **Fix:** record it as an open item, for example a parent-initiated password reset.
+
+### Status of earlier findings
+- Closed: a removed dependent's login stayed active with live refresh tokens.
+- Closed: `delete` called the cache directly, so a Redis failure after commit returned 500. It now uses `invalidate_after_commit`, though no test covers this.
+
+### Positive Notes
+- The implementation improves on the plan: it locks the owner before the dependent, checks that the owner is active, takes the token lifetime from settings, and includes the email in the password policy inputs.
+- Policy checks and hashing run outside any transaction, and the state is checked again under locks afterwards.
+- Taken usernames and emails rely on the unique constraints, so there is no check-then-insert race.
+- `resend_verification` skips synthetic addresses, which the plan did not cover.
+
+## Verification Evidence
+- Worktree: `uv run pytest -q` 444 passed, 1 existing warning; `uv run ruff check .` passed; `uv run ruff format --check .` 167 files formatted; `uv run mypy src tests` no issues in 163 files.
+- Probes in a scratch copy against PostgreSQL 16; the probe tests are not in the repository:
+
+| Case | Result |
+|---|---|
+| 5 concurrent creates for one dependent (3 runs) | 1 created, 4 `INVALID_STATE_TRANSITION` |
+| Create during removal | Removal wins; create returns `NOT_FOUND`; no user left behind |
+| Create during parent erasure | Erasure wins; create returns `NOT_FOUND` |
+| Removal during parent erasure (3 runs) | Erasure wins; login erased; no live tokens |
+| Refresh paused before its insert, then removal or admin deactivation | Deadlock; the removal or deactivation is rolled back |
+
+- Mutations, run against the three related test files (76 tests):
+
+| Change | Result |
+|---|---|
+| Owner status check removed | 1 failed |
+| Login status not set to inactive | 2 failed |
+| Refresh families not revoked | 1 failed |
+| Cache not invalidated on removal | 1 failed |
+| `forbid_child` removed | not detected |
+| Owner, dependent or child row lock removed (each separately) | not detected |
+| Password policy inputs dropped | not detected |
+| Either audit action renamed (each separately) | not detected |
+| Cache called directly on removal | not detected |
+| Parent's timezone not copied | not detected |
+
+- DoD "no uncommitted changes" is not met: the work is uncommitted.
+
+---
+
+# Task 16 follow-up review: impersonation block on child login (uncommitted on `aeea27e`) — 2026-12-23
+
+Scope: `forbid_impersonation` in `src/api/deps.py`, its use on `POST /me/players/{player_id}/login`, the spec changes, the R-01 test entries, and the child login tests added after the previous review.
+
+## Summary
+The Major from the Task 16 review is fixed: an impersonated token gets `403 IMPERSONATION_FORBIDDEN`, no child login is created, and the attempt is still audited. No new Critical or Major issues. 0 Critical, 0 Major, 3 new Minor; 5 Minor from the previous review stay open.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **The impersonation check exists twice** - `src/api/deps.py:165` (`forbid_impersonation`) and `:173` (`require_admin`). Same condition, code and message.
+  **Fix:** let `require_admin` depend on `forbid_impersonation`. FastAPI resolves it before the role check in the body, so the order stays the same.
+- [ ] **The API spec still lists the route as undelivered P4 work** - `specs/api-designer-spec.md:1013` (endpoint index) and `:1021` (open item "Kept in P4; revisit when planning P2"). It was built in P2 (plan decision P2-D7).
+  **Fix:** move the index row to P2 and close the open item.
+- [ ] **Two behaviours still have no test** - `src/services/child_login.py` (`timezone=owner_profile.timezone`) and `src/services/players.py` (`invalidate_after_commit` in `delete`). Replacing either leaves the 67 related tests green.
+  **Fix:** assert the child's timezone against a parent with a non-default one, and that `delete` succeeds when Redis fails after commit.
+
+### To confirm
+- R-01 in `specs/architect-architecture.md` now has an exception: support staff cannot create a child login for a parent at all. The previous review asked the spec owner to confirm this; no confirmation is recorded in the task docs or specs.
+
+### Status of the previous Task 16 findings
+- Closed: impersonating admin could create lasting credentials (Major); route missing from the R-01 list; untested behaviours, except the two listed above.
+- Open (Minor): removed child's username and email stay taken; possible deadlock between removal and refresh; child impersonation sessions not closed on removal; no specific rate limit on the route; no password recovery for a child without a real email.
+
+### Positive Notes
+- The check runs before the service, so a blocked call does no hashing and reveals nothing about the dependent or username.
+- The new test asserts the stored state and the audit row, not only the status code.
+- The lock tests use real committed transactions, and each fails when its lock is removed.
+
+## Verification Evidence
+- Worktree: `uv run pytest -q` 455 passed, 1 existing warning; `ruff check .` passed; `ruff format --check .` 168 files formatted; `mypy .` no issues in 164 files.
+- Probes in a scratch copy (not in the repository): impersonated parent and trainer, with the original and a refreshed token, with a valid and an empty body, all got `403 IMPERSONATION_FORBIDDEN` with `X-Impersonated-By`. No token: `401 UNAUTHENTICATED`.
+- Mutations, run against the four related test files (67 tests):
+
+| Change | Result |
+|---|---|
+| `forbid_impersonation` removed from the route | 1 failed |
+| super_admin allowed on the `/me/players` routes | 8 failed |
+| `forbid_child` removed | 1 failed |
+| Owner, dependent or child row lock removed (each separately) | 1 failed each |
+| Password policy inputs dropped | 3 failed |
+| Either audit action renamed (each separately) | 1 failed each |
+| Parent's timezone not copied | not detected |
+| Cache called directly on removal | not detected |
+
+- DoD "no uncommitted changes" is not met: the work is uncommitted, including 4 untracked files.
