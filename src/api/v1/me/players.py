@@ -10,9 +10,12 @@ from src.api.v1.common.pagination import PageDep
 from src.api.v1.common.responses import error_responses
 from src.api.v1.common.schemas import CursorPage
 from src.api.v1.me.player_schemas import (
+    AddTrainerLinkRequest,
     CreateDependent,
     PlayerProfileResponse,
+    TrainerLinkOut,
     UpdateDependent,
+    to_link_out,
     to_player_response,
 )
 from src.core.errors import ErrorCode
@@ -127,4 +130,44 @@ async def update_player(
 )
 async def delete_player(player_id: UUID, principal: _PlayerDep, service: _ServiceDep) -> Response:
     await service.delete(principal.user_id, player_id)
+    return Response(status_code=HTTPStatus.NO_CONTENT)
+
+
+@router.post(
+    "/{player_id}/trainers",
+    response_model=TrainerLinkOut,
+    summary="Link a dependent to one of my trainers",
+    operation_id="players_add_trainer",
+    responses={HTTPStatus.CREATED: {"model": TrainerLinkOut}}
+    | error_responses(ErrorCode.CHILD_FORBIDDEN, ErrorCode.NOT_FOUND, ErrorCode.VALIDATION_ERROR),
+)
+async def add_trainer_link(
+    player_id: UUID,
+    body: AddTrainerLinkRequest,
+    principal: _PlayerDep,
+    service: _ServiceDep,
+    response: Response,
+) -> TrainerLinkOut:
+    link, is_new = await service.add_trainer(principal.user_id, player_id, body.trainer_id)
+    response.status_code = HTTPStatus.CREATED if is_new else HTTPStatus.OK
+    return to_link_out(link)
+
+
+@router.delete(
+    "/{player_id}/trainers/{trainer_id}",
+    status_code=HTTPStatus.NO_CONTENT,
+    response_class=Response,
+    summary="Unlink a dependent from a trainer (soft)",
+    operation_id="players_remove_trainer",
+    responses=error_responses(
+        ErrorCode.CHILD_FORBIDDEN,
+        ErrorCode.NOT_FOUND,
+        ErrorCode.ACTIVE_COMMITMENTS,
+        ErrorCode.NOT_AVAILABLE,
+    ),
+)
+async def remove_trainer_link(
+    player_id: UUID, trainer_id: UUID, principal: _PlayerDep, service: _ServiceDep
+) -> Response:
+    await service.remove_trainer(principal.user_id, player_id, trainer_id)
     return Response(status_code=HTTPStatus.NO_CONTENT)

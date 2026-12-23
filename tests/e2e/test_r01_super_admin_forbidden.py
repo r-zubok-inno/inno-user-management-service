@@ -36,6 +36,8 @@ _ROLE_GATED_ROUTES = [
     (HTTPMethod.GET, f"{_PLAYERS}/{uuid4()}", None),  # player
     (HTTPMethod.PATCH, f"{_PLAYERS}/{uuid4()}", {"display_name": "Leo Doe"}),  # player
     (HTTPMethod.DELETE, f"{_PLAYERS}/{uuid4()}", None),  # player
+    (HTTPMethod.POST, f"{_PLAYERS}/{uuid4()}/trainers", {"trainer_id": str(uuid4())}),  # player
+    (HTTPMethod.DELETE, f"{_PLAYERS}/{uuid4()}/trainers/{uuid4()}", None),  # player
 ]
 
 

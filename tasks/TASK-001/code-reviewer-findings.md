@@ -863,3 +863,57 @@ The leak is fixed at the engine, so the application log and the server log are b
 
 - A real uvicorn process and the arq worker log path were not run.
 - File naming follows the skill-prefix convention. This file is an uncommitted change after the review.
+
+---
+
+# Task 15 review: child-trainer links (uncommitted on `b6bae1f`, worktree `epic-01-p2-part2`) — 2026-12-23
+
+Scope: `add_trainer` and `remove_trainer` in `src/services/players.py`, the two `/me/players/{player_id}/trainers` routes, `AddTrainerLinkRequest` and the new tests.
+
+## Summary
+The code is correct in every case tried, including concurrent calls and races with trainer deactivation and parent erasure. The one Major is a test gap: the ownership check on both new routes can be removed and the tests for this feature still pass. 0 Critical, 1 Major, 5 Minor.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- [ ] **No test covers another parent's dependent on the new routes** - `src/services/players.py` (`add_trainer`, `remove_trainer`), `tests/e2e/test_me_players.py`. With the ownership check removed from either method in a scratch copy, all 59 tests in the two changed test files still pass. The code is correct today, but a regression would let one parent change the trainers of another parent's child. The requirements ask for one cross-tenant `404` test per tenant-scoped route.
+  **Fix:** add an e2e test where a second parent, linked to the same trainer, calls POST and DELETE on the first parent's dependent. Expect `404` and unchanged links. The shared trainer matters: without it, POST returns `404` from the trainer check instead.
+
+### Minor (Consider)
+- [ ] **The new routes are missing from the R-01 list** - `tests/e2e/test_r01_super_admin_forbidden.py:30` (`_ROLE_GATED_ROUTES`). The other five `/me/players` routes are there. Both new routes returned `403 FORBIDDEN` when added in a scratch copy.
+  **Fix:** add the two entries.
+- [ ] **Three behaviours are not protected by tests** - `src/services/players.py`. Each of these changes leaves the 59 tests green: not refreshing `linked_at` on reactivation; calling the cache directly instead of through `invalidate_after_commit`; returning `404` instead of success when a concurrent unlink wins.
+  **Fix:** advance the clock and assert `linked_at` after reactivation; make `PrincipalCache.invalidate` raise a `RedisError` and assert success; end the link from `rsvp.on_call`, or with a second session, and assert no error.
+- [ ] **Reactivation keeps the old link source** - `src/services/players.py` (`add_trainer`). A link created through a share link and then restored by the parent still has `source = share_link` (reproduced), although `linked_at` is new. The spec does not say which is right.
+  **Fix:** decide whether `source` means first or latest origin. If latest, set `source = PARENT` and clear `share_link_id`. Otherwise, add a short comment.
+- [ ] **The spec omits two status codes for POST and one for DELETE** - `specs/api-designer-spec.md:618`. The routes also return `403 CHILD_FORBIDDEN` (both) and `422 VALIDATION_ERROR` (POST).
+  **Fix:** add them to the status code line.
+- [ ] **One parametrised test holds two different setups** - `tests/integration/test_player_service.py` (`test__players__add_trainer_needs_an_active_trainer_linked_to_the_parent`). `status=None` means "active but not linked", and an `if/else` builds each case.
+  **Fix:** split it into two tests.
+
+### Status of earlier findings
+- Still open, existing code: `delete` calls `self._cache.invalidate` directly, so a Redis failure after the commit returns 500. The new methods already use `invalidate_after_commit`, so `delete` can do the same.
+
+### Positive Notes
+- The implementation corrects the plan where merged work changed the rules: it locks the parent, takes the R-02 `FOR SHARE` lock on the trainer, and calls RSVP with no transaction open.
+- `remove_trainer` rereads the link under a lock after the RSVP call.
+- Unlinking does not require the parent to be still linked to the trainer, or the trainer to be active, so a parent can always clean up.
+
+## Verification Evidence
+- Worktree: `uv run pytest -q` 425 passed, 1 existing warning; `uv run ruff check .` passed; `uv run ruff format --check .` 164 files formatted; `uv run mypy src tests` no issues in 160 files.
+- Probes in a scratch copy against PostgreSQL 16; the probe tests are not in the repository:
+
+| Case | Result |
+|---|---|
+| 6 concurrent adds | 1 reported as new, 5 as existing; one active link |
+| 6 concurrent removes | No errors; link inactive |
+| Trainer deactivated during an add | Deactivation waits; both succeed |
+| Parent erased during an add | Erasure waits; link ends inactive |
+| Redis failure after commit, add and remove | Both succeed and log a warning |
+
+- Mutations caught by the tests: child check removed (add and remove), parent lock removed, parent-trainer link check removed.
+- Not probed: an impersonated call to the new routes.
+- Branch is level with local `development`. DoD "no uncommitted changes" is not met: the work is uncommitted.

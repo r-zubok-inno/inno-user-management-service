@@ -13,7 +13,7 @@ from src.repositories.players import LinkRow, PlayerRepository
 from src.repositories.tenancy import TenancyRepository
 from src.repositories.users import UserRepository
 from src.services.commitments import CommitmentGuard
-from src.services.principal_cache import PrincipalCache
+from src.services.principal_cache import PrincipalCache, invalidate_after_commit
 
 MIN_AGE = 1
 _DELETE_ATTEMPTS = 3
@@ -187,6 +187,52 @@ class PlayerService:
             raise DomainError(ErrorCode.NOT_AVAILABLE, "Links keep changing; retry the request.")
         if login_user_id is not None:
             await self._cache.invalidate(login_user_id)
+
+    async def add_trainer(
+        self, owner_id: UUID, player_id: UUID, trainer_id: UUID
+    ) -> tuple[LinkRow, bool]:
+        """Returns the link and whether it is new (reactivation counts as new)."""
+        async with self._uow.begin():
+            await self.forbid_child(owner_id)
+            await self._lock_active_owner(owner_id)
+            profile = await self._owned(owner_id, player_id, for_update=True)
+            if trainer_id not in await self._tenancy.player_trainer_ids(owner_id):
+                raise _not_found()
+            # Blocks erasure and deactivation of the trainer until commit (TASK-002 R-02).
+            if not await self._users.lock_active_trainer_for_share(trainer_id):
+                raise _not_found()
+            link = await self._players.get_link(trainer_id, profile.id, for_update=True)
+            is_new = link is None or link.status is LinkStatus.INACTIVE
+            if link is None:
+                self._players.add_link(_new_link(trainer_id, profile.id, self._clock.now()))
+            elif link.status is LinkStatus.INACTIVE:
+                link.status = LinkStatus.ACTIVE
+                link.linked_at = self._clock.now()
+            links = await self._players.links_for([profile.id])
+            added = next(row for row in links[profile.id] if row.trainer_id == trainer_id)
+            login_user_id = profile.login_user_id
+        if is_new and login_user_id is not None:
+            await invalidate_after_commit(self._cache.invalidate(login_user_id), user_count=1)
+        return added, is_new
+
+    async def remove_trainer(self, owner_id: UUID, player_id: UUID, trainer_id: UUID) -> None:
+        """Soft unlink. The RSVP call runs with no transaction open, as in `delete`."""
+        async with self._uow.begin():
+            await self.forbid_child(owner_id)
+            await self._owned(owner_id, player_id)
+            link = await self._players.get_link(trainer_id, player_id)
+            if link is None or link.status is LinkStatus.INACTIVE:
+                raise _not_found()
+        await self._commitments.ensure_none(player_id, [trainer_id])
+        async with self._uow.begin():
+            profile = await self._owned(owner_id, player_id, for_update=True)
+            link = await self._players.get_link(trainer_id, player_id, for_update=True)
+            if link is None or link.status is LinkStatus.INACTIVE:
+                return  # lost a race with another unlink: the end state is the requested one
+            link.status = LinkStatus.INACTIVE
+            login_user_id = profile.login_user_id
+        if login_user_id is not None:
+            await invalidate_after_commit(self._cache.invalidate(login_user_id), user_count=1)
 
     async def forbid_child(self, user_id: UUID) -> None:
         """Shared with the link and child-login operations."""

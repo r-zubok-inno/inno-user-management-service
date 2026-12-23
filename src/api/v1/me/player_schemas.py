@@ -52,6 +52,10 @@ class UpdateDependent(StrictRequest):
         return field_value
 
 
+class AddTrainerLinkRequest(StrictRequest):
+    trainer_id: UUID
+
+
 class TrainerLinkOut(BaseModel):
     trainer_id: UUID
     business_name: str
