@@ -151,3 +151,33 @@
 - `hide_parameters` hides SQL parameters only. A driver message (for example PostgreSQL `DETAIL: Key (...)` on an unhandled integrity error) can still carry values into logs (not probed).
 - `specs/api-designer-spec.md` does not mention the NUL rule.
 - Earlier minor review findings remain open (not re-probed).
+
+---
+
+## Verification Report: DB error exposure tests
+
+**Tier:** Standard
+**Date:** 2026-12-23
+**Branch:** feature/epic-01-p2 (`3359a83` plus uncommitted files; 3 ahead of local `development`, 0 behind)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL | `tests/integration/test_db_error_exposure.py` (untracked), `code-reviewer-findings.md`; this report adds `verify-report.md` |
+| 2 | File naming | PASS | `tasks/` and `specs/` files are skill-prefixed (README/MANIFEST exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run pytest --cov=src`: 401 passed, 2 xfailed (strict), 1 warning |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 162 files formatted |
+| 7 | mypy | PASS | `mypy .`: no issues in 158 source files |
+| 8 | Coverage | PASS | 99% total; new test file covers the `create_engine` error output |
+| 9 | OWASP review | WARN | A09: the two xfail cases show driver messages (constraint `DETAIL`, asyncpg argument value) still carry row values. Accepted as Minor in the review of `3359a83`; it found no HTTP path (not re-probed here) |
+| 10 | GOLDEN-PRINCIPLES review | PASS | No blocking deviations in the new test file |
+
+**Result:** FAIL on the DoD Minimum only (uncommitted files); all automated gates pass
+
+### Blocking Issues
+- Commit the new test and the task docs.
+
+### Non-blocking, open
+- Driver messages can carry personal data into logs. The strict xfails will fail the suite once this is fixed, so remove the markers then.
+- Other Minor findings in `code-reviewer-findings.md` were not re-probed.

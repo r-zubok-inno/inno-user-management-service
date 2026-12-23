@@ -633,3 +633,40 @@ The strict `EmergencyContact` fix is correct and tested on POST and PATCH, and t
 - `alembic heads`: single head `0004`. No conflict markers in `src`, `tests`, `specs` or `tasks`.
 - Items marked reproduced or probed were run against a scratch export of `7e864b2`; the probe tests are not in the repository.
 - Working tree was clean before this file was updated.
+
+---
+
+# Review of `3359a83` (NUL rejection, hidden SQL parameters, R-01 tests, branch `feature/epic-01-p2`) — 2026-12-23
+
+Scope: the commit diff against `7e864b2`: `create_engine`, `StrictRequest`, `NoNulStr`, the two admin query parameters and the new tests.
+
+## Summary
+Both Majors from the post-merge review are closed. NUL input now returns 422 on every input tried, and SQL parameters no longer appear in SQLAlchemy errors. One narrower logging gap remains: the driver's own message can still contain row values. No request that triggers it was found. 0 Critical, 0 Major, 4 Minor.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **Driver messages can still put personal data in the logs** - `src/db/session.py:24`, `src/api/errors.py` (`_handle_unexpected`). `hide_parameters` hides only SQLAlchemy's parameter list. Reproduced at engine level with `create_engine`: a NOT NULL violation on `player_profiles` prints `DETAIL: Failing row contains (...)` with the name and school, and an asyncpg argument type error prints the value. `_handle_unexpected` logs the full traceback, so either would reach the log (SEC-04). Severity is Minor because no HTTP path to such an error was found. **Fix:** in the log processor chain, drop `DETAIL:` lines and asyncpg argument values from formatted database exceptions, or log only the error class, SQLSTATE and constraint name plus stack frames for `DBAPIError`. Until then, the comment on `hide_parameters` should say that it does not cover driver messages.
+- [ ] **No test checks the log output** - `tests/unit/test_db_session.py:14`. The test asserts the engine flag, not the outcome. The e2e tests use their own engine from `tests/conftest.py`, which does not set the flag. **Fix:** force a database error through `create_engine` and assert that the formatted exception does not contain a marker value. Add it with the fix above.
+- [ ] **The NUL check does not cover strings inside lists or dicts** - `src/api/v1/common/schemas.py:40`. The validator checks a field only when its value is a string. Nested `StrictRequest` models are covered. No request model has a `list[str]` or `dict` field today, so nothing is exposed, but a future one would be missed without notice. **Fix:** use `NoNulStr` as the item type when such a field is added, and say so in the comment.
+- [ ] **The rule is not in the API contract** - `specs/api-designer-spec.md`. Add one line to the common conventions: strings that contain U+0000 return `422 VALIDATION_ERROR`.
+
+### Status of earlier findings
+- Closed: NUL character causing a 500 with personal data in the log; R-01 tests for `/me/players`.
+- Not touched by this commit, still open: all six Minors of the post-merge review (`EmergencyContactOut` strictness, contact content rules, DELETE returning 500 after commit on a Redis failure, JSON `null` for an absent contact, spec and `responses=` gaps, smaller leftovers). They were not re-probed.
+
+### Positive Notes
+- The check sits in the shared request base class, so every request body gets it, and the error names the exact field, including nested ones.
+- The R-01 cases send valid bodies, so only the role check can reject them. The impersonation test checks the owner, the response header and the exact audit row.
+
+## Verification Evidence
+- On `3359a83` with a clean tree: `uv run pytest -q` 400 passed, 1 existing warning; `uv run ruff check .` passed; `uv run ruff format --check .` 161 files formatted; `uv run mypy .` no issues in 157 files; `alembic heads` single head `0004`; 0 commits behind local `development`.
+- HTTP probes on a scratch export of the commit, all 422: NUL in a body key, date, UUID list item, login identifier, path id, both cursors and the admin `query`; a lone surrogate in a body value and key.
+- Driver message probes ran on PostgreSQL 16 through `create_engine`, not over HTTP. The probe tests are not in the repository.
+- DoD Minimum: this file is an uncommitted change after the review.
