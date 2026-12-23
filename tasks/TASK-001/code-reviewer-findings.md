@@ -291,3 +291,205 @@ The three Task 8 minors are fixed correctly. `_constraint_name` reads the asyncp
 - `uv run ruff check src tests`: All checks passed. `ruff format --check`: 114 files already formatted.
 - `uv run mypy src tests`: no issues in 114 source files.
 - `uv run pytest -q`: 198 passed, 1 warning (JWT test key length, pre-existing).
+
+---
+
+# Phase C review fixes + Task 13 review (3115d34, 80af6b7) — 2026-12-15
+
+## Summary
+
+All four Phase C items are fixed correctly. `OneTimeTokenIssuer` is now built only in `ServiceBuilder._issuer`; `build_auth_service`/`build_profile_service` are gone, and `_cache`/`_audit` now have callers (`auth()`, `players()`). `decode_cursor` rejects naive timestamps with the same `VALIDATION_ERROR`. `/me/contexts` has the three edge-case tests (no links, D11 dependent-only link, inactive trainer). Migration 0003 renames the double-prefixed 0001 check constraints through a new revision instead of editing the released 0001, and a catalog test pins the names. Task 13 matches the plan and FR-032/FR-033: an `_EDITABLE` allowlist on update (no mass assignment), `404` for foreign profiles and unlinked trainers (no enumeration), soft delete that deactivates links, and principal-cache invalidation for a child login. 0 Critical, 1 Major, 8 Minor.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- [ ] **External RSVP call runs inside the DB transaction while row locks are held** - `src/services/players.py:138-149` (`delete`) and `:170-175` (`_ensure_no_commitments`). `delete` takes `FOR UPDATE` on the profile and every active link, then calls `RsvpGateway.has_future_paid_commitments` once per link, one after another. With the stub this costs nothing. Once the Epic-02 adapter makes network calls, a slow or hanging RSVP service holds a pooled connection and the row locks for the whole time. That blocks concurrent link changes for this player and can use up the pool. The locks give no consistency benefit here, because they cannot stop a booking on the RSVP side anyway. Task 15 (link removal) will reuse the same pattern. **Fix:** (a) add a bounded timeout to the port contract (adapter-level `asyncio.timeout`, fail as `NOT_AVAILABLE`); (b) read the active trainer ids and check commitments *before* the locking transaction, then lock and deactivate; (c) add a batch port method `has_future_paid_commitments(player_profile_id, trainer_ids)` so a player with N links makes one call, not N. Record the remaining check-then-act gap against RSVP in the spec.
+
+### Minor (Consider)
+- [ ] `src/services/players.py:124-136` (`update`): keys outside `_EDITABLE` are ignored silently, and no test covers it. The allowlist is the mass-assignment control, so pin it with a test: `update(..., {"owner_user_id": other.id, "is_dependent": False})` must leave both fields unchanged. Raising `ValueError` on unknown keys would also catch route/schema drift; the schema already rejects extra fields.
+- [ ] `src/services/players.py:124-136`: renaming a dependent, or changing their birth date, to match an existing sibling skips the `DUPLICATE_PLAYER` check, so the create-time rule can be bypassed through PATCH. FR-032 only says "create", so either run `has_duplicate` (excluding `player_id`) when `display_name`/`birth_date` change, or record that PATCH is exempt on purpose.
+- [ ] `src/repositories/players.py:84`: `func.lower(col) == display_name.lower()` mixes Python and Postgres case folding, which differ for some Unicode input (for example `ẞ`, Turkish `İ`, depending on collation). Use `func.lower(PlayerProfile.display_name) == func.lower(display_name)`. Also consider trimming and collapsing whitespace, so `"Mia  Doe "` counts as the same name as `"Mia Doe"`.
+- [ ] `src/services/players.py:148-149` (`delete`): a dependent with a child login keeps an ACTIVE `users` row and live refresh families. The child loses all contexts (the profile is inactive), but can still authenticate and rotate. Revoke the child's refresh families in the same transaction (or set the login user INACTIVE) when Task 16 lands, and add a test.
+- [ ] `tests/integration/test_player_service.py:146-160`: all three dependents are created inside the test's outer transaction, so `created_at = now()` is the same for each. Ordering therefore rests only on the uuid7 `id` tiebreaker, and the test would not detect a wrong `created_at` sort. The second page is also never fetched. Advance created_at explicitly (or insert through the factory with distinct timestamps) and follow `cursor` to the last page, asserting `None`.
+- [ ] Missing service tests: `delete` deactivates links (`status=INACTIVE`) and calls `PrincipalCache.invalidate` for a child login; `delete` by a child login returns `CHILD_FORBIDDEN`; `create` with a duplicate in `trainer_ids` makes a single link (`dict.fromkeys`).
+- [ ] `src/repositories/players.py:35,62,124`: `own_profile`, `get_linked_player` and `get_link` have no callers yet (they belong to Tasks 15-16). This is the same YAGNI point raised for `_cache`/`_audit` in the Phase C review: add them in the task that first uses them, so they arrive with tests.
+- [ ] `src/services/factory.py:41`: the `ServiceBuilder` docstring ("every service added after P1") is out of date now that `auth()` and `profile()` live there. Change it to "single per-request construction point for all services".
+- Still open from earlier reviews: `PlayerView.links` / `ContextView` hold mutable lists in frozen dataclasses; plaintext `emergency_contact` PII (GDPR erasure is P3); no rate limit on `/auth/switch-context`.
+
+### Positive Notes
+- `create` checks `trainer_ids ⊆ player_trainer_ids(owner)` and returns `404` (not `403`) for a foreign or unknown trainer. This meets FR-032 and does not reveal whether a trainer exists.
+- `get_owned_dependent` puts ownership, `is_dependent` and `is_active` into one predicate. A parent's own (non-dependent) profile cannot be edited or deleted through `/me/players/{id}`.
+- `delete` checks commitments on every link before it changes anything, so a blocked delete leaves no partial deactivation. It uses `populate_existing` with `FOR UPDATE` to avoid stale identity-map state, and invalidates the cache after commit.
+- `list_dependents` runs 2 queries per page whatever the page size (`links_for` batches with `IN`), so there is no N+1.
+- `age_in_years` is a pure function. Its tests cover boundary days, a future date and a leap-day birthday, and the service takes "today" from the injected `Clock`.
+- 0003 is a forward migration with a symmetric downgrade. The f-string SQL uses only module constants, so there is no injection path.
+
+## Verification Evidence
+- `uv run ruff check .` — All checks passed
+- `uv run ruff format --check .` — 123 files already formatted
+- `uv run mypy src tests` — no issues found in 119 source files
+- `uv run pytest -q` — 221 passed, 1 warning (JWT test key length, already present before these commits)
+- File naming: findings appended to `tasks/TASK-001/code-reviewer-findings.md` (skill-prefixed).
+
+---
+
+# Task 13 review fixes (uncommitted, worktree `feature/epic-01-p2`) — 2026-12-15
+
+## Summary
+
+The Major and four of the Minor items from the previous review are addressed. `delete` now runs in three phases: an unlocked read of trainer ids, an RSVP check with no transaction open, then a locked re-read that deactivates only if no new link appeared, with up to 3 attempts. The RSVP port takes `trainer_ids: Sequence[UUID]` (one call per player) and the call is bounded by `asyncio.timeout` mapped to `NOT_AVAILABLE`. `PATCH` runs the duplicate check (excluding self) when name or birth date change. `has_duplicate` folds case on both sides in Postgres. Tests now pin the `_EDITABLE` allowlist, PATCH duplicates, one batched RSVP call outside a transaction, the timeout path, link deactivation plus cache invalidation, child-login `CHILD_FORBIDDEN` and `trainer_ids` dedup. 0 Critical, 2 Major, 5 Minor.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- [ ] **Explicit `null` in PATCH breaks invariants; the new duplicate check hides it with `str()`** - `src/services/players.py:138-154`. `UpdateDependent` (spec line 564) declares `display_name`, `birth_date` and `gender` as `X | None = None`, so `model_dump(exclude_unset=True)` passes an explicit `null` through. Results: `{"birth_date": null}` skips `_check_age` (it only runs for `isinstance(..., date)`), falls back to the old birth date for the duplicate check, then `setattr` writes `None`. `player_profiles.birth_date` is nullable (`src/models/profiles.py:98`), so a dependent ends up with no birth date and the 1-18 rule is bypassed. `{"display_name": null}` runs the duplicate check against the literal string `"None"` (`str(new_name)`), then fails the NOT NULL constraint at flush, which gives a 500 unless the UoW translates not-null violations. `{"gender": null}` fails the same way. The `setter` loop itself predates this change, but this change touches the block and the `str()` call hides the type mismatch from mypy. **Fix:** reject `None` for non-nullable fields before applying changes, for example `_NON_NULLABLE = frozenset(("display_name", "birth_date", "gender"))` and raise `DomainError(ErrorCode.VALIDATION_ERROR, ...)` with field details when `changes.get(name) is None` for a key in that set and present in `changes`. Alternatively, add a `model_validator` on `UpdateDependent` when the route is built, but keep the service guard because the service is the invariant owner. Narrow `new_name` with `isinstance(..., str)` instead of `str(...)`. Add tests for all three fields.
+- [ ] **Contract drift: the spec does not reflect the new behaviour** - `specs/api-designer-spec.md:600-601`. `PATCH /me/players/{id}` lists `200, 404, 422` only, with no `409 DUPLICATE_PLAYER` and no `allow_duplicate` query parameter, although the service now has both. `DELETE` does not list `502 NOT_AVAILABLE` (RSVP timeout and "links keep changing"). The previous review also asked to record the remaining RSVP check-then-act gap in the spec. At the moment it is only in a docstring, and no spec or plan mentions it. **Fix:** update the PATCH and DELETE rows, and add the check-then-act gap and the 3 s RSVP budget to the Epic-02 boundary section (P2-D6), so Epic-02 knows it has to close the gap on its own side.
+
+### Minor (Consider)
+- [ ] The retry loop in `delete` (`src/services/players.py:165-181`) has no test. Neither the "new link appeared between phase 1 and phase 3, then re-check" path nor the exhaustion path (`NOT_AVAILABLE` after `_DELETE_ATTEMPTS`) is covered, and this is the part of the fix most likely to regress. `FakeRsvpGateway.on_call` is synchronous, so it cannot insert a link. Make it `Callable[[], Awaitable[None]]` (or add an async hook), use it to call `link_player(...)` on the first call, and assert `len(rsvp.calls) == 2` plus the second call's trainer set. For exhaustion, insert a link on every call and assert the error code and that the profile is still active.
+- [ ] `src/services/players.py:181`: "Links keep changing" uses `NOT_AVAILABLE`, which maps to `502 BAD_GATEWAY` (spec: "cross-epic gateway stub"). This is local write contention, not an upstream failure, so a client or a gateway retry policy will read it the wrong way. Use a 409 code (for example `INVALID_STATE_TRANSITION`, or a dedicated `CONCURRENT_MODIFICATION`), or `503` with `Retry-After`.
+- [ ] `src/services/players.py:207-213`: only `TimeoutError` is translated. A real Epic-02 adapter raises transport errors (connection refused, 5xx), and these will surface as `500 INTERNAL_ERROR`. State in the `RsvpGateway` docstring that adapters must raise `DomainError(NOT_AVAILABLE)` for transport failures, or catch the adapter's base exception here once one exists. Note also that a 3 s timeout inside an HTTP request with its own deadline leaves little headroom; this is fine for now, but it belongs in the spec (see Major 2).
+- [ ] `src/services/players.py:17-20` and the timeout test: `_RSVP_TIMEOUT_SECONDS`/`_DELETE_ATTEMPTS` are inserted between `MIN_AGE` and `MAX_AGE`, which splits the pair (keep public constants first, then private). The test changes the timeout with `monkeypatch.setattr(players_module, "_RSVP_TIMEOUT_SECONDS", 0.01)`, which ties it to a private module attribute. Inject `rsvp_timeout: timedelta` through the `PlayerService` constructor (set in `ServiceBuilder`, overridable from config) and drop the monkeypatch.
+- [ ] `src/services/players.py:143-151`: `identity_changed` compares names case-sensitively, while the duplicate rule is case-insensitive. A case-only rename (`"Mia Doe"` -> `"MIA DOE"`) of a profile that was force-created as a duplicate raises `DUPLICATE_PLAYER` unless `allow_duplicate=True`. That is defensible, but decide it on purpose and pin it with a test, or compare `casefold()` values so a case-only rename does not re-trigger the check. Whitespace normalisation (raised in the previous review) is still open.
+
+### Positive Notes
+- The three-phase `delete` is correct. Phase 3 re-reads with `FOR UPDATE` and `populate_existing`, compares `current ⊆ checked` (a removed link does not force a retry, only an added one), and invalidates the cache after commit. `for ... else` keeps `login_user_id` bound, and mypy agrees.
+- `active_links(for_update=False)` makes the lock opt-in instead of hard-wired, which matches the query-options-as-keywords rule.
+- `has_duplicate` builds conditions as a list applied once with `.where(*conditions)`, and `exclude_player_id` keeps the create path unchanged.
+- The "outside a transaction" test is meaningful, not decorative: `ServiceBuilder` shares `db_session`, so `db_session.in_transaction()` inside the RSVP hook observes the service's real transaction state.
+- The mass-assignment test uses `cast` to simulate schema drift, and it asserts that `owner_user_id`, `is_dependent` and `is_active` stay unchanged while an allowed key (`jersey_number`) is applied. This proves the allowlist filters rather than rejects everything.
+- The timeout test asserts the profile is still active after the failure, so a partial deactivation would be caught.
+
+## Verification Evidence
+- `uv run ruff check .`: all checks passed
+- `uv run ruff format --check .`: 123 files already formatted
+- `uv run mypy src tests`: no issues found in 119 source files
+- `uv run pytest -q`: 229 passed, 1 warning (JWT test key length, already present before this change)
+- File naming: findings appended to `tasks/TASK-001/code-reviewer-findings.md` (skill-prefixed).
+
+---
+
+# Task 14 review: `/me/players` CRUD routes (uncommitted, worktree `feature/epic-01-p2`) — 2026-12-15
+
+## Summary
+
+The routes follow the existing `/me` pattern: thin handlers, `require_role(Role.PLAYER)` (which already includes the password-change gate), the service comes from `ServiceBuilder` through `get_player_service`, and `PATCH` passes `model_dump(exclude_unset=True)`. `allow_duplicate` reaches the service on both POST and PATCH. Ownership, the `_EDITABLE` allowlist and the 404-not-403 rule stay in the service, so the HTTP layer adds no authorization gaps. The previous Major about explicit `null` in PATCH is now handled at the schema boundary with a `model_validator`. That validator does not meet the pending spec rule, though (see Major 1), and the spec edits that make this rule are not on this branch (see Major 2). 0 Critical, 2 Major, 6 Minor.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- [ ] **The null guard is a `model_validator`, so `422` details have `field: null`** - `src/api/v1/me/player_schemas.py:41-46`. A `ValueError` raised in a `mode="after"` model validator has `loc == ("body",)`. The validation handler builds `field` from `loc[1:]` (`src/api/error_handlers.py:48`), so `PATCH {"gender": null}` returns `details[0].field = None`. The spec update for this endpoint (uncommitted, main checkout `specs/api-designer-spec.md`, PATCH null rule) requires a `field_validator` because a `model_validator` "yields `field=null`", and it requires `details[].field` to name the field. The e2e test (`tests/e2e/test_me_players.py:114,125`) checks only the status code, so it misses this. **Fix:** replace it with `@field_validator("display_name", "birth_date", "gender", "token_spend_requires_approval")` that raises on `None`. Pydantic runs field validators only for keys the client sent, so omitted fields stay untouched. Assert `null_required.json()["details"] == [{"field": "gender", ...}]`, and add the spec's test obligations: `PATCH {"school": null}` clears it, `PATCH {}` changes nothing.
+- [ ] **The spec and the code live in different checkouts, and PATCH `allow_duplicate` is still undocumented** - The spec edits that list PATCH `409 DUPLICATE_PLAYER` and DELETE `502 NOT_AVAILABLE`, and that define the PATCH null rule, sit uncommitted in the main checkout on the same branch name. They are not in this worktree, so a commit from here ships routes whose contract is in no commit. Even the updated PATCH row still has `-` in the Query column, but the route accepts `allow_duplicate: bool = false` (`src/api/v1/me/players.py:102`). **Fix:** move the spec diff into this worktree (a patch, or a WIP commit cherry-picked across; not a bare `git stash`), add `allow_duplicate: bool = false` to the PATCH row, and commit it together with the routes.
+
+### Minor (Consider)
+- [ ] `src/api/v1/me/players.py:80,93,117`: the OpenAPI `responses=` lists are incomplete. GET/PATCH/DELETE `/{player_id}` and POST leave out `UNAUTHENTICATED`, `FORBIDDEN` and `PASSWORD_CHANGE_REQUIRED`, all of which `require_role` can return. PATCH leaves out `VALIDATION_ERROR`, and DELETE leaves out `NOT_AVAILABLE` (502), which the spec now lists. Generated clients and contract tests take their error surface from this list. **Fix:** declare a shared `_AUTH_ERRORS = (ErrorCode.UNAUTHENTICATED, ErrorCode.FORBIDDEN, ErrorCode.PASSWORD_CHANGE_REQUIRED)` once and splat it into every route, then add the missing codes per route.
+- [ ] `src/api/v1/me/player_schemas.py:9,71`: the API schema module imports `LinkRow` from `src.repositories.players`. That makes the route layer depend on the query layer, which breaks the Routes -> Controllers -> Services -> Queries direction. The service already re-exposes the type through `PlayerView.links`. **Fix:** re-export `LinkRow` from `src.services.players` (or define a service-level `LinkView`) and import it from there.
+- [ ] `src/api/v1/me/player_schemas.py:59-60`: `PlayerProfileResponse.birth_date`/`gender` are `X | None`, while the spec declares them non-null. Dependents always have both (create requires them, and PATCH now rejects `null`), so the OpenAPI schema tells clients about a null case that cannot happen. Either make them non-optional (the profile model is shared with own profiles, which may lack them, so this needs a narrowing step in `to_player_response`), or change the spec to say nullable on purpose.
+- [ ] `src/api/v1/me/players.py:59,102`: `allow_duplicate` is a bare `bool = False`, so OpenAPI shows no description. Use `Annotated[bool, Query(description="Create/rename even if a dependent with the same name and birth date exists")]`. Separately, P2-D4 ignores `Idempotency-Key`. A client that retries a timed-out `POST ?allow_duplicate=true` therefore creates a second dependent, with no server-side guard. That is acceptable under P2-D4, but say so in the spec row ("header ignored until P4") instead of "accepted".
+- [ ] Missing HTTP-level tests in `tests/e2e/test_me_players.py`: another parent's dependent returns `404` on GET/PATCH/DELETE (an IDOR check at the boundary; the service test does not prove that the route passes `principal.user_id` and not something else), `trainer_ids` with an unlinked trainer returns `404`, a child login gets `403 CHILD_FORBIDDEN` on POST/DELETE, and a round trip of `emergency_contact` (`model_dump` -> JSONB -> `EmergencyContact(**...)`). `too_old` (line 77) asserts `error_code` but not the `422` status.
+- [ ] `tests/e2e/test_me_players.py:117-126`: the pagination test has the same weakness as the service test raised earlier. `db_session` joins one outer transaction (`tests/conftest.py:143-157`), so every POST gets the same `now()` for `created_at`, and the order comes only from the uuid7 tiebreaker. A wrong `created_at` sort direction would still pass. Freeze or advance distinct timestamps per insert, or accept the limitation explicitly in a comment.
+
+### Positive Notes
+- Handlers contain no business logic. Request-to-domain mapping (`NewDependent`) happens at the boundary, and the service receives no Pydantic models.
+- `StrictRequest` (`extra="forbid"`, `str_strip_whitespace`) together with `min_length=1` means a whitespace-only `display_name` and unknown fields such as `role` are rejected at the boundary. The e2e test covers the `role` case.
+- `delete` returns a bare `Response(204)` with `response_class=Response`, so FastAPI does not serialise a `null` body.
+- The PATCH duplicate test checks both the blocked and the `allow_duplicate=true` paths through HTTP, which pins the query-parameter wiring end to end.
+- The trainer-role `403` and bad-cursor `422` tests cover the role gate and the cursor validation at the boundary.
+- `list_players` maps through `to_player_response` over a 2-query page (no N+1 added at the route layer).
+
+## Verification Evidence
+- `uv run ruff check .`: all checks passed
+- `uv run ruff format --check .`: 126 files already formatted
+- `uv run mypy src tests`: no issues found in 122 source files
+- `uv run pytest -q`: 234 passed, 1 warning (JWT test key length, already present before this change)
+- File naming: findings appended to `tasks/TASK-001/code-reviewer-findings.md` (skill-prefixed).
+
+---
+
+# Task 14 re-review: null guard, spec move, OpenAPI error lists (uncommitted, worktree `feature/epic-01-p2`) — 2026-12-15
+
+Scope: `src/api/v1/me/player_schemas.py`, `src/api/v1/me/players.py`, `src/api/providers.py`, `src/api/v1/router.py`, `tests/e2e/test_me_players.py`, `specs/api-designer-spec.md` (diff now in this worktree).
+
+## Summary
+The Task 14 Major 1 is fixed correctly. `UpdateDependent` now uses `@field_validator(*_NOT_NULLABLE)`, so `PATCH {"gender": null}` returns `details[0].field == "gender"`, and the e2e test asserts this. The spec diff is now in this worktree. However, the moved spec also rewrites the `PATCH /me` (`UpdateMe`) rule to require a `field_validator`, while `UpdateMe` still uses the `model_validator` (`field: null`). The matching `/me` test update is still only in the main checkout. Committing from here would ship a spec that the code does not satisfy. PATCH `allow_duplicate` is still missing from the spec, and the auth error codes are still missing from the OpenAPI lists. No critical issues. 2 major, 4 minor.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- [ ] **The spec now requires a `field_validator` for `UpdateMe`, but the code still uses a `model_validator`** - `specs/api-designer-spec.md:400` vs `src/api/v1/me/schemas.py:49-54`. The new spec text says `null` for `first_name`/`last_name`/`timezone` returns `422` "with `details[].field` naming the field", using a `field_validator`. `UpdateMe._required_fields_cannot_be_null` is still `@model_validator(mode="after")`. Its error `loc` is `("body",)`, so `src/api/errors.py:48` produces `field=None`, which is the defect just fixed for dependents. The test that would catch it (`test__me_patch__empty_body_changes_nothing`, plus the `details[0].field` assertions for the three null cases) sits uncommitted in the **main checkout** `tests/e2e/test_me_routes.py`. It is not in this worktree, and it would fail against the current `UpdateMe`. This repeats the cross-checkout drift from the previous review in the other direction. **Fix:** in `src/api/v1/me/schemas.py`, replace the model validator with `@field_validator(*_NOT_NULLABLE)` that raises on `None`, the same pattern as `UpdateDependent`. Then drop the unused `model_validator`/`Self` imports. `_known_timezone` already returns `None` for `None`, so check how the two validators on `timezone` are ordered: either merge them, or make the null check run first. Bring the `test_me_routes.py` diff into this worktree and commit all three together. Afterwards, discard the main checkout's now-duplicate `specs/`/`tests/` edits, so the two checkouts do not diverge again. That step is for the user, because it deletes uncommitted work.
+- [ ] **PATCH `allow_duplicate` is still undocumented** - `specs/api-designer-spec.md:601`. The PATCH row's Query column is still `-`. The route accepts `allow_duplicate: bool = False` (`src/api/v1/me/players.py:107`), and the e2e test uses it (`test__me_players__patch_rename_to_duplicate_needs_allow_duplicate`). The 409 description in the same row ("collides with another dependent") implies an override but does not name it. This was the second half of Task 14 Major 2. **Fix:** set the Query cell to `allow_duplicate: bool = false`.
+
+### Minor (Consider)
+- [ ] **OpenAPI error lists still leave out the auth codes** - `src/api/v1/me/players.py:46-52,80,95-100,119-124`. VALIDATION_ERROR (PATCH) and NOT_AVAILABLE (DELETE) were added. POST, GET `/{id}`, PATCH and DELETE still do not declare `UNAUTHENTICATED` (401), `FORBIDDEN` or `PASSWORD_CHANGE_REQUIRED` (403), all of which `require_role(Role.PLAYER)` can return. GET `/me/players` leaves out `PASSWORD_CHANGE_REQUIRED`. The spec does list `401, 403 PASSWORD_CHANGE_REQUIRED` for `PATCH /me`. The task summary says the error lists are "completed", but they are not. **Fix:** add `_AUTH_ERRORS = (ErrorCode.UNAUTHENTICATED, ErrorCode.FORBIDDEN, ErrorCode.PASSWORD_CHANGE_REQUIRED)` and pass `error_responses(*_AUTH_ERRORS, ...)` on all five routes. A small test that walks `app.openapi()["paths"]` under `/api/v1/me/players` and checks that `"401"` is present would stop this from regressing.
+- [ ] **The spec's PATCH test obligation is not met** - `tests/e2e/test_me_players.py`. The spec (line 603) requires "PATCH `{"school": null}` clears it, PATCH `{}` changes nothing". Neither case is tested. They are the counterpart of the guard that just changed: they prove that `field_validator` does not also reject nullable fields, and that `exclude_unset` does not write defaults. **Fix:** create a dependent with `school`/`jersey_number`/`emergency_contact` set, PATCH `{"school": null, "jersey_number": null, "emergency_contact": null}` and assert all three are `None`, then PATCH `{}` and assert `response.json() == before.json()`. Mirror the new `/me` test.
+- [ ] **The null-guard assertion is partial and covers one of four fields** - `tests/e2e/test_me_players.py:136`. `details[0]["field"] == "gender"` does not check that exactly one error is returned, and `display_name`, `birth_date` and `token_spend_requires_approval` have no test. `birth_date: null` is the case that matters most: it is the age-rule bypass from the Task 13 review. **Fix:** parametrise over `_NOT_NULLABLE` and assert `[detail["field"] for detail in response.json()["details"]] == [field]`.
+- [ ] **The validator signature uses `object`** - `src/api/v1/me/player_schemas.py:42`. `field_value: object -> object` is correct, but it goes against the guideline to avoid `object` unless needed. A shared validator over mixed field types does need a wide type, so this is acceptable. A `TypeVar` (`def _f[T](cls, field_value: T | None, info: ValidationInfo) -> T`) would keep the narrowing explicit. Optional.
+- Still open from the Task 14 review: the `LinkRow` import from the repository layer in `player_schemas.py`, nullable `birth_date`/`gender` in `PlayerProfileResponse` against the spec, no description on the `allow_duplicate` Query, the IDOR/child-login/`emergency_contact` round-trip e2e tests, and the pagination test that depends on the uuid7 tiebreaker.
+
+### Positive Notes
+- `field_validator(*_NOT_NULLABLE)` is the right tool. Pydantic does not run it for omitted keys (no `validate_default`), so `exclude_unset` semantics stay intact, and `loc` carries the field name without changes to the error handler.
+- The e2e test now asserts `details[0].field`, which closes the exact gap that let the `model_validator` regression through.
+- The spec now documents the PATCH `409 DUPLICATE_PLAYER` trigger condition, `502 NOT_AVAILABLE` on both DELETE endpoints, and the reason for choosing `field_validator` over `model_validator`. A later refactor is unlikely to undo it unknowingly.
+- `error_responses` groups `VALIDATION_ERROR` and `INVALID_AGE` under one `422` entry, so the OpenAPI output stays valid with several codes on one status.
+
+## Verification Evidence
+- `uv run ruff check .`: all checks passed
+- `uv run ruff format --check .`: 126 files already formatted
+- `uv run mypy src tests`: no issues found in 122 source files
+- `uv run pytest -q`: 234 passed, 1 warning (JWT test key length, already present)
+- Main checkout (`/home/r_zubok/work/courses/inno-user-management-service`): `git status` shows uncommitted `specs/api-designer-spec.md` (the same diff) and `tests/e2e/test_me_routes.py` (+20/-1, not in the worktree).
+- File naming: findings appended to `tasks/TASK-001/code-reviewer-findings.md` (skill-prefixed).
+
+---
+
+# Task 14 third review: `/me/players` CRUD (uncommitted on `0d0220d`, worktree `feature/epic-01-p2`) — 2026-12-23
+
+Scope: `src/api/v1/me/players.py`, `src/api/v1/me/player_schemas.py`, `src/api/providers.py`, `src/api/v1/router.py`, `tests/e2e/test_me_players.py`, `specs/api-designer-spec.md`.
+
+## Summary
+The routes are correct and the gates pass. The main problem is the base: this branch has no commits of its own beyond `development` and is 26 commits behind it, and `development` does not have the `/me/players` routes. The work exists only as uncommitted files here. In a scratch export of `development` with these routes wired in, the full suite passes, so the code itself is compatible. 0 Critical, 2 Major, 7 Minor.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- [ ] **The change sits on a stale base and does not apply to `development`** - `src/api/providers.py`, `src/api/v1/router.py`, `specs/api-designer-spec.md`. `HEAD` (`0d0220d`) is an ancestor of `development` (`6c49fa9`), 26 commits behind. A dry-run patch onto `development` rejects every hunk in `providers.py` and `router.py` (the admin and trainer wiring landed at the same lines). The spec hunks are already there. `code-reviewer-findings.md` was also appended to on both sides. **Fix:** commit the work, then bring in `development`. Keep both sides in `providers.py`/`router.py`, take the `development` version of the spec, keep both sets of findings, and rerun the gates on the result.
+- [ ] **`EmergencyContact` accepts blank values and silently drops unknown keys** - `src/api/v1/me/player_schemas.py:14`. It extends `BaseModel`, not `StrictRequest`, and has no `min_length`. Reproduced: `PATCH {"emergency_contact": {"name": "", "phone": "   ", "bogus": 1}}` returns `200` and stores the blank name and phone. A parent can believe a child has an emergency contact when none is usable, and a misspelled `relationship` key is lost without an error. The code matches the spec model, so the spec needs the same change. **Fix:** use a request model based on `StrictRequest` with `min_length=1` on `name` and `phone`, and update the spec. Keep the response model lenient: it is built from stored rows, and strict validation there would turn an old blank row into a `500`.
+
+### Minor (Consider)
+- [ ] **PATCH `allow_duplicate` is still undocumented** - `specs/api-designer-spec.md:600`; the row on `development` has the same gap. Set the Query cell to `allow_duplicate: bool = false`. Downgraded from Major: the parameter works and is tested, only one table cell is missing.
+- [ ] **OpenAPI error lists still leave out auth codes** - `src/api/v1/me/players.py`, every `responses=`. The list route lacks `PASSWORD_CHANGE_REQUIRED` and `VALIDATION_ERROR` (bad cursor). The other four lack `UNAUTHENTICATED`, `FORBIDDEN` and `PASSWORD_CHANGE_REQUIRED`. On `development`, `IMPERSONATION_EXPIRED` (401) also applies. **Fix:** share one `_AUTH_ERRORS` tuple across the five routes.
+- [ ] **A NUL character in a text field causes an unhandled `DataError` (500)** - reproduced with `PATCH {"school": "a\u0000b"}`. PostgreSQL text cannot store it. The gap is in the shared `StrictRequest`, so other text endpoints are probably affected too (not probed). **Fix:** reject `\x00` in the shared request base so it returns `422`.
+- [ ] **An absent `emergency_contact` is stored as JSON `null`, not SQL `NULL`** - `src/models/profiles.py:105` (existing code, first reachable over HTTP here). Reproduced after both create and clear: `emergency_contact IS NULL` is false and `jsonb_typeof` is `'null'`. API output is right, but SQL reports or retention checks using `IS NULL` would be wrong. Erasure on `development` assigns `None` to the same column. **Fix:** `JSONB(none_as_null=True)`.
+- [ ] **HTTP-level tests are missing** - `tests/e2e/test_me_players.py`. Not covered: another parent's dependent returns `404` on GET/PATCH/DELETE, unlinked `trainer_ids` returns `404`, anonymous returns `401`, child login gets `403 CHILD_FORBIDDEN` on POST/DELETE, and `409 ACTIVE_COMMITMENTS` on DELETE. The first three behaved correctly in a manual probe, so this is a regression-protection gap. The ownership case matters most. `too_old` also asserts only `error_code`, not the `422` status.
+- [ ] **Layering and response nullability** - `player_schemas.py` imports `LinkRow` from the repository layer; import it through the service instead. `PlayerProfileResponse.birth_date`/`gender` are nullable while the spec says non-null; align one with the other.
+- [ ] **Smaller leftovers** - `allow_duplicate` has no OpenAPI description. The spec says `Idempotency-Key` is accepted on POST, but P2-D4 ignores it. The `null_required` assertions in the pagination test duplicate the new parametrised test. The pagination test order still depends on the uuid7 tiebreaker.
+
+### Status of earlier Task 14 findings
+- Resolved: null guard names the field; all four required fields are tested; `PATCH {}` and clearing nullable fields are tested, including an `emergency_contact` round trip.
+- Resolved on `development` (`4f33d81`), not on this branch: `UpdateMe` uses a `field_validator`. Integrating `development` closes it.
+
+### Positive Notes
+- Handlers are thin, and every service call passes `principal.user_id`; foreign profiles return `404` on GET, PATCH and DELETE.
+- `exclude_unset` with field validators gives correct omitted-versus-null behaviour, now well tested.
+- The list route loads links in one batch query, with no N+1.
+
+## Verification Evidence
+- Worktree: `uv run ruff check .` passed; `uv run ruff format --check .` 126 files formatted; `uv run mypy src tests` no issues in 122 files; `uv run pytest -q` 239 passed, 1 existing warning.
+- Scratch export of `development` with these files and minimal wiring: `pytest` 373 passed, 1 warning. Ruff and mypy were not run on that copy.
+- Edge cases above were probed over HTTP against both bases with the same results. Child-login `403` was not probed.
+- DoD Minimum "no uncommitted changes" is not met: the work is uncommitted.

@@ -397,7 +397,7 @@ class UpdateMe(StrictRequest):
     timezone: Timezone | None = None
 ```
 
-Role, status and email are absent, so supplying them returns `422` (`extra="forbid"`). Omitted fields are unchanged. Explicit `null` clears `phone` and `school`; `null` for `first_name`, `last_name` or `timezone` returns `422 VALIDATION_ERROR`. Implementation rule: distinguish omitted from `null` with `model_fields_set`, never `is None`. Test obligation: PATCH `{"phone": null}` clears it, PATCH `{}` changes nothing.
+Role, status and email are absent, so supplying them returns `422` (`extra="forbid"`). Omitted fields are unchanged. Explicit `null` clears `phone` and `school`; `null` for `first_name`, `last_name` or `timezone` returns `422 VALIDATION_ERROR` with `details[].field` naming the field. Implementation rule: a `field_validator` runs only for keys the client sent, so it rejects `null` for the three required fields while omitted fields stay untouched; the service applies only keys returned by `model_dump(exclude_unset=True)` (never `is None`) so explicit `null` on `phone`/`school` clears them. Test obligation: PATCH `{"phone": null}` clears it, PATCH `{}` changes nothing.
 **Response:** `200 MeResponse`. **Status codes:** 200, 401, 403 `PASSWORD_CHANGE_REQUIRED`, 422.
 
 ### [TASK-001] POST /me/password (2026-12-14)
@@ -546,10 +546,15 @@ class Gender(StrEnum):
     FEMALE = "female"
     OTHER = "other"
 
-class EmergencyContact(BaseModel):
-    name: str = Field(max_length=120)
-    phone: str = Field(max_length=32)
+class EmergencyContact(StrictRequest):     # request: unknown keys and blank name/phone return 422
+    name: str = Field(min_length=1, max_length=120)
+    phone: str = Field(min_length=1, max_length=32)
     relationship: str | None = Field(default=None, max_length=60)
+
+class EmergencyContactOut(BaseModel):      # response: lenient, built from stored rows
+    name: str
+    phone: str
+    relationship: str | None = None
 
 class CreateDependent(StrictRequest):
     display_name: str = Field(min_length=1, max_length=100)
@@ -588,17 +593,19 @@ class PlayerProfileResponse(BaseModel):
     is_dependent: bool
     has_login: bool                      # login_user_id is set
     token_spend_requires_approval: bool
-    emergency_contact: EmergencyContact | None
+    emergency_contact: EmergencyContactOut | None
     links: list[TrainerLinkOut]
 ```
 
 | Endpoint | Query | Response | Status codes |
 |:---|:---|:---|:---|
 | `GET /me/players` | `cursor`, `limit` | `CursorPage[PlayerProfileResponse]` | 200, 401, 403 |
-| `POST /me/players` | `allow_duplicate: bool = false`; header `Idempotency-Key` optional | `201 PlayerProfileResponse` | 201; 403 `CHILD_FORBIDDEN`; 404 (unlinked `trainer_ids`); 409 `DUPLICATE_PLAYER`; 422 `INVALID_AGE` |
+| `POST /me/players` | `allow_duplicate: bool = false`; header `Idempotency-Key` optional | `201 PlayerProfileResponse` | 201; 403 `CHILD_FORBIDDEN`; 404 (unlinked `trainer_ids`); 409 `DUPLICATE_PLAYER`; 422 `VALIDATION_ERROR`, `INVALID_AGE` |
 | `GET /me/players/{player_id}` | - | `PlayerProfileResponse` | 200, 404 |
-| `PATCH /me/players/{player_id}` | - | `PlayerProfileResponse` | 200, 404, 422 |
-| `DELETE /me/players/{player_id}` | - | 204 (soft: links inactive, profile `is_active=false`) | 204; 403 `CHILD_FORBIDDEN`; 404; 409 `ACTIVE_COMMITMENTS` |
+| `PATCH /me/players/{player_id}` | - | `PlayerProfileResponse` | 200, 404; 409 `DUPLICATE_PLAYER` (name or birth date change collides with another dependent of the same owner); 422 `VALIDATION_ERROR`, `INVALID_AGE` |
+| `DELETE /me/players/{player_id}` | - | 204 (soft: links inactive, profile `is_active=false`) | 204; 403 `CHILD_FORBIDDEN`; 404; 409 `ACTIVE_COMMITMENTS`; 502 `NOT_AVAILABLE` (RSVP check via the Epic-02 gateway) |
+
+PATCH `/me/players/{player_id}` null rule: omitted fields are unchanged. Explicit `null` clears `school`, `jersey_number` and `emergency_contact`; `null` for `display_name`, `birth_date`, `gender` or `token_spend_requires_approval` returns `422 VALIDATION_ERROR` with `details[].field` naming the field. Implementation rule: a `field_validator` (not `model_validator`, which yields `field=null`) runs only for keys the client sent, so it rejects `null` for the four required fields while omitted fields stay untouched; the service applies only keys returned by `model_dump(exclude_unset=True)` (never `is None`) so explicit `null` on `school`/`jersey_number`/`emergency_contact` clears them. Test obligation: PATCH `{"school": null}` clears it, PATCH `{}` changes nothing.
 
 ### [TASK-001] PUT /me/players/{player_id}/availability (2026-12-14)
 
@@ -614,7 +621,7 @@ class AddTrainerLinkRequest(StrictRequest):
 ```
 
 `POST` returns `201 TrainerLinkOut` (new) or `200` (already active). `DELETE` returns `204` and sets link `status=inactive`.
-**Status codes:** POST 200/201, 404; DELETE 204, 404, 409 `ACTIVE_COMMITMENTS` (RSVP check via the Epic-02 gateway stub; stub returns no commitments).
+**Status codes:** POST 200/201, 404; DELETE 204, 404, 409 `ACTIVE_COMMITMENTS`, 502 `NOT_AVAILABLE` (RSVP check via the Epic-02 gateway stub; stub returns no commitments).
 
 ### [TASK-001] POST /me/players/{player_id}/login (2026-12-14)
 
