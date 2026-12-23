@@ -11,6 +11,8 @@ from src.core.security import AccessTokenCodec, PasswordHasher
 from src.db.session import UnitOfWork
 from src.repositories.admin import AdminRepository
 from src.repositories.audit import AuditRepository
+from src.repositories.availability import AvailabilityRepository
+from src.repositories.coaches import CoachRepository
 from src.repositories.erasure import ErasureRepository
 from src.repositories.impersonation import ImpersonationRepository
 from src.repositories.one_time_tokens import OneTimeTokenRepository
@@ -21,6 +23,7 @@ from src.repositories.users import UserRepository
 from src.services.admin import AdminService
 from src.services.audit import AuditService
 from src.services.auth import AuthService
+from src.services.availability import AvailabilityService
 from src.services.child_login import ChildLoginService
 from src.services.commitments import CommitmentGuard
 from src.services.contexts import ContextService
@@ -78,6 +81,15 @@ class ServiceBuilder:
 
     def profile(self) -> ProfileService:
         return ProfileService(uow=self._uow(), users=UserRepository(self._session))
+
+    def availability(self) -> AvailabilityService:
+        return AvailabilityService(
+            uow=self._uow(),
+            availability=AvailabilityRepository(self._session),
+            players=PlayerRepository(self._session),
+            coaches=CoachRepository(self._session),
+            users=UserRepository(self._session),
+        )
 
     def contexts(self) -> ContextService:
         return ContextService(

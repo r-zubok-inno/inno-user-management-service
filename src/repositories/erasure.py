@@ -2,12 +2,13 @@ from datetime import date, datetime
 from typing import Any, cast
 from uuid import UUID
 
-from sqlalchemy import CursorResult, delete, func, select, update
+from sqlalchemy import CursorResult, and_, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.models.enums import LinkStatus
+from src.models.enums import AvailabilitySubject, LinkStatus
 from src.models.identity import ImpersonationSession, OneTimeToken, UserErasure, UserStatusChange
 from src.models.profiles import (
+    AvailabilityWindow,
     CoachProfile,
     PlayerProfile,
     ShareLink,
@@ -46,6 +47,25 @@ class ErasureRepository:
             update(TrainerPlayerLink)
             .where(TrainerPlayerLink.player_profile_id.in_(profile_ids))
             .values(status=LinkStatus.INACTIVE)
+            .execution_options(synchronize_session=False)
+        )
+
+    async def delete_availability(self, profile_ids: list[UUID], user_ids: list[UUID]) -> None:
+        """Weekly schedules of the erased people: players by profile id, coaches by user id."""
+        await self._session.execute(
+            delete(AvailabilityWindow)
+            .where(
+                or_(
+                    and_(
+                        AvailabilityWindow.subject_type == AvailabilitySubject.PLAYER,
+                        AvailabilityWindow.subject_id.in_(profile_ids),
+                    ),
+                    and_(
+                        AvailabilityWindow.subject_type == AvailabilitySubject.COACH,
+                        AvailabilityWindow.subject_id.in_(user_ids),
+                    ),
+                )
+            )
             .execution_options(synchronize_session=False)
         )
 

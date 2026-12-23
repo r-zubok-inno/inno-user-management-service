@@ -113,6 +113,7 @@ class ErasureService:
             await self._impersonations.close_for_targets(user_ids, now, "erased")
             await self._erasure.purge_tokens(user_ids, now)
             await self._erasure.scrub_reasons(user_ids)  # D-10
+            await self._erasure.delete_availability([p.id for p in profiles], user_ids)
             dependents = sum(1 for profile in profiles if profile.is_dependent)
             self._audit.record(
                 "user.erased",

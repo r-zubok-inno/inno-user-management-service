@@ -1045,3 +1045,70 @@ The Major from the Task 16 review is fixed: an impersonated token gets `403 IMPE
 | Cache called directly on removal | not detected |
 
 - DoD "no uncommitted changes" is not met: the work is uncommitted, including 4 untracked files.
+
+---
+
+# Tasks 17-18 review: availability (uncommitted on `4278e55`, worktree `epic-01-p2-part4`) — 2026-12-23
+
+Scope: `src/core/availability.py`, the availability and coach repositories, `AvailabilityService`, the `/me` and trainer routes, router-level guards on `/trainer`, deletion of availability rows on erasure, and the new tests.
+
+## Summary
+No defect was found in access control, tenant isolation, locking or erasure. 0 Critical, 1 Major, 5 Minor. The Major is a test gap: several privacy rules in this change can be broken without any test failing.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- [ ] **Privacy rules are implemented but not protected by tests** - `tests/integration/test_availability_service.py:85` and `:154`. Each of these changes leaves the 57 related tests green:
+  - A trainer whose link has ended can still read the player's week (`LinkStatus.ACTIVE` filter removed from `get_linked_player`, `src/repositories/players.py:65`). The test name says "only actively linked", but it covers only a trainer who was never linked. This route is the only caller of the method.
+  - Erasing one user deletes every player's availability (`profile_ids` filter removed, `src/repositories/erasure.py:53`). The test asserts that 0 rows remain, and no other person's row exists.
+  - Erasing a parent keeps the dependents' weeks (`src/services/erasure.py:116`).
+  **Fix:** add an inactive-link case that expects `NOT_FOUND`. In the erasure test, add a dependent's week and an unrelated player's week, then assert that only the unrelated row remains.
+
+### Minor (Consider)
+- [ ] **Locks and three other behaviours have no test** - `src/repositories/availability.py:33`, `src/services/availability.py:102`. Not detected: advisory lock removed; caller row lock replaced by a plain read; caller check removed from `replace_dependent`; owner timezone replaced by UTC in the trainer view; `max_length=70` removed. Without the advisory lock, simultaneous parent and child PUTs returned false `422 OVERLAPPING_WINDOWS` in 3 of 3 probe runs.
+  **Fix:** add lock tests in the style of `tests/integration/test_child_login_races.py`, plus one assertion for each of the others.
+- [ ] **Availability until midnight cannot be expressed** - `src/api/v1/common/availability.py:26`, `src/core/availability.py:19`. An `end_time` of `00:00` or `24:00` returns 422, and `check_conflict` raises `ValueError` for a 23:00-00:00 slot. With a window ending at 23:59, the last minute always conflicts. The spec does not mention this.
+  **Fix:** agree the rule with the Epic-02 owner, then document it, including slots that cross midnight.
+- [ ] **Times finer than a minute are accepted** - `src/api/v1/common/availability.py:14`. The spec convention is `HH:MM`, but `09:00:00.5` is stored and returned as `09:00:00.500000`.
+  **Fix:** reject non-zero seconds and microseconds. Either return `HH:MM` or correct the spec, since responses use `HH:MM:SS`.
+- [ ] **OpenAPI errors are inaccurate** - `src/api/v1/me/availability.py:23`, `src/api/v1/trainer/routes.py:70`. Both `/me` GET routes list `OVERLAPPING_WINDOWS`, which they cannot return. The trainer GET routes omit `CONTEXT_NOT_LINKED` and `VALIDATION_ERROR`, so their 422 is documented as FastAPI's `HTTPValidationError` instead of the real `ErrorResponse`.
+  **Fix:** use separate read and write lists on `/me`, and add the two codes to `_READ_ERRORS`.
+- [ ] **R-01 test list and specs are not updated** - `tests/e2e/test_r01_super_admin_forbidden.py:35`, `specs/api-designer-spec.md:483`. The six new role-gated operations are missing from the super_admin 403 list. The spec does not record the 404 on `/me/availability` (no own player profile), the use of the owner's timezone for a child, or the deletion of availability on erasure.
+  **Fix:** add the routes to the list and the three rules to the specs.
+
+### To confirm
+- Decision P2-D1 (a slot not fully covered by available windows is a conflict, so an empty week always conflicts) is marked "Confirm with the Epic-02 owner" in the plan. No confirmation is recorded.
+
+### Positive Notes
+- Tenant scope comes only from the token, and both trainer lookups filter by trainer in SQL. Foreign ids return 404.
+- Writes take the caller's row lock, the same one erasure takes, and then a per-subject lock. The order is consistent with erasure, so no deadlock path was found.
+- Two gaps in the plan were closed: times with a UTC offset are rejected, and a former trainer cannot read a deactivated coach's week.
+- `check_conflict` and `has_overlap` are pure functions with tests at the minute boundaries.
+
+## Verification Evidence
+- Worktree: `uv run pytest -q` 487 passed, 1 existing warning; `ruff check .` passed; `ruff format --check src tests` 173 files formatted; `mypy src tests` no issues in 173 files.
+- Probes in a scratch copy (not in the repository), on committed transactions: 16 parallel parent and child PUTs all succeeded; erasing the parent alongside three child PUTs left only an unrelated player's row.
+- The erasure probe also passed with the caller row lock removed, so it does not prove that lock is needed; that rests on reading the code.
+- Mutations, run against 8 related test files (57 tests):
+
+| Change | Result |
+|---|---|
+| Caller check removed from `replace_own` | 1 failed |
+| Coach `is_active` filter removed | 1 failed |
+| Coach trainer filter removed | 2 failed |
+| Child's own timezone used | 1 failed |
+| Router-level trainer guards removed | 1 failed |
+| Inactive links visible to the trainer | not detected |
+| Erasure deletes all players' windows | not detected |
+| Erasure skips dependents | not detected |
+| Advisory lock removed | not detected |
+| Caller row lock replaced by a plain read | not detected |
+| Caller check removed from `replace_dependent` | not detected |
+| Trainer view reports UTC | not detected |
+| `max_length=70` removed | not detected |
+| Service overlap check removed | not detected (the database constraint returns the same error code) |
+
+- DoD "no uncommitted changes" is not met: the work is uncommitted, including 9 untracked files.
