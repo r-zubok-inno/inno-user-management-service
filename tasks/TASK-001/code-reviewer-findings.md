@@ -711,3 +711,49 @@ The test is sound for what `hide_parameters` covers: it fails when the flag is t
 - `--runxfail` confirms that both xfail cases currently fail on the marker check, which is the intended reason.
 - Probes ran on a scratch export of the commit and are not in the repository: `hide_parameters=False` (bound-parameters case fails, as it should), wrong `expected_error`, structlog-only redaction, engine-level message replacement, and a NOT NULL error raised through the app's exception handlers.
 - File naming follows the skill-prefix convention. This file is an uncommitted change after the review.
+
+---
+
+# Review of `757924a` (narrowed DB error xfails, log output assertions, branch `feature/epic-01-p2`) — 2026-12-23
+
+Scope: the commit diff against `c679516`: `tests/integration/test_db_error_exposure.py`, the `c679516` review findings and the verify report. No production code changed.
+
+## Summary
+The first Minor of the `c679516` review is fixed: the xfails now accept only the marker check as the expected failure, and they fail the suite when the leak is fixed in the engine or in the structlog chain. One blind spot remains: the server-log cases do not see a fix made in a log formatter. The leak itself is still open. 0 Critical, 0 Major, 1 new Minor.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **The server-log cases do not detect a formatter-level fix** - `tests/integration/test_db_error_exposure.py:97-101`. `caplog.text` is rendered by pytest's own handler and formatter, not by the ones the application or uvicorn configures. Reproduced: with a redacting formatter installed on the `uvicorn` logger's handler by `configure_logging`, both server-log cases still report XFAIL. The `c679516` review named a shared formatter as one of two possible fixes, so with that choice the markers would stay after the fix. **Fix:** redact in the engine (`handle_error` event), which this test does detect on both paths. If a formatter is chosen instead, make the server-log case read the output of the configured handler and not `caplog.text`.
+
+### Status of earlier findings
+- Closed: "The strict xfails can stay green after the leak is fixed" (`c679516`), except for the formatter case above.
+- Closed for the app log: "No test checks the log output" (`3359a83`). The server log is imitated, and the arq worker log has no test; `verify-report.md` states both.
+- Still open, confirmed: driver messages can put row values in the logs (the four xfails); the comment on `hide_parameters` in `src/db/session.py` does not say that driver messages are not covered.
+- Still open, not re-probed: NUL check inside lists and dicts, NUL rule missing from the API spec, and the six Minors of the post-merge review.
+
+### Positive Notes
+- A dedicated exception type for the marker check, with the SQLSTATE asserted before it, separates "wrong error" from "known leak".
+- The error goes through the real exception handlers and the production structlog processors, so the app-log cases check what is written.
+- The fixture restores the structlog configuration and replaces the cached logger, so the result does not depend on test order.
+
+## Verification Evidence
+- On `757924a` with a clean tree: `uv run pytest -q` 402 passed, 4 xfailed, 1 existing warning; `uv run ruff check .` passed; `uv run ruff format --check .` 162 files formatted; `uv run mypy .` no issues in 158 files. 5 commits ahead of local `development`, 0 behind.
+- Changed copies of the commit, run in a scratch directory and not in the repository:
+
+| Change | Result |
+|---|---|
+| Redaction in the structlog chain only | 2 app-log cases XPASS (strict failure); 2 server-log cases XFAIL, correct because that path still leaks |
+| Redaction in the engine, SQLSTATE kept | all 4 cases XPASS (strict failure) |
+| Structlog redaction plus a redacting formatter on the `uvicorn` handler | 2 app-log cases XPASS; 2 server-log cases still XFAIL (the finding above) |
+| `hide_parameters=False` | both bound-parameters cases fail on the marker check |
+| Wrong expected SQLSTATE | all 6 cases fail, none is hidden by the xfail |
+
+- The probes did not run a real uvicorn process or the arq worker.
+- File naming follows the skill-prefix convention. This file is an uncommitted change after the review.

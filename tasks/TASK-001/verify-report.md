@@ -212,3 +212,36 @@
 - Driver messages can carry personal data into logs.
 - The server-log case imitates uvicorn with a direct `uvicorn.error` call; a real uvicorn process and the arq worker log path are not tested.
 - The review findings for `c679516` are still unchecked in `code-reviewer-findings.md`; only the xfail finding is addressed by this change. The others were not re-probed.
+
+---
+
+## Verification Report: server-log cases read the configured uvicorn handler
+
+**Tier:** Standard
+**Date:** 2026-12-23
+**Branch:** feature/epic-01-p2 (`757924a` plus uncommitted changes; 5 ahead of local `development`, 0 behind)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL | Modified: `tests/integration/test_db_error_exposure.py`, `tasks/TASK-001/code-reviewer-findings.md`; this report modifies `verify-report.md` |
+| 2 | File naming | PASS | `tasks/` and `specs/` files are skill-prefixed (README/MANIFEST exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run pytest -q --cov=src`: 402 passed, 4 xfailed (strict), 1 warning |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 162 files already formatted |
+| 7 | mypy | PASS | `mypy .`: no issues in 158 source files |
+| 8 | Coverage | PASS | 99% total; no production code changed |
+| 9 | OWASP review | WARN | A09: the four xfail cases show that driver messages still carry row values into logs |
+| 10 | GOLDEN-PRINCIPLES review | PASS | No blocking deviations in the changed test file |
+
+**Result:** FAIL on the DoD Minimum only (uncommitted files); all automated gates pass
+
+**Mutation probe (scratch copy, not in the repository):** with a redacting formatter on the `uvicorn` handler, both server-log leak cases report XPASS(strict) and fail the run; the app-log cases stay XFAIL. This closes the formatter blind spot from the review of `757924a`.
+
+### Blocking Issues
+- Commit the test change and the task docs.
+
+### Non-blocking, open
+- Driver messages can carry personal data into logs.
+- The server-log case configures uvicorn's `LOGGING_CONFIG` but does not run a real uvicorn process; the arq worker log path is not tested.
+- The formatter finding is still unchecked in `code-reviewer-findings.md`. Other earlier findings were not re-probed.

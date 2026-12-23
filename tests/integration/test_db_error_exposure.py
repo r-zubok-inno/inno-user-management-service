@@ -1,15 +1,20 @@
 from collections.abc import AsyncIterator, Iterator, Mapping
+from contextlib import redirect_stderr
+from copy import deepcopy
+from dataclasses import dataclass
 from http import HTTPMethod
 from io import StringIO
 from logging import getLogger
+from logging.config import dictConfig
 
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
-from pytest import LogCaptureFixture, MonkeyPatch, fixture, mark, param, raises
+from pytest import MonkeyPatch, fixture, mark, param, raises
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine
 from structlog import PrintLoggerFactory, configure, get_config, get_logger
+from uvicorn.config import LOGGING_CONFIG
 
 from src.api import errors
 from src.core.logging import configure_logging
@@ -21,6 +26,7 @@ _ROW_VALUE = "row-value-marker"
 _PROBE_PATH = "/probe"
 _APP_LOG = "app-log"
 _SERVER_LOG = "server-log"
+_UVICORN_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access")
 
 
 class _RowValueExposedError(Exception):
@@ -34,6 +40,16 @@ _DRIVER_LEAK = mark.xfail(
 )
 
 
+@dataclass(
+    kw_only=True,
+    frozen=True,
+    slots=True,
+)
+class CapturedLogs:
+    server: StringIO
+    app: StringIO
+
+
 @fixture
 async def engine(postgres_url: str) -> AsyncIterator[AsyncEngine]:
     app_engine = create_engine(postgres_url)
@@ -42,16 +58,27 @@ async def engine(postgres_url: str) -> AsyncIterator[AsyncEngine]:
 
 
 @fixture
-def app_log(monkeypatch: MonkeyPatch) -> Iterator[StringIO]:
-    """Output of the production structlog chain, as the exception handlers write it."""
+def logs(monkeypatch: MonkeyPatch) -> Iterator[CapturedLogs]:
+    """Output of the handlers and formatters that uvicorn and the application configure."""
     saved_config = get_config()
-    output = StringIO()
-    configure_logging()
-    configure(logger_factory=PrintLoggerFactory(output), cache_logger_on_first_use=False)
+    saved_loggers = [
+        (logger, logger.handlers[:], logger.level, logger.propagate)
+        for logger in map(getLogger, _UVICORN_LOGGERS)
+    ]
+    captured = CapturedLogs(server=StringIO(), app=StringIO())
+    # Same order as a real start: uvicorn configures logging, then the application lifespan.
+    # The handlers bind to sys.stderr when they are created, so the redirect can end here.
+    with redirect_stderr(captured.server):
+        dictConfig(deepcopy(LOGGING_CONFIG))
+        configure_logging()
+    configure(logger_factory=PrintLoggerFactory(captured.app), cache_logger_on_first_use=False)
     # A logger cached by an earlier test would ignore the configuration above.
     monkeypatch.setattr(errors, "_logger", get_logger(errors.__name__))
-    yield output
+    yield captured
     configure(**saved_config)
+    for logger, handlers, level, propagate in saved_loggers:
+        logger.handlers, logger.propagate = handlers, propagate
+        logger.setLevel(level)
 
 
 @mark.parametrize("log_path", [_APP_LOG, _SERVER_LOG])
@@ -78,8 +105,7 @@ async def test__database_error__log_output_hides_row_values(
     expected_sqlstate: str,
     log_path: str,
     engine: AsyncEngine,
-    app_log: StringIO,
-    caplog: LogCaptureFixture,
+    logs: CapturedLogs,
 ) -> None:
     app = _build_failing_app(engine, statement, {"row_value": _ROW_VALUE})
     transport = ASGITransport(app=app)
@@ -92,12 +118,12 @@ async def test__database_error__log_output_hides_row_values(
     assert getattr(caught.value.orig, "sqlstate", None) == expected_sqlstate
 
     if log_path == _APP_LOG:
-        output = app_log.getvalue()
+        output = logs.app.getvalue()
         assert "request.unhandled_error" in output
     else:
-        # Stands in for uvicorn, which logs the re-raised exception through standard logging.
+        # Stands in for the uvicorn process, which logs the re-raised exception to this logger.
         getLogger("uvicorn.error").error("Exception in ASGI application", exc_info=caught.value)
-        output = caplog.text
+        output = logs.server.getvalue()
         assert "Exception in ASGI application" in output
 
     if _ROW_VALUE in output:
