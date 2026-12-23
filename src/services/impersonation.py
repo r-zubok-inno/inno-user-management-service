@@ -52,7 +52,8 @@ class ImpersonationService:
     ) -> ImpersonationStarted:
         """Check order is fixed by R-04: 404, super_admin 403, then status 409."""
         async with self._uow.begin():
-            target = await self._users.get_by_id(target_id)
+            # Row lock (D-05): deactivate and erase must not commit between check and insert.
+            target = await self._users.get_for_update(target_id)
             if target is None:
                 raise DomainError(ErrorCode.NOT_FOUND, "User not found.")
             if target.role is Role.SUPER_ADMIN:

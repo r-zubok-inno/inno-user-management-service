@@ -32,6 +32,15 @@ class ErasureRepository:
         )
         return list(result.scalars())
 
+    async def parent_of_child_login(self, user_id: UUID) -> UUID | None:
+        """Owner of the dependent profile this user logs in to, if the user is a child login."""
+        result = await self._session.execute(
+            select(PlayerProfile.owner_user_id).where(
+                PlayerProfile.login_user_id == user_id, PlayerProfile.owner_user_id != user_id
+            )
+        )
+        return result.scalar_one_or_none()
+
     async def deactivate_links(self, profile_ids: list[UUID]) -> None:
         await self._session.execute(
             update(TrainerPlayerLink)

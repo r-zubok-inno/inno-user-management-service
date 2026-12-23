@@ -88,6 +88,7 @@ Token failures (`401`) never say which check failed, except the specified codes.
 | `APPROVAL_NOT_PENDING` | 409 | approve/deny a non-pending approval, including one past `expires_at` (lazily flipped to `expired` and committed; TASK-002 R-03) |
 | `TENANT_NOT_EMPTY` | 409 | erase a trainer who still has active player links, active coaches or redeemable share links; `details` = counts only (TASK-002 R-02) |
 | `TARGET_NOT_ACTIVE` | 409 | impersonate a target whose status is `pending`, `inactive` or `deleted` (TASK-002 R-04) |
+| `CHILD_LOGIN_ERASURE_UNSUPPORTED` | 409 | erase a child login on its own; `details.parent_user_id` (interim, TASK-003 M5) |
 | `USERNAME_TAKEN` | 409 | child login username |
 | `USER_ERASED` | 409 | reactivate a deleted user |
 | `ALREADY_ERASED` | 409 | second erasure |
@@ -949,7 +950,7 @@ class ErasureResponse(BaseModel):
 ```
 
 One transaction: anonymise user, profile, owned dependents and child login users; clear `one_time_tokens.payload`; revoke families; insert `user_erasures` (hashed email); audit. No `DELETE FROM users`. Response never contains the original email.
-**Status codes:** 200; 404; 409 `ALREADY_ERASED`; 403 (target is super_admin or self); 409 `TENANT_NOT_EMPTY` (trainer targets only, TASK-002 R-02); `details` keys are `active_player_links`, `active_coaches`, `active_share_links` (counts as strings).
+**Status codes:** 200; 404; 409 `ALREADY_ERASED`; 403 (target is super_admin or self); 409 `TENANT_NOT_EMPTY` (trainer targets only, TASK-002 R-02); `details` keys are `active_player_links`, `active_coaches`, `active_share_links` (counts as strings); 409 `CHILD_LOGIN_ERASURE_UNSUPPORTED` (child login target: its profile belongs to the parent; nothing is changed. Interim until the DPO confirms, TASK-003 M5).
 
 ### [TASK-001] POST /admin/users/{user_id}/impersonate (2026-12-14)
 

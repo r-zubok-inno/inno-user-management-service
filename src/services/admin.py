@@ -4,9 +4,6 @@ from datetime import timedelta
 from secrets import token_urlsafe
 from uuid import UUID, uuid7
 
-from redis.exceptions import RedisError
-from structlog import get_logger
-
 from src.core.config import Settings
 from src.core.context import RequestContext
 from src.core.errors import DomainError, ErrorCode
@@ -25,10 +22,8 @@ from src.repositories.tenancy import TenancyRepository
 from src.repositories.users import UserRepository
 from src.services.audit import AuditService
 from src.services.erasure import ErasureResult, ErasureService
-from src.services.principal_cache import PrincipalCache
+from src.services.principal_cache import PrincipalCache, invalidate_after_commit
 from src.services.token_issuer import OneTimeTokenIssuer
-
-_logger = get_logger(__name__)
 
 type PatchValue = str | bool | None
 _USER_FIELDS = {"email_verified": "is_email_verified"}
@@ -138,7 +133,7 @@ class AdminService:
                 )
             view = await self._view(user)
         if "email_verified" in changed:
-            await self._cache.invalidate(user_id)
+            await invalidate_after_commit(self._cache.invalidate(user_id), user_count=1)
         return view
 
     async def provision_trainer(
@@ -177,7 +172,6 @@ class AdminService:
                 actor_user_id=admin_id,
                 target_type="user",
                 target_id=user.id,
-                metadata={"slug": data.slug},
                 ctx=ctx,
             )
         return user, trainer
@@ -275,15 +269,11 @@ class AdminService:
                 affected += await self._tenancy.tenant_user_ids(user.id)
             view = await self._view(user)
         # After commit, so a concurrent reader cannot re-cache the old state (generation guard).
-        try:
-            await self._cache.invalidate_many(affected)
-        except RedisError:
-            # A committed change must not become a 500; the cache TTL bounds staleness.
-            _logger.warning(
-                "principal_cache.invalidate_failed",
-                user_count=len(affected),
-                trainer_id=str(user_id) if is_trainer else None,
-            )
+        await invalidate_after_commit(
+            self._cache.invalidate_many(affected),
+            user_count=len(affected),
+            trainer_id=user_id if is_trainer else None,
+        )
         return view
 
     async def _view(self, user: User) -> AdminUserView:

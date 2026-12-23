@@ -87,17 +87,22 @@ class AuthService:
             await self._record_login_failure(user, password_ok, ctx)
             raise DomainError(ErrorCode.INVALID_CREDENTIALS, "Invalid credentials.")
         async with self._uow.begin():
-            user.last_login_at = self._clock.now()
-            trainer_id = await self._tenancy.default_trainer_id(user)
-            tokens = await self._sessions.issue_pair(user, trainer_id=trainer_id, ctx=ctx)
-            self._audit.record(
-                "auth.login_succeeded",
-                actor_user_id=user.id,
-                target_type="user",
-                target_id=user.id,
-                ctx=ctx,
-            )
-        return AuthResult(user, tokens)
+            # Deactivation or erasure may have committed while the password was being verified.
+            locked = await self._users.get_for_update(user.id)
+            if locked is not None and locked.status is UserStatus.ACTIVE:
+                locked.last_login_at = self._clock.now()
+                trainer_id = await self._tenancy.default_trainer_id(locked)
+                tokens = await self._sessions.issue_pair(locked, trainer_id=trainer_id, ctx=ctx)
+                self._audit.record(
+                    "auth.login_succeeded",
+                    actor_user_id=locked.id,
+                    target_type="user",
+                    target_id=locked.id,
+                    ctx=ctx,
+                )
+                return AuthResult(locked, tokens)
+        await self._record_login_failure(user, password_ok, ctx)
+        raise DomainError(ErrorCode.INVALID_CREDENTIALS, "Invalid credentials.")
 
     async def refresh(self, presented: str, ctx: RequestContext) -> IssuedTokens:
         async with self._uow.begin():
@@ -236,8 +241,8 @@ class AuthService:
         new_hash = await self._hasher.hash(new_password)
         async with self._uow.begin():
             locked = await self._users.get_for_update(user_id)
-            if locked is None:
-                raise DomainError(ErrorCode.NOT_FOUND, "User not found.")
+            if locked is None or locked.status is not UserStatus.ACTIVE:
+                raise DomainError(ErrorCode.UNAUTHENTICATED, "Authentication required.")
             locked.password_hash = new_hash
             locked.must_change_password = False
             await self._refresh_tokens.revoke_user_families(

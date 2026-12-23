@@ -3,6 +3,7 @@ from uuid import UUID
 
 from src.core.errors import DomainError, ErrorCode
 from src.db.session import UnitOfWork
+from src.models.enums import UserStatus
 from src.models.identity import Profile, User
 from src.repositories.users import UserRepository
 
@@ -23,6 +24,10 @@ class ProfileService:
     ) -> tuple[User, Profile]:
         """`changes` holds only fields the client sent (model_dump(exclude_unset=True))."""
         async with self._uow.begin():
+            # Row lock: erasure must not commit between this check and the write.
+            locked = await self._users.get_for_update(user_id)
+            if locked is None or locked.status is not UserStatus.ACTIVE:
+                raise DomainError(ErrorCode.UNAUTHENTICATED, "Account is not active.")
             user, profile = await self._load(user_id)
             for name, new_value in changes.items():
                 if name in _EDITABLE:

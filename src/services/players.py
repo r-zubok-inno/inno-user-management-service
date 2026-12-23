@@ -7,7 +7,7 @@ from src.core.errors import DomainError, ErrorCode
 from src.core.pagination import Cursor, PageRequest, build_page
 from src.core.ports import Clock, RsvpGateway
 from src.db.session import UnitOfWork
-from src.models.enums import Gender, LinkSource, LinkStatus
+from src.models.enums import Gender, LinkSource, LinkStatus, UserStatus
 from src.models.profiles import PlayerProfile, TrainerPlayerLink
 from src.repositories.players import LinkRow, PlayerRepository
 from src.repositories.tenancy import TenancyRepository
@@ -82,6 +82,7 @@ class PlayerService:
         self, owner_id: UUID, data: NewDependent, *, allow_duplicate: bool
     ) -> PlayerView:
         async with self._uow.begin():
+            await self._lock_active_owner(owner_id)
             await self.forbid_child(owner_id)
             self._check_age(data.birth_date)
             linked = set(await self._tenancy.player_trainer_ids(owner_id))
@@ -138,6 +139,7 @@ class PlayerService:
     ) -> PlayerView:
         """`changes` is `model_dump(exclude_unset=True)` of the request."""
         async with self._uow.begin():
+            await self._lock_active_owner(owner_id)
             profile = await self._owned(owner_id, player_id)
             birth_date = changes.get("birth_date")
             if isinstance(birth_date, date):
@@ -190,6 +192,12 @@ class PlayerService:
         """Shared with the link and child-login operations."""
         if await self._players.is_child_login(user_id):
             raise DomainError(ErrorCode.CHILD_FORBIDDEN, "Child accounts cannot do this.")
+
+    async def _lock_active_owner(self, owner_id: UUID) -> None:
+        """Serialises profile writes with erasure of the owner, which takes the same row lock."""
+        owner = await self._users.get_for_update(owner_id)
+        if owner is None or owner.status is not UserStatus.ACTIVE:
+            raise _not_found()
 
     async def _owned(
         self, owner_id: UUID, player_id: UUID, *, for_update: bool = False

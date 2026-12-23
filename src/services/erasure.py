@@ -18,7 +18,7 @@ from src.repositories.refresh_tokens import RefreshTokenRepository
 from src.repositories.tenancy import TenancyRepository
 from src.repositories.users import UserRepository
 from src.services.audit import AuditService
-from src.services.principal_cache import PrincipalCache
+from src.services.principal_cache import PrincipalCache, invalidate_after_commit
 
 _ERASED_FIRST_NAME = "Deleted"
 _ERASED_LAST_NAME = "User"
@@ -67,7 +67,9 @@ class ErasureService:
     async def erase(
         self, *, admin_id: UUID, target_id: UUID, reason: str | None, ctx: RequestContext
     ) -> ErasureResult:
-        """Check order (R-02): 404, 403 (admin or self), ALREADY_ERASED, then TENANT_NOT_EMPTY."""
+        """Check order (R-02): 404, 403 (admin or self), ALREADY_ERASED, then the role rules:
+        CHILD_LOGIN_ERASURE_UNSUPPORTED (child login) or TENANT_NOT_EMPTY (trainer).
+        """
         # One unusable random password for everything erased here; hashed outside the transaction.
         unusable_hash = await self._hasher.hash(token_urlsafe(32))
         async with self._uow.begin():
@@ -79,6 +81,15 @@ class ErasureService:
                 raise DomainError(ErrorCode.FORBIDDEN, "Operation not permitted.")
             if target.status is UserStatus.DELETED:
                 raise DomainError(ErrorCode.ALREADY_ERASED, "User was already erased.")
+            parent_id = await self._erasure.parent_of_child_login(target.id)
+            if parent_id is not None:
+                # Interim (TASK-003 M5, DPO to confirm): the child's profile belongs to the parent,
+                # so erasing the login alone would report success and keep the child's data.
+                raise DomainError(
+                    ErrorCode.CHILD_LOGIN_ERASURE_UNSUPPORTED,
+                    "A child login cannot be erased on its own.",
+                    details={"parent_user_id": str(parent_id)},
+                )
             if target.role is Role.TRAINER:
                 occupancy = await self._tenancy.trainer_occupancy(target.id, now=now)
                 if not occupancy.is_empty:
@@ -115,7 +126,9 @@ class ErasureService:
                 },
                 ctx=ctx,
             )
-        await self._cache.invalidate_many(user_ids)
+        await invalidate_after_commit(
+            self._cache.invalidate_many(user_ids), user_count=len(user_ids)
+        )
         return ErasureResult(
             user_id=target.id,
             erased_at=now,

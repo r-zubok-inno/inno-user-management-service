@@ -471,5 +471,7 @@ the revised versions above. Not repeated here.
 least the backup retention.
 
 **Open:** OI-03.1 (avatar/logo object purge, follow-up job); retention period (DPO); D-05 cascade to child logins (spec owner);
-D-10 residual risk of a third-party name inside a reason (DPO). NFR-003 `EXPLAIN` on 10 000 users is a manual check, not run in CI.
+D-10 residual risk of a third-party name inside a reason (DPO);
+erasure of a child login on its own (DPO). Interim: `409 CHILD_LOGIN_ERASURE_UNSUPPORTED`, so no success is reported while the
+child's profile data is kept; only parent erasure removes it today, which also erases the parent (TASK-003 M5). NFR-003 `EXPLAIN` on 10 000 users is a manual check, not run in CI.
 

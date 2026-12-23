@@ -31,7 +31,8 @@ async def impersonation_audit_middleware(
         return await call_next(request)
     try:
         await _record_request(request, state, claims, claims.act)
-    except SQLAlchemyError as exc:
+    # asyncpg connect failures and timeouts are OSError, which SQLAlchemy does not wrap.
+    except (SQLAlchemyError, OSError) as exc:
         _logger.error("impersonation.audit_failed", exc_info=exc)
         return domain_error_response(
             request, DomainError(ErrorCode.AUDIT_UNAVAILABLE, "Audit is unavailable.")

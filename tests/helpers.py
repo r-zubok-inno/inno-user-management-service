@@ -1,4 +1,5 @@
-from collections.abc import Awaitable, Callable
+from asyncio import Event, create_task, wait, wait_for
+from collections.abc import Awaitable, Callable, Coroutine
 from datetime import UTC, date, datetime, timedelta
 from secrets import token_urlsafe
 from uuid import UUID, uuid7
@@ -21,6 +22,9 @@ from src.models.profiles import (
 )
 from tests.conftest import STRONG_PASSWORD
 from tests.fakes.queue import InMemoryJobQueue
+
+_BLOCKED_SECONDS = 0.3
+_TIMEOUT_SECONDS = 5
 
 
 async def create_user(
@@ -236,3 +240,20 @@ async def text_columns_containing(session: AsyncSession, needle: str) -> list[st
         return found
 
     return await read(session, scan)
+
+
+async def interleave(
+    writer: Coroutine[object, object, object],
+    other: Coroutine[object, object, object],
+    *,
+    reached: Event,
+    release: Event,
+) -> None:
+    """Writer up to its pause, `other` for as long as it can run, then the rest of the writer."""
+    writer_task = create_task(writer)
+    await wait_for(reached.wait(), _TIMEOUT_SECONDS)
+    other_task = create_task(other)
+    await wait({other_task}, timeout=_BLOCKED_SECONDS)
+    release.set()
+    for task in (writer_task, other_task):
+        await wait_for(task, _TIMEOUT_SECONDS)
