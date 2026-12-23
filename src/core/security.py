@@ -30,6 +30,7 @@ _MIN_ZXCVBN_SCORE = 3
 _ALGORITHM = "HS256"
 _NONCE_BYTES = 12
 _GRACE_INFO = b"refresh-grace-v1"
+_ERASURE_EMAIL_INFO = b"erasure-email"
 _DELIVERY_INFO = b"one-time-token-delivery-v1"
 
 
@@ -95,6 +96,13 @@ class AccessTokenCodec:
     def expires_in(self) -> int:
         return int(self._ttl.total_seconds())
 
+    def ttl_seconds(self, cap: datetime | None = None) -> int:
+        """Access TTL in seconds, shortened so the token never outlives `cap` (impersonation)."""
+        if cap is None:
+            return self.expires_in
+        remaining = int((cap - self._clock.now()).total_seconds())
+        return max(0, min(self.expires_in, remaining))
+
     def issue(
         self,
         *,
@@ -103,8 +111,10 @@ class AccessTokenCodec:
         trainer_id: UUID | None,
         family_id: UUID,
         act: UUID | None = None,
+        expires_at: datetime | None = None,
     ) -> str:
         now = self._clock.now()
+        expires = now + self._ttl if expires_at is None else min(now + self._ttl, expires_at)
         payload: dict[str, str | int | None] = {
             "sub": str(user_id),
             "role": role.value,
@@ -112,7 +122,7 @@ class AccessTokenCodec:
             "fid": str(family_id),
             "jti": uuid4().hex,
             "iat": int(now.timestamp()),
-            "exp": int((now + self._ttl).timestamp()),
+            "exp": int(expires.timestamp()),
         }
         if act is not None:
             payload["act"] = str(act)
@@ -165,6 +175,12 @@ def tokens_equal(left: str, right: str) -> bool:
 def hmac_hash(value: str, salt: str) -> str:
     """Salted HMAC-SHA-256 for IP and user-agent values (BR-016)."""
     return hmac_new(salt.encode(), value.encode(), sha256).hexdigest()
+
+
+def erasure_email_hash(email: str, salt: str) -> str:
+    """HMAC of an erased email under a purpose-bound key (D-06)."""
+    key = _derive_key(salt.encode(), _ERASURE_EMAIL_INFO)
+    return hmac_new(key, email.lower().encode(), sha256).hexdigest()
 
 
 def encrypt_grace(presented_token: str, successor_token: str) -> bytes:

@@ -1,11 +1,13 @@
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Sequence
 from dataclasses import dataclass
+from itertools import batched
 from json import dumps, loads
 from typing import cast
 from uuid import UUID
 
 from redis.asyncio import Redis
-from redis.exceptions import WatchError
+from redis.exceptions import RedisError, WatchError
+from structlog import get_logger
 
 from src.models.enums import Role, UserStatus
 
@@ -20,6 +22,8 @@ class PrincipalState:
 
 
 _GENERATION_TTL_SECONDS = 3600  # far longer than any read transaction that holds a generation
+_INVALIDATE_CHUNK_SIZE = 500
+_logger = get_logger(__name__)
 
 
 class PrincipalCache:
@@ -86,6 +90,30 @@ class PrincipalCache:
             pipeline.expire(_generation_key(user_id), _GENERATION_TTL_SECONDS)
             pipeline.delete(_key(user_id))
             await pipeline.execute()
+
+    async def invalidate_many(self, user_ids: Sequence[UUID]) -> None:
+        """One MULTI pipeline per chunk; per user the order INCR, EXPIRE, DEL is kept."""
+        for chunk in batched(dict.fromkeys(user_ids), _INVALIDATE_CHUNK_SIZE, strict=False):
+            async with self._redis.pipeline(transaction=True) as pipeline:
+                for user_id in chunk:
+                    pipeline.incr(_generation_key(user_id))
+                    pipeline.expire(_generation_key(user_id), _GENERATION_TTL_SECONDS)
+                    pipeline.delete(_key(user_id))
+                await pipeline.execute()
+
+
+async def invalidate_after_commit(
+    invalidation: Awaitable[None], *, user_count: int, trainer_id: UUID | None = None
+) -> None:
+    """Best effort (D-08): a committed change must not become a 500. The TTL bounds staleness."""
+    try:
+        await invalidation
+    except RedisError:
+        _logger.warning(
+            "principal_cache.invalidate_failed",
+            user_count=user_count,
+            trainer_id=str(trainer_id) if trainer_id else None,
+        )
 
 
 def _key(user_id: UUID) -> str:

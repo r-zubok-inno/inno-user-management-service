@@ -1,4 +1,5 @@
 from typing import Annotated
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
@@ -15,6 +16,7 @@ __all__ = [
     "StrictRequest",
     "Timezone",
     "UserStatus",
+    "known_timezone",
 ]
 
 Password = Annotated[str, Field(min_length=12, max_length=128)]
@@ -44,3 +46,11 @@ class ErrorResponse(BaseModel):
     message: str
     details: list[ErrorDetail] | dict[str, str] | None = None
     request_id: str
+
+
+def known_timezone(value: str) -> str:
+    try:
+        ZoneInfo(value)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise ValueError("unknown IANA timezone") from exc
+    return value

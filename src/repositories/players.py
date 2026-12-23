@@ -59,6 +59,9 @@ class PlayerRepository:
             statement = statement.with_for_update().execution_options(populate_existing=True)
         return (await self._session.execute(statement)).scalar_one_or_none()
 
+    async def get_profile(self, player_id: UUID) -> PlayerProfile | None:
+        return await self._session.get(PlayerProfile, player_id)
+
     async def get_linked_player(self, trainer_id: UUID, player_id: UUID) -> PlayerProfile | None:
         """Trainer view (FR-052): the profile must have an ACTIVE link to this trainer."""
         result = await self._session.execute(

@@ -12,6 +12,7 @@ from src.api.deps import (
     ip_rate_limit,
     require_role,
 )
+from src.api.providers import get_impersonation_service
 from src.api.v1.auth.schemas import (
     AcceptedResponse,
     AuthResponse,
@@ -28,9 +29,10 @@ from src.api.v1.auth.schemas import (
     to_token_pair,
 )
 from src.api.v1.common.responses import error_responses
-from src.core.errors import ErrorCode
+from src.core.errors import DomainError, ErrorCode
 from src.models.enums import Role
 from src.services.auth import AuthService
+from src.services.impersonation import ImpersonationService
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -196,3 +198,24 @@ async def setup(
 ) -> AuthResponse:
     result = await service.setup(body.token, body.new_password, ctx)
     return to_auth_response(result.user, result.tokens)
+
+
+@router.post(
+    "/impersonation/exit",
+    status_code=HTTPStatus.NO_CONTENT,
+    response_class=Response,
+    summary="End the impersonation session",
+    operation_id="auth_impersonation_exit",
+    responses=error_responses(
+        ErrorCode.UNAUTHENTICATED, ErrorCode.FORBIDDEN, ErrorCode.IMPERSONATION_EXPIRED
+    ),
+)
+async def exit_impersonation(
+    principal: Annotated[Principal, Depends(get_principal)],  # ungated: exit must always work
+    ctx: RequestContextDep,
+    service: Annotated[ImpersonationService, Depends(get_impersonation_service)],
+) -> Response:
+    if principal.act is None:
+        raise DomainError(ErrorCode.FORBIDDEN, "Not an impersonation session.")
+    await service.exit(family_id=principal.family_id, ctx=ctx)
+    return Response(status_code=HTTPStatus.NO_CONTENT)

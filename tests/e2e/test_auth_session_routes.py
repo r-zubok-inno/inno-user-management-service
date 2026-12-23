@@ -4,7 +4,7 @@ from http import HTTPStatus
 
 from httpx import ASGITransport, AsyncClient
 from pytest import mark
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.deps import RequestContextDep
@@ -12,11 +12,19 @@ from src.api.state import AppState
 from src.core.security import PasswordHasher
 from src.main import create_app
 from src.models.audit import AuditLog
-from src.models.enums import UserStatus
+from src.models.enums import LinkStatus, UserStatus
+from src.models.identity import User
+from src.models.profiles import TrainerPlayerLink
 from tests.conftest import STRONG_PASSWORD
 from tests.e2e.conftest import bearer
 from tests.fakes.clock import FrozenClock
-from tests.helpers import create_user, read
+from tests.helpers import (
+    create_player_profile,
+    create_trainer,
+    create_user,
+    link_player,
+    read,
+)
 
 pytestmark = mark.integration
 
@@ -241,3 +249,57 @@ async def test__client_ip__comes_from_forwarded_header_only_for_trusted_proxy(
         results.append(response.json()["ip"])
 
     assert results == [expected_trusted, expected_untrusted]
+
+
+async def test__refresh__refused_for_an_inactive_user_without_consuming_the_token(
+    client: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher, clock: FrozenClock
+) -> None:
+    user = await create_user(db_session, hasher, email="player@example.com")
+    user_id = user.id  # later commits expire ORM instances
+    tokens = (
+        await client.post(
+            _LOGIN, json={"identifier": "player@example.com", "password": STRONG_PASSWORD}
+        )
+    ).json()
+    body = {"refresh_token": tokens["refresh_token"]}
+    set_status = update(User).where(User.id == user_id)
+
+    # A status change alone, without the token revocation that deactivate also performs.
+    async with db_session.begin():
+        await db_session.execute(set_status.values(status=UserStatus.INACTIVE))
+    refused = await client.post(_REFRESH, json=body)
+    clock.advance(timedelta(seconds=6))  # past the replay grace window
+    async with db_session.begin():
+        await db_session.execute(set_status.values(status=UserStatus.ACTIVE))
+    accepted = await client.post(_REFRESH, json=body)
+
+    assert (refused.status_code, refused.json()["error_code"]) == (
+        HTTPStatus.UNAUTHORIZED,
+        "REFRESH_INVALID",
+    )
+    assert accepted.status_code == HTTPStatus.OK
+
+
+async def test__refresh__refused_when_the_trainer_link_is_no_longer_active(
+    client: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher, clock: FrozenClock
+) -> None:
+    trainer = await create_trainer(db_session, hasher)
+    trainer_id = trainer.id  # later commits expire ORM instances
+    player = await create_user(db_session, hasher, email="player@example.com")
+    profile = await create_player_profile(db_session, player)
+    await link_player(db_session, trainer, profile, linked_at=clock.now())
+    tokens = (
+        await client.post(
+            _LOGIN, json={"identifier": "player@example.com", "password": STRONG_PASSWORD}
+        )
+    ).json()
+    async with db_session.begin():
+        await db_session.execute(update(TrainerPlayerLink).values(status=LinkStatus.INACTIVE))
+
+    response = await client.post(_REFRESH, json={"refresh_token": tokens["refresh_token"]})
+
+    assert tokens["trainer_id"] == str(trainer_id)
+    assert (response.status_code, response.json()["error_code"]) == (
+        HTTPStatus.UNAUTHORIZED,
+        "REFRESH_INVALID",
+    )

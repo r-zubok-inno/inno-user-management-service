@@ -1,12 +1,14 @@
-from collections.abc import Awaitable, Callable
+from asyncio import Event, create_task, wait, wait_for
+from collections.abc import Awaitable, Callable, Coroutine
 from datetime import UTC, date, datetime, timedelta
 from secrets import token_urlsafe
 from uuid import UUID, uuid7
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.config import Settings
+from src.core.context import RequestContext
 from src.core.ports import JobName
 from src.core.security import PasswordHasher, decrypt_delivery
 from src.models.enums import LinkSource, LinkStatus, Role, ShareLinkKind, UserStatus
@@ -20,6 +22,9 @@ from src.models.profiles import (
 )
 from tests.conftest import STRONG_PASSWORD
 from tests.fakes.queue import InMemoryJobQueue
+
+_BLOCKED_SECONDS = 0.3
+_TIMEOUT_SECONDS = 5
 
 
 async def create_user(
@@ -49,6 +54,18 @@ async def create_user(
         await session.flush()  # no ORM relationship, so order the FK parent first
         session.add(Profile(user_id=user.id, first_name="Test", last_name="User", timezone="UTC"))
     return user
+
+
+async def create_admin(
+    session: AsyncSession, hasher: PasswordHasher, *, email: str = "admin@example.com"
+) -> User:
+    return await create_user(
+        session, hasher, email=email, role=Role.SUPER_ADMIN, email_verified=True
+    )
+
+
+def make_ctx(request_id: str = "req-00000001") -> RequestContext:
+    return RequestContext(ip="127.0.0.1", ip_hash="ip-hash", ua_hash=None, request_id=request_id)
 
 
 async def read[T](session: AsyncSession, query: Callable[[AsyncSession], Awaitable[T]]) -> T:
@@ -196,3 +213,47 @@ async def create_share_link(
     async with session.begin():
         session.add(link)
     return link
+
+
+async def text_columns_containing(session: AsyncSession, needle: str) -> list[str]:
+    """`table.column` names whose text, citext or jsonb value contains `needle`, any case."""
+
+    async def scan(inner: AsyncSession) -> list[str]:
+        columns = (
+            await inner.execute(
+                text(
+                    "SELECT table_name, column_name FROM information_schema.columns "
+                    "WHERE table_schema = 'public' AND table_name <> 'alembic_version' "
+                    "AND (data_type IN ('text', 'character varying', 'jsonb') "
+                    "OR udt_name = 'citext')"
+                )
+            )
+        ).all()
+        found: list[str] = []
+        for table, column in columns:
+            hit = await inner.execute(
+                text(f'SELECT 1 FROM "{table}" WHERE "{column}"::text ILIKE :needle LIMIT 1'),  # noqa: S608
+                {"needle": f"%{needle}%"},
+            )
+            if hit.first() is not None:
+                found.append(f"{table}.{column}")
+        return found
+
+    return await read(session, scan)
+
+
+async def interleave(
+    writer: Coroutine[object, object, object],
+    other: Coroutine[object, object, object],
+    *,
+    reached: Event,
+    release: Event,
+) -> None:
+    """Writer up to its pause, `other` for as long as it can run, then the rest of the writer."""
+    writer_task = create_task(writer)
+    await wait_for(reached.wait(), _TIMEOUT_SECONDS)
+    other_task = create_task(other)
+    await wait({other_task}, timeout=_BLOCKED_SECONDS)
+    release.set()
+    for task in (writer_task, other_task):
+        await wait_for(task, _TIMEOUT_SECONDS)

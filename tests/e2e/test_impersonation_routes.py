@@ -1,0 +1,226 @@
+from datetime import datetime, timedelta
+from http import HTTPStatus
+from uuid import uuid4
+
+from httpx import AsyncClient
+from pytest import mark
+from sqlalchemy import update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.core.errors import ErrorCode
+from src.core.security import AccessTokenCodec, PasswordHasher
+from src.models.enums import UserStatus
+from src.models.identity import User
+from tests.e2e.conftest import bearer, login
+from tests.fakes.clock import FrozenClock
+from tests.helpers import create_admin, create_trainer, create_user
+
+pytestmark = mark.integration
+
+_IMPERSONATE = "/api/v1/admin/users/{user_id}/impersonate"
+_EXIT = "/api/v1/auth/impersonation/exit"
+_REASON = {"reason": "support ticket 4711"}
+
+
+async def _admin_headers(client: AsyncClient) -> dict[str, str]:
+    return bearer((await login(client, "admin@example.com"))["access_token"])
+
+
+async def test__impersonate__returns_token_pair_with_act_and_session_fields(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    codec: AccessTokenCodec,
+    clock: FrozenClock,
+) -> None:
+    admin = await create_admin(db_session, hasher)
+    target = await create_user(db_session, hasher, email="player@example.com")
+
+    response = await client.post(
+        _IMPERSONATE.format(user_id=target.id), json=_REASON, headers=await _admin_headers(client)
+    )
+
+    body = response.json()
+    claims = codec.decode(body["access_token"])
+    assert response.status_code == HTTPStatus.OK
+    assert (claims.user_id, claims.act) == (target.id, admin.id)
+    assert body["target_user_id"] == str(target.id)
+    assert datetime.fromisoformat(body["expires_at"]) == clock.now() + timedelta(minutes=60)
+    assert body["token_type"] == "bearer"
+
+
+async def test__impersonate__then_me_then_exit_then_me_is_expired(
+    client: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher
+) -> None:
+    admin = await create_admin(db_session, hasher)
+    target = await create_user(db_session, hasher, email="player@example.com")
+    started = (
+        await client.post(
+            _IMPERSONATE.format(user_id=target.id),
+            json=_REASON,
+            headers=await _admin_headers(client),
+        )
+    ).json()
+    headers = bearer(started["access_token"])
+
+    me = await client.get("/api/v1/me", headers=headers)
+    exited = await client.post(_EXIT, headers=headers)
+    after = await client.get("/api/v1/me", headers=headers)
+    refresh = await client.post(
+        "/api/v1/auth/refresh", json={"refresh_token": started["refresh_token"]}
+    )
+
+    assert (me.status_code, me.json()["impersonated_by"]) == (HTTPStatus.OK, str(admin.id))
+    assert exited.status_code == HTTPStatus.NO_CONTENT
+    assert after.json()["error_code"] == ErrorCode.IMPERSONATION_EXPIRED
+    assert refresh.json()["error_code"] == ErrorCode.REFRESH_INVALID
+
+
+async def test__impersonate__refresh_keeps_act_and_session_cap(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    codec: AccessTokenCodec,
+    clock: FrozenClock,
+) -> None:
+    admin = await create_admin(db_session, hasher)
+    target = await create_user(db_session, hasher, email="player@example.com")
+    started = (
+        await client.post(
+            _IMPERSONATE.format(user_id=target.id),
+            json=_REASON,
+            headers=await _admin_headers(client),
+        )
+    ).json()
+    clock.advance(timedelta(minutes=50))
+
+    refreshed = await client.post(
+        "/api/v1/auth/refresh", json={"refresh_token": started["refresh_token"]}
+    )
+
+    claims = codec.decode(refreshed.json()["access_token"])
+    assert refreshed.status_code == HTTPStatus.OK
+    assert claims.act == admin.id
+    assert claims.expires_at == clock.now() + timedelta(minutes=10)  # capped at session end
+    assert refreshed.json()["expires_in"] == 600
+
+
+async def test__impersonate__refresh_fails_when_the_admin_was_deactivated(
+    client: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher
+) -> None:
+    admin = await create_admin(db_session, hasher)
+    target = await create_user(db_session, hasher, email="player@example.com")
+    started = (
+        await client.post(
+            _IMPERSONATE.format(user_id=target.id),
+            json=_REASON,
+            headers=await _admin_headers(client),
+        )
+    ).json()
+    async with db_session.begin():
+        await db_session.execute(
+            update(User).where(User.id == admin.id).values(status=UserStatus.INACTIVE)
+        )
+
+    refresh = await client.post(
+        "/api/v1/auth/refresh", json={"refresh_token": started["refresh_token"]}
+    )
+
+    assert refresh.json()["error_code"] == ErrorCode.REFRESH_INVALID
+
+
+@mark.parametrize(
+    ("status", "role_is_admin", "expected_status", "expected_code"),
+    [
+        (UserStatus.PENDING, False, HTTPStatus.CONFLICT, ErrorCode.TARGET_NOT_ACTIVE),
+        (UserStatus.INACTIVE, False, HTTPStatus.CONFLICT, ErrorCode.TARGET_NOT_ACTIVE),
+        (UserStatus.DELETED, False, HTTPStatus.CONFLICT, ErrorCode.TARGET_NOT_ACTIVE),
+        (UserStatus.ACTIVE, True, HTTPStatus.FORBIDDEN, ErrorCode.CANNOT_IMPERSONATE_ADMIN),
+    ],
+)
+async def test__impersonate__rejected_targets(
+    status: UserStatus,
+    role_is_admin: bool,
+    expected_status: HTTPStatus,
+    expected_code: ErrorCode,
+    client: AsyncClient,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+) -> None:
+    await create_admin(db_session, hasher)
+    if role_is_admin:
+        target = await create_admin(db_session, hasher, email="admin2@example.com")
+    else:
+        target = await create_user(db_session, hasher, email="t@example.com", status=status)
+
+    response = await client.post(
+        _IMPERSONATE.format(user_id=target.id), json=_REASON, headers=await _admin_headers(client)
+    )
+
+    assert (response.status_code, response.json()["error_code"]) == (expected_status, expected_code)
+
+
+async def test__impersonate__unknown_target_404_short_reason_422_non_admin_403(
+    client: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher
+) -> None:
+    await create_admin(db_session, hasher)
+    await create_trainer(db_session, hasher)
+    target = await create_user(db_session, hasher, email="player@example.com")
+    target_id = target.id  # later commits expire ORM instances
+    admin_headers = await _admin_headers(client)
+    trainer_headers = bearer((await login(client, "trainer@example.com"))["access_token"])
+
+    unknown = await client.post(
+        _IMPERSONATE.format(user_id=uuid4()), json=_REASON, headers=admin_headers
+    )
+    short = await client.post(
+        _IMPERSONATE.format(user_id=target_id), json={"reason": "abc"}, headers=admin_headers
+    )
+    forbidden = await client.post(
+        _IMPERSONATE.format(user_id=target_id), json=_REASON, headers=trainer_headers
+    )
+
+    assert (unknown.status_code, short.status_code, forbidden.status_code) == (
+        HTTPStatus.NOT_FOUND,
+        HTTPStatus.UNPROCESSABLE_ENTITY,
+        HTTPStatus.FORBIDDEN,
+    )
+
+
+async def test__impersonate__already_impersonating_is_impersonation_forbidden(
+    client: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher
+) -> None:
+    await create_admin(db_session, hasher)
+    first = await create_user(db_session, hasher, email="a@example.com")
+    second = await create_user(db_session, hasher, email="b@example.com")
+    started = (
+        await client.post(
+            _IMPERSONATE.format(user_id=first.id),
+            json=_REASON,
+            headers=await _admin_headers(client),
+        )
+    ).json()
+
+    response = await client.post(
+        _IMPERSONATE.format(user_id=second.id),
+        json=_REASON,
+        headers=bearer(started["access_token"]),
+    )
+
+    assert (response.status_code, response.json()["error_code"]) == (
+        HTTPStatus.FORBIDDEN,
+        ErrorCode.IMPERSONATION_FORBIDDEN,
+    )
+
+
+async def test__exit__token_without_act_is_forbidden(
+    client: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher
+) -> None:
+    await create_admin(db_session, hasher)
+
+    response = await client.post(_EXIT, headers=await _admin_headers(client))
+
+    assert (response.status_code, response.json()["error_code"]) == (
+        HTTPStatus.FORBIDDEN,
+        ErrorCode.FORBIDDEN,
+    )

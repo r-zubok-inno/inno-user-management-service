@@ -1,11 +1,9 @@
-from typing import Self
 from uuid import UUID
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 from src.api.v1.auth.schemas import UserBrief
-from src.api.v1.common.schemas import Password, StrictRequest, Timezone
+from src.api.v1.common.schemas import Password, StrictRequest, Timezone, known_timezone
 
 _NOT_NULLABLE = ("first_name", "last_name", "timezone")
 
@@ -35,23 +33,17 @@ class UpdateMe(StrictRequest):
     school: str | None = Field(default=None, max_length=255)
     timezone: Timezone | None = None
 
-    @field_validator("timezone")
+    @field_validator(*_NOT_NULLABLE, mode="before")
     @classmethod
-    def _known_timezone(cls, value: str | None) -> str | None:
+    def _required_fields_cannot_be_null(cls, value: object, info: ValidationInfo) -> object:
         if value is None:
-            return None
-        try:
-            ZoneInfo(value)
-        except (ZoneInfoNotFoundError, ValueError) as exc:
-            raise ValueError("unknown IANA timezone") from exc
+            raise ValueError(f"{info.field_name} cannot be null")
         return value
 
-    @model_validator(mode="after")
-    def _required_fields_cannot_be_null(self) -> Self:
-        for name in _NOT_NULLABLE:
-            if name in self.model_fields_set and getattr(self, name) is None:
-                raise ValueError(f"{name} cannot be null")
-        return self
+    @field_validator("timezone")
+    @classmethod
+    def _known_timezone(cls, value: str) -> str:
+        return known_timezone(value)
 
 
 class ChangePasswordRequest(StrictRequest):

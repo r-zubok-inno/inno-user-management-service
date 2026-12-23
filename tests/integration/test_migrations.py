@@ -29,6 +29,9 @@ _EXPECTED_TABLES = {
     "share_links",
     "share_link_events",
     "availability_windows",
+    "impersonation_sessions",
+    "user_erasures",
+    "user_status_changes",
 }
 _INSERT_USER = text(
     "INSERT INTO users (id, email, password_hash, role, status) "
@@ -46,7 +49,10 @@ async def test__migration__creates_expected_tables(migrated_engine: AsyncEngine)
 
 async def test__migration__matches_orm_metadata(migrated_engine: AsyncEngine) -> None:
     def diff(sync_connection: object) -> list[object]:
-        context = MigrationContext.configure(sync_connection)  # type: ignore[arg-type]
+        context = MigrationContext.configure(
+            sync_connection,  # type: ignore[arg-type]
+            opts={"include_object": _ignore_trigram_indexes},
+        )
         return list(compare_metadata(context, Base.metadata))
 
     async with migrated_engine.connect() as connection:
@@ -362,3 +368,52 @@ async def _insert_user(connection: AsyncConnection, email: str) -> UUID:
     )
     user_id: UUID = result.scalar_one()
     return user_id
+
+
+async def test__migration_0004__adds_trigram_indexes_and_act_column(
+    migrated_engine: AsyncEngine,
+) -> None:
+    async with migrated_engine.connect() as connection:
+        indexes = {
+            row[0] for row in await connection.execute(text("SELECT indexname FROM pg_indexes"))
+        }
+        columns = {
+            row[0]
+            for row in await connection.execute(
+                text(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_name = 'refresh_tokens'"
+                )
+            )
+        }
+
+    assert {
+        "ix_users_email_trgm",
+        "ix_profiles_full_name_trgm",
+        "ix_users_created_at_id",
+    } <= indexes
+    assert "act_user_id" in columns
+
+
+async def test__migration_0004__reason_columns_are_scrubbable(
+    migrated_engine: AsyncEngine,
+) -> None:
+    """D-10: reasons live in mutable tables and must be NULL-able so erasure can scrub them."""
+    async with migrated_engine.connect() as connection:
+        rows = await connection.execute(
+            text(
+                "SELECT table_name, is_nullable FROM information_schema.columns "
+                "WHERE column_name = 'reason' "
+                "AND table_name IN ('impersonation_sessions', 'user_status_changes')"
+            )
+        )
+        nullable = {table: is_nullable for table, is_nullable in rows}
+
+    assert nullable == {"impersonation_sessions": "YES", "user_status_changes": "YES"}
+
+
+def _ignore_trigram_indexes(
+    obj: object, name: str | None, type_: str, reflected: bool, compare_to: object
+) -> bool:
+    """Expression GIN indexes (0004) are not declared on the ORM metadata."""
+    return not (type_ == "index" and name is not None and name.endswith("_trgm"))

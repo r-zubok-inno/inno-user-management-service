@@ -1,4 +1,3 @@
-from asyncio import timeout
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -8,14 +7,15 @@ from src.core.errors import DomainError, ErrorCode
 from src.core.pagination import Cursor, PageRequest, build_page
 from src.core.ports import Clock, RsvpGateway
 from src.db.session import UnitOfWork
-from src.models.enums import Gender, LinkSource, LinkStatus
+from src.models.enums import Gender, LinkSource, LinkStatus, UserStatus
 from src.models.profiles import PlayerProfile, TrainerPlayerLink
 from src.repositories.players import LinkRow, PlayerRepository
 from src.repositories.tenancy import TenancyRepository
+from src.repositories.users import UserRepository
+from src.services.commitments import CommitmentGuard
 from src.services.principal_cache import PrincipalCache
 
 MIN_AGE = 1
-_RSVP_TIMEOUT_SECONDS = 3.0
 _DELETE_ATTEMPTS = 3
 MAX_AGE = 18
 _EDITABLE = frozenset(
@@ -64,6 +64,7 @@ class PlayerService:
         *,
         uow: UnitOfWork,
         players: PlayerRepository,
+        users: UserRepository,
         tenancy: TenancyRepository,
         rsvp: RsvpGateway,
         principal_cache: PrincipalCache,
@@ -71,8 +72,9 @@ class PlayerService:
     ) -> None:
         self._uow = uow
         self._players = players
+        self._users = users
         self._tenancy = tenancy
-        self._rsvp = rsvp
+        self._commitments = CommitmentGuard(rsvp)
         self._cache = principal_cache
         self._clock = clock
 
@@ -80,6 +82,7 @@ class PlayerService:
         self, owner_id: UUID, data: NewDependent, *, allow_duplicate: bool
     ) -> PlayerView:
         async with self._uow.begin():
+            await self._lock_active_owner(owner_id)
             await self.forbid_child(owner_id)
             self._check_age(data.birth_date)
             linked = set(await self._tenancy.player_trainer_ids(owner_id))
@@ -105,6 +108,8 @@ class PlayerService:
             self._players.add(profile)
             now = self._clock.now()
             for trainer_id in dict.fromkeys(data.trainer_ids):
+                if not await self._users.lock_active_trainer_for_share(trainer_id):
+                    raise _not_found()
                 self._players.add_link(_new_link(trainer_id, profile.id, now))
             return await self._view(profile)
 
@@ -134,6 +139,7 @@ class PlayerService:
     ) -> PlayerView:
         """`changes` is `model_dump(exclude_unset=True)` of the request."""
         async with self._uow.begin():
+            await self._lock_active_owner(owner_id)
             profile = await self._owned(owner_id, player_id)
             birth_date = changes.get("birth_date")
             if isinstance(birth_date, date):
@@ -167,7 +173,7 @@ class PlayerService:
                 await self.forbid_child(owner_id)
                 profile = await self._owned(owner_id, player_id)
                 checked = {link.trainer_id for link in await self._players.active_links(profile.id)}
-            await self._ensure_no_commitments(player_id, sorted(checked))
+            await self._commitments.ensure_none(player_id, sorted(checked))
             async with self._uow.begin():
                 profile = await self._owned(owner_id, player_id, for_update=True)
                 links = await self._players.active_links(profile.id, for_update=True)
@@ -187,6 +193,12 @@ class PlayerService:
         if await self._players.is_child_login(user_id):
             raise DomainError(ErrorCode.CHILD_FORBIDDEN, "Child accounts cannot do this.")
 
+    async def _lock_active_owner(self, owner_id: UUID) -> None:
+        """Serialises profile writes with erasure of the owner, which takes the same row lock."""
+        owner = await self._users.get_for_update(owner_id)
+        if owner is None or owner.status is not UserStatus.ACTIVE:
+            raise _not_found()
+
     async def _owned(
         self, owner_id: UUID, player_id: UUID, *, for_update: bool = False
     ) -> PlayerProfile:
@@ -200,19 +212,6 @@ class PlayerService:
     async def _view(self, profile: PlayerProfile) -> PlayerView:
         links = await self._players.links_for([profile.id])
         return PlayerView(profile, links.get(profile.id, []))
-
-    async def _ensure_no_commitments(self, player_id: UUID, trainer_ids: Sequence[UUID]) -> None:
-        if not trainer_ids:
-            return
-        try:
-            async with timeout(_RSVP_TIMEOUT_SECONDS):
-                blocked = await self._rsvp.has_future_paid_commitments(
-                    player_profile_id=player_id, trainer_ids=trainer_ids
-                )
-        except TimeoutError as exc:
-            raise DomainError(ErrorCode.NOT_AVAILABLE, "Booking service did not respond.") from exc
-        if blocked:
-            raise DomainError(ErrorCode.ACTIVE_COMMITMENTS, "A paid booking blocks this change.")
 
     async def _ensure_not_duplicate(
         self, owner_id: UUID, display_name: str, birth_date: date, player_id: UUID

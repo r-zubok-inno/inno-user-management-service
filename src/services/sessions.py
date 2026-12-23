@@ -34,6 +34,8 @@ class Rotated:
     trainer_id: UUID | None
     refresh_token: str
     previous_trainer_id: UUID | None
+    act_user_id: UUID | None = None
+    expires_at: datetime | None = None  # set only for impersonation families
 
 
 @dataclass(frozen=True)
@@ -42,6 +44,8 @@ class Replayed:
     family_id: UUID
     trainer_id: UUID | None
     refresh_token: str
+    act_user_id: UUID | None = None
+    expires_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -84,21 +88,42 @@ class SessionService:
         trainer_id: UUID | None,
         ctx: RequestContext,
         family_id: UUID | None = None,
+        act_user_id: UUID | None = None,
+        expires_at: datetime | None = None,
     ) -> IssuedTokens:
         family = family_id or uuid4()
-        _, plaintext = self._new_refresh_row(user.id, family, trainer_id, ctx)
+        _, plaintext = self._new_refresh_row(
+            user.id, family, trainer_id, ctx, act_user_id=act_user_id, expires_at=expires_at
+        )
         await self._tokens.flush()
         return self.access_for(
-            user, family_id=family, trainer_id=trainer_id, refresh_token=plaintext
+            user,
+            family_id=family,
+            trainer_id=trainer_id,
+            refresh_token=plaintext,
+            act_user_id=act_user_id,
+            expires_at=expires_at,
         )
 
     def access_for(
-        self, user: User, *, family_id: UUID, trainer_id: UUID | None, refresh_token: str
+        self,
+        user: User,
+        *,
+        family_id: UUID,
+        trainer_id: UUID | None,
+        refresh_token: str,
+        act_user_id: UUID | None = None,
+        expires_at: datetime | None = None,
     ) -> IssuedTokens:
         access = self._codec.issue(
-            user_id=user.id, role=user.role, trainer_id=trainer_id, family_id=family_id
+            user_id=user.id,
+            role=user.role,
+            trainer_id=trainer_id,
+            family_id=family_id,
+            act=act_user_id,
+            expires_at=expires_at,
         )
-        return IssuedTokens(access, refresh_token, self._codec.expires_in, trainer_id)
+        return IssuedTokens(access, refresh_token, self._codec.ttl_seconds(expires_at), trainer_id)
 
     async def rotate(
         self,
@@ -120,8 +145,14 @@ class SessionService:
         if not await guard(row):
             return RotationInvalid()
         trainer_id = switch_to if switch_to is not None else row.trainer_id
+        impersonating = row.act_user_id is not None
         successor_id, successor_plaintext = self._new_refresh_row(
-            row.user_id, row.family_id, trainer_id, ctx
+            row.user_id,
+            row.family_id,
+            trainer_id,
+            ctx,
+            act_user_id=row.act_user_id,
+            expires_at=row.expires_at if impersonating else None,  # a session never extends itself
         )
         await self._tokens.flush()
         row.consumed_at = now
@@ -133,6 +164,8 @@ class SessionService:
             trainer_id=trainer_id,
             refresh_token=successor_plaintext,
             previous_trainer_id=row.trainer_id,
+            act_user_id=row.act_user_id,
+            expires_at=row.expires_at if impersonating else None,
         )
 
     async def revoke_family(self, family_id: UUID) -> None:
@@ -185,10 +218,25 @@ class SessionService:
             or successor.expires_at <= now
         ):
             return None
-        return Replayed(row.user_id, row.family_id, successor.trainer_id, plaintext), successor
+        replayed = Replayed(
+            row.user_id,
+            row.family_id,
+            successor.trainer_id,
+            plaintext,
+            act_user_id=successor.act_user_id,
+            expires_at=successor.expires_at if successor.act_user_id is not None else None,
+        )
+        return replayed, successor
 
     def _new_refresh_row(
-        self, user_id: UUID, family_id: UUID, trainer_id: UUID | None, ctx: RequestContext
+        self,
+        user_id: UUID,
+        family_id: UUID,
+        trainer_id: UUID | None,
+        ctx: RequestContext,
+        *,
+        act_user_id: UUID | None = None,
+        expires_at: datetime | None = None,
     ) -> tuple[UUID, str]:
         plaintext = generate_opaque_token()
         token_id = uuid7()
@@ -198,8 +246,9 @@ class SessionService:
                 user_id=user_id,
                 family_id=family_id,
                 trainer_id=trainer_id,
+                act_user_id=act_user_id,
                 token_hash=hash_token(plaintext),
-                expires_at=self._clock.now() + self._refresh_ttl,
+                expires_at=expires_at or self._clock.now() + self._refresh_ttl,
                 ip_hash=ctx.ip_hash,
                 ua_hash=ctx.ua_hash,
             )

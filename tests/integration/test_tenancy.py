@@ -4,14 +4,15 @@ from pytest import mark
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.security import PasswordHasher
-from src.models.enums import LinkStatus, Role, UserStatus
-from src.repositories.tenancy import TenancyRepository
+from src.models.enums import LinkStatus, Role, ShareLinkKind, UserStatus
+from src.repositories.tenancy import TenancyRepository, TrainerOccupancy
 from src.services.tenancy import TenantContextService
 from tests.fakes.clock import FrozenClock
 from tests.helpers import (
     at,
     create_coach,
     create_player_profile,
+    create_share_link,
     create_trainer,
     create_user,
     link_player,
@@ -156,3 +157,60 @@ async def test__tenancy__trainer_admin_and_null_tenant_rules(
 
 async def _all[T](*calls: Awaitable[T]) -> list[T]:
     return [await call for call in calls]
+
+
+async def test__trainer_occupancy__counts_active_links_coaches_and_redeemable_share_links(
+    db_session: AsyncSession, hasher: PasswordHasher, clock: FrozenClock
+) -> None:
+    trainer = await create_trainer(db_session, hasher)
+    parent = await create_user(db_session, hasher, email="parent@example.com")
+    first = await create_player_profile(db_session, parent, display_name="A", is_dependent=True)
+    second = await create_player_profile(db_session, parent, display_name="B", is_dependent=True)
+    await link_player(db_session, trainer, first, linked_at=clock.now())
+    await link_player(
+        db_session, trainer, second, status=LinkStatus.INACTIVE, linked_at=clock.now()
+    )
+    await create_coach(db_session, hasher, trainer)
+    await create_coach(db_session, hasher, trainer, email="old@example.com", is_active=False)
+    await create_share_link(db_session, trainer)  # static, redeemable
+    await create_share_link(db_session, trainer, is_active=False)
+    await create_share_link(
+        db_session, trainer, kind=ShareLinkKind.COACH_UNIQUE, expires_at=at(clock.now(), days=-1)
+    )
+    await create_share_link(
+        db_session, trainer, kind=ShareLinkKind.COACH_UNIQUE, use_count=1
+    )  # exhausted (max_uses=1)
+
+    async def query(session: AsyncSession) -> TrainerOccupancy:
+        return await TenancyRepository(session).trainer_occupancy(trainer.id, now=clock.now())
+
+    occupancy = await read(db_session, query)
+
+    assert occupancy == TrainerOccupancy(
+        active_player_links=1, active_coaches=1, active_share_links=1
+    )
+    assert occupancy.is_empty is False
+
+
+async def test__trainer_occupancy__empty_trainer_is_empty_with_zero_counts(
+    db_session: AsyncSession, hasher: PasswordHasher, clock: FrozenClock
+) -> None:
+    trainer = await create_trainer(db_session, hasher)
+
+    async def query(session: AsyncSession) -> TrainerOccupancy:
+        return await TenancyRepository(session).trainer_occupancy(trainer.id, now=clock.now())
+
+    occupancy = await read(db_session, query)
+
+    assert occupancy == TrainerOccupancy(0, 0, 0)
+    assert occupancy.is_empty is True
+
+
+def test__trainer_occupancy__error_details_are_counts_only() -> None:
+    occupancy = TrainerOccupancy(active_player_links=1, active_coaches=2, active_share_links=3)
+
+    assert occupancy.as_error_details() == {
+        "active_player_links": "1",
+        "active_coaches": "2",
+        "active_share_links": "3",
+    }

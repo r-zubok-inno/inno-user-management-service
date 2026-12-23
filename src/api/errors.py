@@ -26,9 +26,7 @@ def register_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(Exception, _handle_unexpected)
 
 
-async def _handle_domain_error(request: Request, exc: Exception) -> JSONResponse:
-    if not isinstance(exc, DomainError):
-        raise exc
+def domain_error_response(request: Request, exc: DomainError) -> JSONResponse:
     details: list[ErrorDetail] | dict[str, str] | None
     if exc.details is None:
         details = None
@@ -37,6 +35,12 @@ async def _handle_domain_error(request: Request, exc: Exception) -> JSONResponse
     else:
         details = [_to_detail(item) for item in exc.details if isinstance(item, ErrorDetailData)]
     return _render(request, exc.status, exc.code, exc.message, details, exc.headers)
+
+
+async def _handle_domain_error(request: Request, exc: Exception) -> JSONResponse:
+    if not isinstance(exc, DomainError):
+        raise exc
+    return domain_error_response(request, exc)
 
 
 async def _handle_validation_error(request: Request, exc: Exception) -> JSONResponse:
