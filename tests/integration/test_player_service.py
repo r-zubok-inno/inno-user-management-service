@@ -5,15 +5,17 @@ from uuid import UUID, uuid4
 
 from pytest import MonkeyPatch, fixture, mark, raises
 from pytest_mock import MockerFixture
-from sqlalchemy import select
+from redis.exceptions import RedisError
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.errors import DomainError, ErrorCode
 from src.core.pagination import PageRequest
 from src.core.security import PasswordHasher
-from src.models.enums import Gender, LinkStatus
+from src.models.enums import Gender, LinkStatus, UserStatus
 from src.models.identity import User
 from src.models.profiles import PlayerProfile, TrainerPlayerLink
+from src.repositories.users import UserRepository
 from src.services import commitments as commitments_module
 from src.services.factory import ServiceBuilder
 from src.services.players import FieldValue, NewDependent
@@ -372,6 +374,284 @@ async def test__players__duplicate_trainer_ids_make_a_single_link(
     )
 
     assert [link.trainer_id for link in view.links] == [trainer.id]
+
+
+async def test__players__add_trainer_creates_then_reports_existing_then_reactivates(
+    builder: ServiceBuilder, linked_parent: User, trainer: User, clock: FrozenClock
+) -> None:
+    service = builder.players()
+    parent_id, trainer_id = linked_parent.id, trainer.id
+    created = await service.create(parent_id, _new(clock), allow_duplicate=False)
+    player_id = created.profile.id
+
+    first, first_is_new = await service.add_trainer(parent_id, player_id, trainer_id)
+    again, again_is_new = await service.add_trainer(parent_id, player_id, trainer_id)
+    await service.remove_trainer(parent_id, player_id, trainer_id)
+    back, back_is_new = await service.add_trainer(parent_id, player_id, trainer_id)
+
+    assert (first_is_new, again_is_new, back_is_new) == (True, False, True)
+    assert back.status is LinkStatus.ACTIVE
+    assert first.trainer_id == again.trainer_id == trainer_id
+
+
+async def test__players__add_trainer_restores_a_link_the_trainer_ended(
+    builder: ServiceBuilder, linked_parent: User, trainer: User, clock: FrozenClock
+) -> None:
+    service = builder.players()
+    parent_id, trainer_id = linked_parent.id, trainer.id
+    created = await service.create(
+        parent_id, _new(clock, trainer_ids=[trainer_id]), allow_duplicate=False
+    )
+    player_id = created.profile.id
+    await builder.trainer_players().end_link(trainer_id=trainer_id, player_profile_id=player_id)
+
+    link, is_new = await service.add_trainer(parent_id, player_id, trainer_id)
+
+    assert is_new
+    assert link.status is LinkStatus.ACTIVE
+
+
+@mark.parametrize("status", [UserStatus.INACTIVE, None])
+async def test__players__add_trainer_needs_an_active_trainer_linked_to_the_parent(
+    db_session: AsyncSession,
+    builder: ServiceBuilder,
+    linked_parent: User,
+    hasher: PasswordHasher,
+    clock: FrozenClock,
+    status: UserStatus | None,
+) -> None:
+    parent_id = linked_parent.id
+    other = await create_trainer(
+        db_session,
+        hasher,
+        email="other@example.com",
+        slug="other",
+        status=status or UserStatus.ACTIVE,
+    )
+    other_id = other.id
+    if status is not None:  # linked to the parent but no longer active
+        own = await builder.players().create(parent_id, _new(clock), allow_duplicate=False)
+        async with db_session.begin():
+            own_profile = await db_session.scalar(
+                select(PlayerProfile).where(
+                    PlayerProfile.owner_user_id == parent_id,
+                    PlayerProfile.is_dependent.is_(False),
+                )
+            )
+        assert own_profile is not None
+        await link_player(db_session, other, own_profile, linked_at=clock.now())
+        player_id = own.profile.id
+    else:
+        created = await builder.players().create(parent_id, _new(clock), allow_duplicate=False)
+        player_id = created.profile.id
+
+    with raises(DomainError) as raised:
+        await builder.players().add_trainer(parent_id, player_id, other_id)
+
+    assert raised.value.code is ErrorCode.NOT_FOUND
+
+
+async def test__players__add_trainer_refuses_a_trainer_that_cannot_be_locked_as_active(
+    builder: ServiceBuilder,
+    linked_parent: User,
+    trainer: User,
+    clock: FrozenClock,
+    mocker: MockerFixture,
+) -> None:
+    service = builder.players()
+    parent_id, trainer_id = linked_parent.id, trainer.id
+    created = await service.create(parent_id, _new(clock), allow_duplicate=False)
+    player_id = created.profile.id
+    mocker.patch.object(UserRepository, "lock_active_trainer_for_share", return_value=False)
+
+    with raises(DomainError) as raised:
+        await service.add_trainer(parent_id, player_id, trainer_id)
+    unchanged = await service.get(parent_id, player_id)
+
+    assert raised.value.code is ErrorCode.NOT_FOUND
+    assert unchanged.links == []
+
+
+async def test__players__add_trainer_is_refused_for_an_inactive_parent(
+    db_session: AsyncSession,
+    builder: ServiceBuilder,
+    linked_parent: User,
+    trainer: User,
+    clock: FrozenClock,
+) -> None:
+    service = builder.players()
+    parent_id, trainer_id = linked_parent.id, trainer.id
+    created = await service.create(parent_id, _new(clock), allow_duplicate=False)
+    player_id = created.profile.id
+    async with db_session.begin():
+        await db_session.execute(
+            update(User).where(User.id == parent_id).values(status=UserStatus.DELETED)
+        )
+
+    with raises(DomainError) as raised:
+        await service.add_trainer(parent_id, player_id, trainer_id)
+
+    assert raised.value.code is ErrorCode.NOT_FOUND
+
+
+async def test__players__remove_trainer_blocked_by_commitments_and_unknown_link_is_404(
+    builder: ServiceBuilder,
+    linked_parent: User,
+    trainer: User,
+    rsvp: FakeRsvpGateway,
+    clock: FrozenClock,
+) -> None:
+    service = builder.players()
+    parent_id, trainer_id = linked_parent.id, trainer.id
+    created = await service.create(
+        parent_id, _new(clock, trainer_ids=[trainer_id]), allow_duplicate=False
+    )
+    player_id = created.profile.id
+    rsvp.blocked.add((player_id, trainer_id))
+
+    with raises(DomainError) as blocked:
+        await service.remove_trainer(parent_id, player_id, trainer_id)
+    with raises(DomainError) as unknown:
+        await service.remove_trainer(parent_id, player_id, uuid4())
+    unchanged = await service.get(parent_id, player_id)
+
+    assert blocked.value.code is ErrorCode.ACTIVE_COMMITMENTS
+    assert unknown.value.code is ErrorCode.NOT_FOUND
+    assert [link.status for link in unchanged.links] == [LinkStatus.ACTIVE]
+
+
+async def test__players__remove_trainer_checks_commitments_outside_a_transaction(
+    db_session: AsyncSession,
+    builder: ServiceBuilder,
+    linked_parent: User,
+    trainer: User,
+    rsvp: FakeRsvpGateway,
+    clock: FrozenClock,
+) -> None:
+    service = builder.players()
+    parent_id, trainer_id = linked_parent.id, trainer.id
+    created = await service.create(
+        parent_id, _new(clock, trainer_ids=[trainer_id]), allow_duplicate=False
+    )
+    player_id = created.profile.id
+    in_transaction: list[bool] = []
+    rsvp.on_call = lambda: in_transaction.append(db_session.in_transaction())
+
+    await service.remove_trainer(parent_id, player_id, trainer_id)
+
+    assert rsvp.calls == [(player_id, (trainer_id,))]
+    assert in_transaction == [False]
+
+
+async def test__players__trainer_link_changes_invalidate_the_child_login(
+    db_session: AsyncSession,
+    builder: ServiceBuilder,
+    linked_parent: User,
+    trainer: User,
+    hasher: PasswordHasher,
+    mocker: MockerFixture,
+) -> None:
+    invalidate = mocker.patch.object(PrincipalCache, "invalidate")
+    parent_id, trainer_id = linked_parent.id, trainer.id
+    child = await create_user(db_session, hasher, email="child@example.com", username="kid")
+    child_id = child.id
+    profile = await create_player_profile(
+        db_session, linked_parent, display_name="Kid Doe", is_dependent=True, login_user=child
+    )
+    player_id = profile.id
+
+    await builder.players().add_trainer(parent_id, player_id, trainer_id)
+    await builder.players().remove_trainer(parent_id, player_id, trainer_id)
+
+    assert invalidate.await_args_list == [mocker.call(child_id)] * 2
+
+
+async def test__players__reactivating_a_link_refreshes_linked_at(
+    builder: ServiceBuilder, linked_parent: User, trainer: User, clock: FrozenClock
+) -> None:
+    service = builder.players()
+    parent_id, trainer_id = linked_parent.id, trainer.id
+    created = await service.create(
+        parent_id, _new(clock, trainer_ids=[trainer_id]), allow_duplicate=False
+    )
+    player_id = created.profile.id
+    first_linked_at = clock.now()
+    await service.remove_trainer(parent_id, player_id, trainer_id)
+    clock.advance(timedelta(days=1))
+
+    restored, _ = await service.add_trainer(parent_id, player_id, trainer_id)
+
+    assert restored.linked_at == first_linked_at + timedelta(days=1)
+
+
+async def test__players__trainer_link_changes_survive_a_redis_failure(
+    db_session: AsyncSession,
+    builder: ServiceBuilder,
+    linked_parent: User,
+    trainer: User,
+    hasher: PasswordHasher,
+    mocker: MockerFixture,
+) -> None:
+    redis_error = RedisError("unavailable")
+    invalidate = mocker.patch.object(
+        PrincipalCache,
+        "invalidate",
+        side_effect=redis_error,
+    )
+    service = builder.players()
+    parent_id, trainer_id = linked_parent.id, trainer.id
+    child = await create_user(db_session, hasher, email="child@example.com", username="kid")
+    profile = await create_player_profile(
+        db_session, linked_parent, display_name="Kid Doe", is_dependent=True, login_user=child
+    )
+    player_id = profile.id
+
+    added, is_new = await service.add_trainer(parent_id, player_id, trainer_id)
+    await service.remove_trainer(parent_id, player_id, trainer_id)
+    after = await service.get(parent_id, player_id)
+
+    assert (is_new, added.status) == (True, LinkStatus.ACTIVE)
+    assert [link.status for link in after.links] == [LinkStatus.INACTIVE]
+    assert invalidate.await_count == 2
+
+
+async def test__players__remove_trainer_succeeds_when_a_concurrent_unlink_wins(
+    db_session: AsyncSession,
+    builder: ServiceBuilder,
+    linked_parent: User,
+    trainer: User,
+    rsvp: FakeRsvpGateway,
+    clock: FrozenClock,
+    mocker: MockerFixture,
+) -> None:
+    service = builder.players()
+    parent_id, trainer_id = linked_parent.id, trainer.id
+    created = await service.create(
+        parent_id, _new(clock, trainer_ids=[trainer_id]), allow_duplicate=False
+    )
+    player_id = created.profile.id
+
+    # The RSVP call sits between the two transactions, so the other unlink lands there.
+    async def _unlink_meanwhile(*, player_profile_id: UUID, trainer_ids: Sequence[UUID]) -> bool:
+        async with db_session.begin():
+            await db_session.execute(
+                update(TrainerPlayerLink)
+                .where(TrainerPlayerLink.player_profile_id == player_profile_id)
+                .values(status=LinkStatus.INACTIVE)
+            )
+        return False
+
+    commitments_check = mocker.patch.object(
+        rsvp,
+        "has_future_paid_commitments",
+        side_effect=_unlink_meanwhile,
+    )
+
+    await service.remove_trainer(parent_id, player_id, trainer_id)
+    after = await service.get(parent_id, player_id)
+
+    commitments_check.assert_awaited_once()
+    assert [link.status for link in after.links] == [LinkStatus.INACTIVE]
 
 
 def _new(

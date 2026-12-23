@@ -308,3 +308,31 @@
 - `src/db/migrations/env.py` builds its engine without `hide_parameters` or the listener (review of `ebf1513`).
 - The `.message` finding is covered by this test but still unchecked in `code-reviewer-findings.md`.
 - A real uvicorn process and the arq worker log path were not run.
+
+---
+
+## Verification Report: Task 15 child-trainer links
+
+**Tier:** Standard
+**Date:** 2026-12-23
+**Branch:** feature/epic-01-p2-part2 (level with `development` at `b6bae1f`; work uncommitted)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | WARN | 7 modified files before this report, no untracked files; this report adds `verify-report.md` |
+| 2 | File naming | PASS | `tasks/` and `specs/` files are skill-prefixed (README/MANIFEST exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run pytest --cov`: 432 passed, 1 warning |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 164 files already formatted |
+| 7 | Types | PASS | `mypy .` and `mypy src tests`: no issues in 160 source files |
+| 8 | Coverage | PASS | 99% total; `me/players.py` and `player_schemas.py` 100%; `services/players.py` 99% (missed lines 112, 187 are outside the new methods) |
+| 9 | OWASP review | PASS | Manual review of the `src` diff: role dependency, child-login block, ownership check, unknown-field rejection, no raw SQL. Not exhaustive |
+| 10 | Review against GOLDEN-PRINCIPLES | PASS | Task 15 review in `code-reviewer-findings.md` (0 Critical, 1 Major). Tests added afterwards were not separately reviewed |
+
+**Result:** PASS (0 blocking code issues; commit required before merge)
+
+### Review findings status
+- Addressed by new tests, which pass: cross-parent 404 (Major), R-01 entries, `linked_at` refresh, Redis failure, unlink race. Mutation checks were not re-run here.
+- Open (Minor): reactivation keeps the old link `source`; `specs/api-designer-spec.md` omits 403 `CHILD_FORBIDDEN` (POST, DELETE) and 422 (POST); one parametrised service test holds two setups.
+- Open, existing code: `delete` calls `PrincipalCache.invalidate` directly, so a Redis failure after commit returns 500.

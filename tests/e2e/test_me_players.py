@@ -6,6 +6,7 @@ from pytest import fixture, mark, param
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.security import PasswordHasher
+from src.models.identity import User
 from tests.e2e.conftest import bearer, login
 from tests.fakes.clock import FrozenClock
 from tests.fakes.rsvp import FakeRsvpGateway
@@ -311,6 +312,8 @@ async def test__me_players__create_with_unlinked_trainer_is_404_and_creates_noth
         (HTTPMethod.GET, f"{_PLAYERS}/{UUID(int=0)}", None),
         (HTTPMethod.PATCH, f"{_PLAYERS}/{UUID(int=0)}", {}),
         (HTTPMethod.DELETE, f"{_PLAYERS}/{UUID(int=0)}", None),
+        (HTTPMethod.POST, f"{_PLAYERS}/{UUID(int=0)}/trainers", {"trainer_id": str(UUID(int=0))}),
+        (HTTPMethod.DELETE, f"{_PLAYERS}/{UUID(int=0)}/trainers/{UUID(int=0)}", None),
     ],
 )
 async def test__me_players__anonymous_request_is_401(
@@ -362,4 +365,93 @@ async def test__me_players__delete_with_paid_commitment_is_409_and_keeps_depende
 
     assert response.status_code == HTTPStatus.CONFLICT
     assert response.json()["error_code"] == "ACTIVE_COMMITMENTS"
+    assert unchanged.json() == created.json()
+
+
+async def test__me_players__trainer_link_add_returns_201_then_200_and_delete_returns_204(
+    client: AsyncClient, headers: dict[str, str]
+) -> None:
+    contexts = await client.get("/api/v1/me/contexts", headers=headers)
+    trainer_id = contexts.json()["items"][0]["trainer_id"]
+    player_id = (await client.post(_PLAYERS, json=_BODY, headers=headers)).json()["id"]
+    url = f"{_PLAYERS}/{player_id}/trainers"
+
+    created = await client.post(url, json={"trainer_id": trainer_id}, headers=headers)
+    existing = await client.post(url, json={"trainer_id": trainer_id}, headers=headers)
+    removed = await client.delete(f"{url}/{trainer_id}", headers=headers)
+    removed_again = await client.delete(f"{url}/{trainer_id}", headers=headers)
+
+    assert [created.status_code, existing.status_code] == [
+        HTTPStatus.CREATED,
+        HTTPStatus.OK,
+    ]
+    assert created.json() == existing.json()
+    assert created.json()["business_name"] == "Acme Tennis"
+    assert removed.status_code == HTTPStatus.NO_CONTENT
+    assert removed_again.status_code == HTTPStatus.NOT_FOUND
+
+
+@mark.parametrize(
+    ("method", "suffix", "payload"),
+    [
+        (HTTPMethod.POST, "trainers", {"trainer_id": str(UUID(int=0))}),
+        (HTTPMethod.DELETE, f"trainers/{UUID(int=0)}", None),
+    ],
+)
+async def test__me_players__child_login_cannot_change_trainer_links(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    method: HTTPMethod,
+    suffix: str,
+    payload: dict[str, str] | None,
+) -> None:
+    parent = await create_user(db_session, hasher, email="p2@example.com")
+    child = await create_user(db_session, hasher, email="child@example.com")
+    profile = await create_player_profile(db_session, parent, is_dependent=True, login_user=child)
+    url = f"{_PLAYERS}/{profile.id}/{suffix}"
+    child_headers = bearer((await login(client, child.email))["access_token"])
+
+    response = await client.request(method, url, json=payload, headers=child_headers)
+
+    assert response.status_code == HTTPStatus.FORBIDDEN
+    assert response.json()["error_code"] == "CHILD_FORBIDDEN"
+
+
+@mark.parametrize(
+    ("method", "has_trainer_suffix"),
+    [(HTTPMethod.POST, False), (HTTPMethod.DELETE, True)],
+)
+async def test__me_players__other_parents_trainer_links_are_404_and_untouched(
+    client: AsyncClient,
+    headers: dict[str, str],
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    clock: FrozenClock,
+    method: HTTPMethod,
+    has_trainer_suffix: bool,
+) -> None:
+    contexts = await client.get("/api/v1/me/contexts", headers=headers)
+    trainer_id = contexts.json()["items"][0]["trainer_id"]
+    created = await client.post(
+        _PLAYERS, json=_BODY | {"trainer_ids": [trainer_id]}, headers=headers
+    )
+    player_url = f"{_PLAYERS}/{created.json()['id']}"
+    stranger = await create_user(db_session, hasher, email="stranger@example.com")
+    stranger_profile = await create_player_profile(db_session, stranger)
+    # Same trainer on purpose: otherwise the trainer check, not ownership, returns the 404.
+    async with db_session.begin():
+        trainer = await db_session.get_one(User, UUID(trainer_id))
+    await link_player(db_session, trainer, stranger_profile, linked_at=clock.now())
+    stranger_headers = bearer((await login(client, "stranger@example.com"))["access_token"])
+    url = f"{player_url}/trainers"
+    payload: dict[str, str] | None = {"trainer_id": trainer_id}
+    if has_trainer_suffix:
+        url, payload = f"{url}/{trainer_id}", None
+
+    response = await client.request(method, url, json=payload, headers=stranger_headers)
+    unchanged = await client.get(player_url, headers=headers)
+
+    assert response.status_code == HTTPStatus.NOT_FOUND
+    assert response.json()["error_code"] == "NOT_FOUND"
     assert unchanged.json() == created.json()
