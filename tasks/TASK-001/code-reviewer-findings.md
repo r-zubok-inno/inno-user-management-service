@@ -670,3 +670,44 @@ Both Majors from the post-merge review are closed. NUL input now returns 422 on 
 - HTTP probes on a scratch export of the commit, all 422: NUL in a body key, date, UUID list item, login identifier, path id, both cursors and the admin `query`; a lone surrogate in a body value and key.
 - Driver message probes ran on PostgreSQL 16 through `create_engine`, not over HTTP. The probe tests are not in the repository.
 - DoD Minimum: this file is an uncommitted change after the review.
+
+---
+
+# Review of `c679516` (DB error exposure test, task docs, branch `feature/epic-01-p2`) — 2026-12-23
+
+Scope: the commit diff against `3359a83`: `tests/integration/test_db_error_exposure.py` and the two task docs. No production code changed.
+
+## Summary
+The test is sound for what `hide_parameters` covers: it fails when the flag is turned off. The two strict xfail cases record the known driver-message leak, but they do not reliably signal when it is fixed. The fix suggested in the previous review is also incomplete, because the server and the job worker log exceptions outside structlog. 0 Critical, 0 Major, 3 Minor.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **The strict xfails can stay green after the leak is fixed** - `tests/integration/test_db_error_exposure.py:15-19,67-69`. Two causes, both reproduced:
+  - `raises=AssertionError` also accepts a failure of the first assertion (`expected_error in formatted`). With a wrong `expected_error`, both cases still report XFAIL. The same happens with an engine-level redaction that replaces the driver message text.
+  - The test formats the raw exception, not the log output. With redaction added to the structlog chain, as the previous review suggested, both cases still report XFAIL.
+
+  So the statement in `verify-report.md` that the xfails "will fail the suite once this is fixed" holds only for a fix that changes the exception and keeps the expected text. **Fix:** identify the error by type or SQLSTATE outside the xfail condition (for example, call `pytest.fail`, which does not raise `AssertionError`, when it is the wrong error), and leave only the marker check as the expected failure. Decide where redaction will live, then assert at that boundary.
+- [ ] **The suggested log-processor fix does not cover every log path** - `src/api/errors.py:77`, `src/jobs/worker.py`; corrects the first Minor of the `3359a83` review. Starlette re-raises the exception after `_handle_unexpected` returns, and uvicorn logs it with `exc_info` through standard logging. arq does the same for failed jobs with `logger.exception`. Neither passes through the structlog processors. Reproduced up to the re-raise: the exception that leaves the app still contains the marker value. The uvicorn and arq parts were read in the installed packages, not run. Still Minor, because no HTTP path to such an error is known. **Fix:** redact at the engine (SQLAlchemy `handle_error` event), or use one formatter for both structlog and standard logging. An engine-level fix must keep `constraint_name`, which `translate_integrity_error` reads.
+- [ ] **The comment on `hide_parameters` is still incomplete** - `src/db/session.py:24`. It does not say that driver messages are not covered. The previous review asked for this until the leak is fixed. **Fix:** add it to the comment.
+
+### Status of earlier findings
+- "No test checks the log output": partly closed. The formatted exception is now tested through `create_engine`; the log output is not.
+- Still open: driver messages in logs, NUL check inside lists and dicts, NUL rule missing from the API spec, and the six Minors of the post-merge review. The last eight were not re-probed.
+
+### Positive Notes
+- The test uses the real `create_engine` and PostgreSQL, so it checks behavior and not only the engine flag.
+- The temporary table is created in a transaction that is never committed, so the shared test database is not changed.
+- The known leak is recorded in the suite with a reason, not only in a document.
+
+## Verification Evidence
+- On `c679516` with a clean tree: `uv run pytest -q` 401 passed, 2 xfailed, 1 existing warning; `uv run ruff check .` passed; `uv run ruff format --check .` 162 files formatted; `uv run mypy .` no issues in 158 files. 4 commits ahead of local `development`, 0 behind.
+- `--runxfail` confirms that both xfail cases currently fail on the marker check, which is the intended reason.
+- Probes ran on a scratch export of the commit and are not in the repository: `hide_parameters=False` (bound-parameters case fails, as it should), wrong `expected_error`, structlog-only redaction, engine-level message replacement, and a NOT NULL error raised through the app's exception handlers.
+- File naming follows the skill-prefix convention. This file is an uncommitted change after the review.

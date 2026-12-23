@@ -181,3 +181,34 @@
 ### Non-blocking, open
 - Driver messages can carry personal data into logs. The strict xfails will fail the suite once this is fixed, so remove the markers then.
 - Other Minor findings in `code-reviewer-findings.md` were not re-probed.
+
+---
+
+## Verification Report: DB error xfails narrowed, log output asserted
+
+**Tier:** Standard
+**Date:** 2026-12-23
+**Branch:** feature/epic-01-p2 (`c679516` plus uncommitted changes; 4 ahead of local `development`, 0 behind)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL | Modified: `tests/integration/test_db_error_exposure.py`, `tasks/TASK-001/code-reviewer-findings.md`; this report modifies `verify-report.md` |
+| 2 | File naming | PASS | `tasks/` files are skill-prefixed (README exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run pytest --cov=src`: 402 passed, 4 xfailed (strict), 1 warning |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 162 files formatted |
+| 7 | mypy | PASS | `mypy .`: no issues in 158 source files |
+| 8 | Coverage | PASS | 99% total; no production code changed since `c679516` |
+| 9 | OWASP review | WARN | A09: the four xfail cases (constraint detail and argument type, app and server log) show that driver messages still carry row values |
+| 10 | GOLDEN-PRINCIPLES review | PASS | No blocking deviations in the changed test file |
+
+**Result:** FAIL on the DoD Minimum only (uncommitted files); all automated gates pass
+
+### Blocking Issues
+- Commit the test change and the task docs.
+
+### Non-blocking, open
+- Driver messages can carry personal data into logs.
+- The server-log case imitates uvicorn with a direct `uvicorn.error` call; a real uvicorn process and the arq worker log path are not tested.
+- The review findings for `c679516` are still unchecked in `code-reviewer-findings.md`; only the xfail finding is addressed by this change. The others were not re-probed.
