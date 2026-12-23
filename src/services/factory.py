@@ -9,16 +9,22 @@ from src.core.ports import Clock, JobQueue, ObjectStorage, RsvpGateway
 from src.core.rate_limit import RateLimiter
 from src.core.security import AccessTokenCodec, PasswordHasher
 from src.db.session import UnitOfWork
+from src.repositories.admin import AdminRepository
 from src.repositories.audit import AuditRepository
+from src.repositories.erasure import ErasureRepository
+from src.repositories.impersonation import ImpersonationRepository
 from src.repositories.one_time_tokens import OneTimeTokenRepository
 from src.repositories.players import PlayerRepository
 from src.repositories.refresh_tokens import RefreshTokenRepository
 from src.repositories.tenancy import TenancyRepository
 from src.repositories.users import UserRepository
+from src.services.admin import AdminService
 from src.services.audit import AuditService
 from src.services.auth import AuthService
 from src.services.commitments import CommitmentGuard
 from src.services.contexts import ContextService
+from src.services.erasure import ErasureService
+from src.services.impersonation import ImpersonationService
 from src.services.players import PlayerService
 from src.services.principal_cache import PrincipalCache
 from src.services.profile import ProfileService
@@ -51,20 +57,14 @@ class ServiceBuilder:
         deps = self._deps
         audit = self._audit()
         refresh_tokens = RefreshTokenRepository(self._session)
-        sessions = SessionService(
-            tokens=refresh_tokens,
-            audit=audit,
-            codec=deps.codec,
-            clock=deps.clock,
-            refresh_ttl=deps.settings.refresh_ttl,
-            grace=timedelta(seconds=deps.settings.refresh_grace_seconds),
-        )
+        sessions = self._session_service()
         return AuthService(
             uow=self._uow(),
             issuer=self._issuer(),
             users=UserRepository(self._session),
             refresh_tokens=refresh_tokens,
             one_time_tokens=OneTimeTokenRepository(self._session),
+            impersonations=ImpersonationRepository(self._session),
             audit=audit,
             sessions=sessions,
             tenancy=TenantContextService(TenancyRepository(self._session)),
@@ -89,6 +89,7 @@ class ServiceBuilder:
         return PlayerService(
             uow=self._uow(),
             players=PlayerRepository(self._session),
+            users=UserRepository(self._session),
             tenancy=TenancyRepository(self._session),
             rsvp=self._deps.rsvp,
             principal_cache=self._cache(),
@@ -102,6 +103,64 @@ class ServiceBuilder:
             commitments=CommitmentGuard(self._deps.rsvp),
             audit=self._audit(),
             principal_cache=self._cache(),
+        )
+
+    def impersonation(self) -> ImpersonationService:
+        return ImpersonationService(
+            uow=self._uow(),
+            users=UserRepository(self._session),
+            impersonations=ImpersonationRepository(self._session),
+            sessions=self._session_service(),
+            tenancy=TenantContextService(TenancyRepository(self._session)),
+            audit=self._audit(),
+            clock=self._deps.clock,
+            ttl=self._deps.settings.impersonation_ttl,
+        )
+
+    def admin(self) -> AdminService:
+        deps = self._deps
+        return AdminService(
+            uow=self._uow(),
+            users=UserRepository(self._session),
+            admin=AdminRepository(self._session),
+            refresh_tokens=RefreshTokenRepository(self._session),
+            impersonations=ImpersonationRepository(self._session),
+            tenancy=TenancyRepository(self._session),
+            issuer=self._issuer(),
+            audit=self._audit(),
+            limiter=RateLimiter(deps.redis, deps.clock),
+            hasher=deps.hasher,
+            principal_cache=self._cache(),
+            erasure=self._erasure(),
+            clock=deps.clock,
+            settings=deps.settings,
+        )
+
+    def _erasure(self) -> ErasureService:
+        deps = self._deps
+        return ErasureService(
+            uow=self._uow(),
+            users=UserRepository(self._session),
+            erasure=ErasureRepository(self._session),
+            refresh_tokens=RefreshTokenRepository(self._session),
+            impersonations=ImpersonationRepository(self._session),
+            tenancy=TenancyRepository(self._session),
+            audit=self._audit(),
+            hasher=deps.hasher,
+            principal_cache=self._cache(),
+            clock=deps.clock,
+            settings=deps.settings,
+        )
+
+    def _session_service(self) -> SessionService:
+        deps = self._deps
+        return SessionService(
+            tokens=RefreshTokenRepository(self._session),
+            audit=self._audit(),
+            codec=deps.codec,
+            clock=deps.clock,
+            refresh_ttl=deps.settings.refresh_ttl,
+            grace=timedelta(seconds=deps.settings.refresh_grace_seconds),
         )
 
     def _uow(self) -> UnitOfWork:

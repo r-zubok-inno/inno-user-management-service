@@ -93,3 +93,24 @@ def test__codec__rejects_unknown_kid(codec: AccessTokenCodec) -> None:
 
     with raises(DomainError):
         codec.decode(jwt_encode(payload, _KEY, algorithm="HS256", headers={"kid": "other"}))
+
+
+def test__codec__expiry_cap_shortens_the_token_and_ttl(
+    codec: AccessTokenCodec, clock: FrozenClock
+) -> None:
+    cap = clock.now() + timedelta(minutes=5)
+
+    claims = codec.decode(
+        codec.issue(
+            user_id=uuid4(), role=Role.PLAYER, trainer_id=None, family_id=uuid4(), expires_at=cap
+        )
+    )
+
+    assert claims.expires_at == cap
+    assert codec.ttl_seconds(cap) == 300
+
+
+def test__codec__expiry_cap_never_extends_the_ttl(
+    codec: AccessTokenCodec, clock: FrozenClock
+) -> None:
+    assert codec.ttl_seconds(clock.now() + timedelta(hours=2)) == codec.expires_in

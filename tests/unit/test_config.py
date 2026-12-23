@@ -1,7 +1,8 @@
+from datetime import timedelta
 from typing import Any, cast
 
 from pydantic import SecretStr, ValidationError
-from pytest import raises
+from pytest import mark, raises
 
 from src.core.config import Settings
 
@@ -43,6 +44,19 @@ def test__settings__requires_database_url() -> None:
 
 def test__settings__docs_disabled_in_production() -> None:
     assert _build({**_VALID, "environment": "production"}).docs_enabled is False
+
+
+def test__settings__admin_defaults() -> None:
+    settings = _build(_VALID)
+
+    assert settings.impersonation_ttl == timedelta(minutes=60)
+    assert settings.erasure_retention_years == 7
+
+
+@mark.parametrize("years", [0, 11, -1])
+def test__settings__erasure_retention_years_outside_1_to_10_is_rejected(years: int) -> None:
+    with raises(ValidationError):
+        Settings(_env_file=None, **cast("dict[str, Any]", _VALID), erasure_retention_years=years)
 
 
 def _build(values: dict[str, str]) -> Settings:

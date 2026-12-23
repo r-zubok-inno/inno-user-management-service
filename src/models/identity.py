@@ -1,7 +1,7 @@
-from datetime import datetime
+from datetime import date, datetime
 from uuid import UUID, uuid7
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, LargeBinary, String, text
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Index, LargeBinary, String, text
 from sqlalchemy.dialects.postgresql import CITEXT, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -12,7 +12,10 @@ from src.models.enums import OneTimeTokenPurpose, Role, UserStatus
 
 class User(TimestampMixin, Base):
     __tablename__ = "users"
-    __table_args__ = (Index("ix_users_role_status", "role", "status"),)
+    __table_args__ = (
+        Index("ix_users_role_status", "role", "status"),
+        Index("ix_users_created_at_id", "created_at", "id"),  # keyset order of the admin directory
+    )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid7)
     email: Mapped[str] = mapped_column(CITEXT, unique=True)
@@ -51,6 +54,8 @@ class RefreshToken(TimestampMixin, Base):
     user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"))
     family_id: Mapped[UUID]
     trainer_id: Mapped[UUID | None] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"))
+    # Set only on impersonation families (TASK-003 D-01); copied to every successor.
+    act_user_id: Mapped[UUID | None] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"))
     token_hash: Mapped[str] = mapped_column(String(64), unique=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -85,3 +90,62 @@ class OneTimeToken(TimestampMixin, Base):
     delivery_ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ImpersonationSession(TimestampMixin, Base):
+    __tablename__ = "impersonation_sessions"
+    __table_args__ = (
+        Index(
+            "ix_impersonation_open_expires",
+            "expires_at",
+            postgresql_where=text("ended_at IS NULL"),
+        ),
+        Index("ix_impersonation_sessions_target_user_id", "target_user_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid7)
+    admin_user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"))
+    target_user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"))
+    family_id: Mapped[UUID] = mapped_column(unique=True)  # refresh family; the `fid` claim
+    # NULL-able: scrubbed when the target is erased (TASK-003 D-10); the API requires min_length=5.
+    reason: Mapped[str | None] = mapped_column(String(500))
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    end_reason: Mapped[str | None] = mapped_column(
+        String(16)
+    )  # exit | expired | deactivated | erased
+
+
+class UserStatusChange(Base):
+    """Status history of admin deactivate/reactivate. Holds the free-text reason (D-10).
+
+    The reason is kept here, not in the append-only `audit_log`, so erasure can scrub it.
+    """
+
+    __tablename__ = "user_status_changes"
+    __table_args__ = (
+        Index("ix_user_status_changes_user_id_occurred_at", "user_id", "occurred_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid7)
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"))
+    actor_user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"))
+    from_status: Mapped[UserStatus] = mapped_column(enum_column(UserStatus, "from_status"))
+    to_status: Mapped[UserStatus] = mapped_column(enum_column(UserStatus, "to_status"))
+    reason: Mapped[str | None] = mapped_column(String(500))
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class UserErasure(Base):
+    """Retention ledger (BR-011). `original_user_id` has no FK on purpose."""
+
+    __tablename__ = "user_erasures"
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid7)
+    original_user_id: Mapped[UUID] = mapped_column(unique=True)
+    original_email_hash: Mapped[str] = mapped_column(String(64))
+    erased_by: Mapped[UUID]
+    reason: Mapped[str | None] = mapped_column(String(500))
+    erased_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    legal_retention_until: Mapped[date] = mapped_column(Date)

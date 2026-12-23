@@ -1,10 +1,9 @@
 from uuid import UUID
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 from src.api.v1.auth.schemas import UserBrief
-from src.api.v1.common.schemas import Password, StrictRequest, Timezone
+from src.api.v1.common.schemas import Password, StrictRequest, Timezone, known_timezone
 
 _NOT_NULLABLE = ("first_name", "last_name", "timezone")
 
@@ -43,14 +42,8 @@ class UpdateMe(StrictRequest):
 
     @field_validator("timezone")
     @classmethod
-    def _known_timezone(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        try:
-            ZoneInfo(value)
-        except (ZoneInfoNotFoundError, ValueError) as exc:
-            raise ValueError("unknown IANA timezone") from exc
-        return value
+    def _known_timezone(cls, value: str) -> str:
+        return known_timezone(value)
 
 
 class ChangePasswordRequest(StrictRequest):

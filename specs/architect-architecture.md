@@ -293,3 +293,185 @@ catalogue in `specs/api-designer-spec.md` and are not repeated here.
   grace period).
 - `ErrorCode` gains 2 members (39 → 41). Any test that pins the catalogue size or the OpenAPI `responses` must be updated
   together with the change.
+
+---
+
+### [TASK-003] P3 admin phase: revisit of plan decisions D-05, D-06, D-08, D-10 (2026-12-16)
+
+**Sources:** `tasks/TASK-003/writing-plans-plan.md` ("Decisions taken in this plan", Tasks 1, 11, 12),
+`specs/api-designer-spec.md` "Module: Admin". D-01..D-04, D-07, D-09 and D-11 are accepted as written in the plan and are
+not repeated. This section **replaces** the plan text of D-05, D-06, D-08 and D-10. "Plan deltas" lists the exact
+changes the plan and code must take.
+
+**Module placement (additions to the plan's file map)**
+
+| Concern | Location |
+|:---|:---|
+| Status-change history + admin reason (D-10) | `src/models/identity.py` (`UserStatusChange`), `src/repositories/admin.py` (`add_status_change`), written by `AdminService._set_active` |
+| Batched principal invalidation (D-08) | `src/services/principal_cache.py` (`invalidate_many`, one pipeline per chunk) |
+| Tenant users whose cached context depends on a trainer (D-08) | `src/repositories/tenancy.py` (`tenant_user_ids`, active links / active coaches only) |
+| Reason scrubbing on erasure (D-10) | `src/repositories/erasure.py` (`scrub_reasons`), called by `ErasureService.erase` |
+| Erasure-ledger purge (D-06) | `src/jobs/identity_jobs.py` (`purge_erasure_ledger`, nightly cron in `WorkerSettings.cron_jobs`), `src/repositories/erasure.py` (`delete_past_retention`) |
+
+#### D-05. Status transition table: accepted, check order aligned
+
+| From \ action | deactivate | reactivate |
+|:---|:---|:---|
+| `active` | -> `inactive` | `409 INVALID_STATE_TRANSITION` |
+| `inactive` | `409 INVALID_STATE_TRANSITION` | -> `active` |
+| `pending` | `409 INVALID_STATE_TRANSITION` | `409 INVALID_STATE_TRANSITION` |
+| `deleted` | `409 USER_ERASED` | `409 USER_ERASED` |
+
+- **Check order:** `404` -> `403 FORBIDDEN` (target `role = super_admin` or target is the caller) -> `409 USER_ERASED` ->
+  `409 INVALID_STATE_TRANSITION`. Same order as erasure (R-02) and impersonation (R-04): authorisation before state.
+  The plan checks `deleted` first. The outcome is the same today (a super_admin cannot be erased), but one order across
+  all admin lifecycle endpoints keeps the error contract predictable.
+- **Why `pending` is excluded:** `users` has no column that records whether the account was ever activated. If `pending`
+  could become `inactive`, reactivate could not tell whether to return to `pending` or `active`. Returning to `active`
+  would produce an active trainer who never set a password. The way to stop a wrongly sent invite is `DELETE
+  /admin/users/{id}`: a pending trainer has an empty tenant, so R-02 passes, and erasure is the correct GDPR action for an
+  account the recipient never accepted.
+- **Why super_admin/self are excluded:** an admin cannot lock themselves out, and admins cannot deactivate each other
+  through the API. super_admin lifecycle stays an operator action (DB/CLI), which keeps at least one admin reachable.
+- **Concurrency:** `get_for_update` on the target row serialises deactivate, reactivate, erase and impersonation start.
+  `FOR SHARE` on occupancy-creating paths (R-02) also blocks new tenant links while a trainer deactivation is in flight.
+- **Idempotency:** a repeated deactivate returns `409`, not `200` (spec catalogue: "deactivate an inactive user"). Clients
+  treat `INVALID_STATE_TRANSITION` with the expected status in `GET /admin/users/{id}` as success.
+- **CONFIRM (spec owner), narrowed:** the table above is now the architecture rule. The only open product question is
+  that deactivating a parent does **not** deactivate their child logins. Child logins are separate principals. Erasure
+  cascades to dependents (FR-024), deactivation does not (FR-023 says nothing). If the product wants a cascade, it is a
+  separate change.
+
+#### D-06. Erasure retention: configurable, stored per row, and actually purged
+
+- **Value:** `legal_retention_until = erased_at.date() + Settings.erasure_retention_years`, computed once at erasure
+  and **stored on the row**. A later settings change does not move dates that were already written.
+- **Default `7` stays a placeholder** until the DPO confirms it. `Settings` validates `1 <= erasure_retention_years <= 10`,
+  so a typo cannot set 0 or 70 years.
+- **The plan is missing a purge, and it is added here:** without one, `legal_retention_until` is a label and the ledger
+  keeps pseudonymous personal data forever (`original_email_hash` is an HMAC of the email, so anyone who holds
+  `hash_salt` can confirm a guessed email). Nightly `purge_erasure_ledger` runs
+  `DELETE FROM user_erasures WHERE legal_retention_until < :today` (`:today` from `Clock`), in batches of 500. Erasure is
+  rare, so no index is needed.
+- **Lower bound for the DPO decision:** retention must be at least as long as the database backup retention. After a
+  backup restore, the ledger (`original_user_id`) is the only list of users who must be erased again. Add this as a
+  runbook step: "after restore, re-run erasure for every `user_erasures.original_user_id`".
+- **Hash key separation (low cost, new code):** compute `original_email_hash` with a key derived from `hash_salt` for this
+  purpose only (HKDF `info=b"erasure-email"`), not the same key as the IP/UA HMAC. Then a leaked IP-hash key does not
+  also confirm erased emails. The test in Task 12 changes in the same commit.
+
+#### D-08. Tenant cache invalidation by user id: accepted, with three corrections
+
+- **Why the spec wording cannot be followed literally:** `PrincipalCache` is one hash `principal:{user_id}` per user
+  (TASK-001 §1), so no `principal:*:{trainer_id}` keys exist. A `SCAN` by pattern is O(keyspace) and does not work in
+  Redis Cluster. Invalidation by id is the correct mechanism.
+- **Correctness does not depend on invalidation.** `TenancyRepository.player_trainer_ids` and `coach_trainer_id` already
+  require the trainer `users.status = active`, so the next DB load after the 30 s TTL returns `context_valid = false`.
+  Invalidation makes the change take effect on the next request (the plan's e2e test needs that). Without it the
+  NFR-006 30 s bound still holds.
+- **Correction 1, scope:** `tenant_user_ids` returns only users whose cached context can change: owners and child logins
+  of profiles with `trainer_player_links.status = active AND player_profiles.is_active`, plus `coach_profiles.is_active`
+  coaches, plus the trainer. Ended links and inactive coaches already cache `context_valid = false` and are unaffected
+  by trainer status, so the plan's "any link status" adds only work. Read the ids inside the transaction, after
+  `get_for_update` on the trainer. R-02 `FOR SHARE` stops new links from appearing between that read and the commit.
+- **Correction 2, cost:** the plan's `invalidate_many` makes one Redis round trip per user. Use one
+  `pipeline(transaction=True)` per chunk of 500 users, each user getting `INCR principal_gen`, `EXPIRE`, `DEL principal`
+  in that order. The generation guard (TASK-001 §1) needs only per-user order, which the pipeline keeps. A tenant of
+  10 000 users costs 20 round trips, not 10 000.
+- **Correction 3, failure after commit:** invalidation runs after the commit. A `RedisError` there must not turn a
+  committed deactivation into a `500` (a client retry would then get a misleading `409 INVALID_STATE_TRANSITION`).
+  Catch `RedisError` only, log `principal_cache.invalidate_failed` with `user_count` and `trainer_id` (no other ids),
+  and return `200`. The 30 s TTL is the fallback bound. The same applies to reactivate (users regain access within
+  30 s at worst).
+
+#### D-10. Admin reason text: never in `audit_log`
+
+- **Conflict found:** `audit_log` is append-only (TASK-001 §3: the app role has `INSERT, SELECT` only). Free admin text
+  ("parent <NAME> complained, phone <PHONE_NUMBER>") in `metadata` cannot be scrubbed when that person is later erased.
+  That breaks FR-024 ("no plaintext copy survives in any table") and the GDPR scan test. This is a structural problem,
+  not a DPO preference, so the plan's option "reason in `audit_log.metadata`" is **rejected**.
+- **Decision:** free text lives only in mutable tables that erasure can scrub. `audit_log.metadata` holds only a reference
+  and a flag.
+
+| Action | Free text stored in | `audit_log.metadata` |
+|:---|:---|:---|
+| deactivate / reactivate | new `user_status_changes.reason` | `{"status_change_id": "<uuid>", "reason_provided": "true"\|"false"}` |
+| impersonation start | `impersonation_sessions.reason` (already in plan) | `{"session_id": "<uuid>"}` |
+| erasure | `user_erasures.reason` (already in plan) | `{"erasure_id": "<uuid>", "reason_provided": ...}` |
+
+- **`user_status_changes`** (migration 0004): `id UUID PK (uuid7)`, `user_id UUID FK users RESTRICT`,
+  `actor_user_id UUID FK users RESTRICT`, `from_status`, `to_status` (`user_status` enum), `reason VARCHAR(500) NULL`,
+  `occurred_at TIMESTAMPTZ`. Index `(user_id, occurred_at)`. FKs are safe because users are anonymised in place and
+  never deleted. The row is written in the same transaction as the status change and the audit row. It also gives the
+  admin detail view a status history without parsing audit metadata.
+- **Scrubbing on erasure of user X** (same transaction as the anonymisation):
+  `user_status_changes.reason = NULL WHERE user_id = X` and `impersonation_sessions.reason = NULL WHERE target_user_id = X`.
+  `impersonation_sessions.reason` therefore becomes `NULL`-able in migration 0004 (the API still requires
+  `min_length=5` at request time). `user_erasures.reason` for X is kept: it is the justification of the erasure record
+  itself, and the D-06 purge removes it.
+- **Accepted residual risk:** a reason on user Y's row that names user X is not found when X is erased. This cannot be
+  detected mechanically. Controls: the admin UI labels the field "no personal data", length is capped at 500, and the
+  rows stay readable only through admin endpoints (never in logs: structlog redaction covers the `reason` key).
+- **Fallback if the migration change is refused:** store only `reason_provided` and drop the text. That loses the
+  accountability information the field exists for, so it is the second choice.
+
+**Plan deltas (for `tasks/TASK-003/writing-plans-plan.md`; apply before or during implementation)**
+
+1. Task 1: add `UserStatusChange` + table `user_status_changes`; `impersonation_sessions.reason` nullable; add the table to
+   `_EXPECTED_TABLES` and to the test `TRUNCATE` list.
+2. Task 2: `erasure_retention_years` validated `1..10`; add `JobName.PURGE_ERASURE_LEDGER`.
+3. Task 11: check order 403 before `USER_ERASED`; `tenant_user_ids` active-only; chunked `invalidate_many`; catch
+   `RedisError` after commit; write `user_status_changes`; the e2e test asserts audit metadata
+   `{"status_change_id": <id>, "reason_provided": "true"}` and the reason on the `user_status_changes` row, instead of
+   `{"reason": "abuse report"}`. Add a unit test: `invalidate_many` with a Redis error is logged and does not raise
+   out of `_set_active`.
+4. Task 12: HKDF-separated key for `original_email_hash`; scrub reasons (D-10); the GDPR "no plaintext email" scan also
+   seeds a reason that contains the email and asserts it is gone after erasure.
+5. Task 13 (or a new task): `purge_erasure_ledger` nightly cron + integration test with `FrozenClock` at the boundary
+   (`legal_retention_until == today` is kept, `< today` is deleted).
+
+**Security checklist (delta)**
+
+- [x] AuthZ: super_admin and self cannot be deactivated or reactivated through the API (D-05).
+- [x] GDPR: no free text in append-only storage. Reasons are scrubbed on erasure of the target (D-10).
+- [x] GDPR storage limitation: the erasure ledger is purged at `legal_retention_until` (D-06).
+- [x] Key separation: the erasure email hash does not share a key with the IP/UA HMAC (D-06).
+
+**Scalability checklist (delta)**
+
+- [x] Trainer deactivate: one indexed id query (`ix_tpl_trainer_status`, `ix_coach_profiles_trainer_active`) and
+  `ceil(n / 500)` Redis round trips after commit (D-08).
+- [x] Redis outage does not fail a committed admin action. The 30 s TTL is the bound (D-08).
+- [x] Ledger purge and reason scrub touch only rows of erased users. Both are rare operations.
+
+**Open items handed forward**
+
+- **CONFIRM (DPO):** retention years for `user_erasures` (default 7, must be >= backup retention); acceptance of the
+  D-10 residual risk (third-party names inside a reason).
+- **CONFIRM (spec owner):** no deactivation cascade from a parent to child logins (D-05).
+- **API spec deltas (`/api-designer`):** deactivate/reactivate add `403 FORBIDDEN` (super_admin target or self); replace
+  "deletes `principal:*:{trainer_id}` keys" with "invalidates the principal cache of the trainer and of every user with an
+  active link or coach profile under it"; document that `reason` is stored outside the audit log.
+- OI-03.1 (object purge), OI-02.2 and the R-01 deferred route tests are unchanged.
+
+### [TASK-003] P3 admin phase (2026-12-16)
+
+Decisions D-01..D-11 live in `tasks/TASK-003/writing-plans-plan.md` ("Decisions taken in this plan"); D-05, D-06, D-08 and D-10 are
+the revised versions above. Not repeated here.
+
+| Concern | Location |
+|:---|:---|
+| Admin directory, detail, PATCH, provisioning, status changes | `src/services/admin.py`, `src/repositories/admin.py`, `src/api/v1/admin/` |
+| Impersonation start/exit, session check per request | `src/services/impersonation.py`, `src/repositories/impersonation.py`, `get_principal` in `src/api/deps.py` |
+| Fail-closed per-request audit and `X-Impersonated-By` | `src/api/impersonation.py` (HTTP middleware) |
+| GDPR erasure, ledger | `src/services/erasure.py`, `src/repositories/erasure.py` |
+| Impersonation expiry sweeper, ledger purge | `src/jobs/identity_jobs.py` (cron in `src/jobs/worker.py`) |
+
+**Runbook:** after a database restore, re-run erasure for every `user_erasures.original_user_id`; `erasure_retention_years` must be at
+least the backup retention.
+
+**Open:** OI-03.1 (avatar/logo object purge, follow-up job); retention period (DPO); D-05 cascade to child logins (spec owner);
+D-10 residual risk of a third-party name inside a reason (DPO);
+erasure of a child login on its own (DPO). Interim: `409 CHILD_LOGIN_ERASURE_UNSUPPORTED`, so no success is reported while the
+child's profile data is kept; only parent erasure removes it today, which also erases the parent (TASK-003 M5). NFR-003 `EXPLAIN` on 10 000 users is a manual check, not run in CI.
+

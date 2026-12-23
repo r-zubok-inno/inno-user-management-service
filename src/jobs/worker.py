@@ -1,6 +1,7 @@
 from collections.abc import Mapping
 from typing import Any
 
+from arq import cron
 from arq.connections import RedisSettings
 
 from src.core.clock import SystemClock
@@ -8,7 +9,16 @@ from src.core.config import get_settings
 from src.core.logging import configure_logging
 from src.db.session import create_engine, create_session_factory
 from src.integrations.console_email import ConsoleEmailSender
-from src.jobs.identity_jobs import send_password_reset, send_verification_email
+from src.jobs.identity_jobs import (
+    expire_impersonation_sessions,
+    purge_erasure_ledger,
+    send_password_reset,
+    send_trainer_invite,
+    send_verification_email,
+)
+
+_EVERY_FIVE_MINUTES = set(range(0, 60, 5))
+_NIGHTLY_HOUR = 3
 
 
 async def on_startup(ctx: dict[str, Any]) -> None:
@@ -29,7 +39,11 @@ async def on_shutdown(ctx: Mapping[str, Any]) -> None:
 
 
 class WorkerSettings:
-    functions = [send_password_reset, send_verification_email]
+    functions = [send_password_reset, send_verification_email, send_trainer_invite]
+    cron_jobs = [
+        cron(expire_impersonation_sessions, minute=_EVERY_FIVE_MINUTES),
+        cron(purge_erasure_ledger, hour=_NIGHTLY_HOUR, minute=0),
+    ]
     on_startup = on_startup
     on_shutdown = on_shutdown
     redis_settings = RedisSettings.from_dsn(get_settings().redis_url)

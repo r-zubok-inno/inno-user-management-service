@@ -4,7 +4,7 @@ from pytest import mark
 
 from src.core.errors import DomainError, ErrorCode, status_for
 
-_EXPECTED_COUNT = 41
+_EXPECTED_COUNT = 42
 
 
 def test__error_code__catalogue_size_is_stable() -> None:

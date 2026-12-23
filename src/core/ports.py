@@ -15,6 +15,8 @@ class JobName(StrEnum):
     SEND_VERIFICATION_EMAIL = "send_verification_email"
     SEND_WELCOME_EMAIL = "send_welcome_email"
     SEND_EMAIL_CHANGE = "send_email_change"
+    SEND_TRAINER_INVITE = "send_trainer_invite"
+    PURGE_ERASURE_LEDGER = "purge_erasure_ledger"
 
 
 class JobQueue(Protocol):
@@ -32,6 +34,7 @@ class EmailTemplate(StrEnum):
     EMAIL_VERIFICATION = "email_verification"
     WELCOME = "welcome"
     EMAIL_CHANGE = "email_change"
+    TRAINER_INVITE = "trainer_invite"
 
 
 class EmailDeliveryError(Exception):

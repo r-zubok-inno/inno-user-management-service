@@ -21,3 +21,10 @@ def test__redact_pii__masks_sensitive_keys_recursively() -> None:
         },
         "user_id": "<USER_ID>",
     }
+
+
+def test__redact_pii__reason_key_is_redacted() -> None:
+    assert redact_pii(None, "info", {"reason": "parent complained", "event": "x"}) == {
+        "reason": "[REDACTED]",
+        "event": "x",
+    }

@@ -14,9 +14,15 @@ from src.db.errors import translate_integrity_error
 
 SessionFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
 
+_CONNECT_TIMEOUT_SECONDS = 5  # asyncpg default is 60 s; fail fast when the database is gone
+
 
 def create_engine(database_url: str) -> AsyncEngine:
-    return create_async_engine(database_url, pool_pre_ping=True)
+    return create_async_engine(
+        database_url,
+        pool_pre_ping=True,
+        connect_args={"timeout": _CONNECT_TIMEOUT_SECONDS},
+    )
 
 
 def create_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
