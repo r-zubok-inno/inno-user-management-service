@@ -1,7 +1,7 @@
 # Code Review: TASK-003 (P3 admin phase)
 
-This file holds the current status, the review of the R1-R3 and R5 fixes, then two earlier reviews kept as written: the re-review of
-the M1-M6 fixes and the original review.
+This file holds the current status, the review of commit `edb54f0`, then three earlier reviews: the R1-R3 and R5 fixes, the
+re-review of the M1-M6 fixes and the original review.
 
 # Current status (2026-12-23)
 
@@ -18,9 +18,72 @@ This section supersedes the statuses, counts and verification figures below.
 | R3 unclear 409 message | Fixed |
 | R5 stale review records | Fixed by this section |
 | n3-n5, m1-m9 | Open |
-| S1 audit reason for a login racing erasure | Fixed: a hash mismatch counts as `bad_password` only on an active account (not re-reviewed) |
+| S1 audit reason for a login racing erasure | Fixed: a hash mismatch counts as `bad_password` only on an active account. Re-reviewed in `edb54f0` |
 | S2 R4 missing from this table | Open: the R4 text was never saved to this file |
 | S3 OpenAPI test location | Fixed: moved to `tests/e2e/test_admin_erasure.py` |
+| T1 audit reason untested when the password is replaced during `login` | Fixed: the race test asserts `bad_password`; with `password_ok = False` removed it now fails |
+| T2 nesting in `login` | Open (optional) |
+
+# Review of commit `edb54f0` (2026-12-23)
+
+Reviewed: `0aa4671..edb54f0` on `feature/task-003-p3-admin`, mainly the S1 fix in `AuthService.login` and its tests.
+
+## Summary
+
+The S1 fix is correct. A login that races an erasure or a deactivation is audited as `inactive_account`, and the strict xfail is gone.
+No regression was found. One branch of the new code has no test for its audit reason (T1).
+
+Counts: Critical 0, Major 0 new (M5 still open for the DPO), Minor 2 new (T1, T2); S2 is still open.
+
+## Issues Found
+
+### Critical (Must Fix)
+
+None.
+
+### Major (Should Fix)
+
+None new.
+
+### Minor (Consider)
+
+- [x] **T1. The audit reason for a password replaced during `login` is not tested.** `src/services/auth.py:108`,
+  `tests/integration/test_account_status_races.py:156`.
+  Removing `password_ok = False` leaves all 357 tests green, although an active account would then be audited as `inactive_account`.
+  This is the counterpart of S1, and `audit_log` is append-only.
+  **Fix:** in `test__login__password_replaced_during_password_check_gets_no_tokens`, assert
+  `await _login_failure_reasons(migrated_engine, target) == ["bad_password"]`.
+  **Closed (2026-12-23):** the assertion was added after this review. The description and evidence here refer to `edb54f0`.
+
+- [ ] **T2. The success path of `login` is nested three levels deep.** `src/services/auth.py:91-109`.
+  GOLDEN-PRINCIPLES prefers early returns, and the reason depends on `password_ok` being reassigned after it was verified.
+  **Fix (optional):** move the body of the success branch to a private method that runs inside the caller's transaction. Do not raise
+  inside the block: `_record_login_failure` opens its own transaction after it.
+
+### Positive Notes
+
+- Status is checked before the hash under the row lock, in the same order as `change_password`.
+- The failure is still recorded in its own transaction after the lock is released, so the raise cannot roll the audit row back.
+- The race test asserts the full list of reasons for both admin actions, so a duplicate audit row would also fail it.
+
+## Verification Evidence
+
+Run at `edb54f0` with a clean worktree.
+
+| Check | Result |
+|:---|:---|
+| `uv run pytest -q -rxXs --cov` | 357 passed, 0 xfailed, 1 warning (16.56 s); 98% total coverage, `services/auth.py` 98% |
+| `uv run ruff check .` | All checks passed |
+| `uv run ruff format --check .` | 157 files already formatted |
+| `uv run mypy .` | Success, 153 source files |
+| `TODO/FIXME/HACK` in `src` | None |
+| Mutation: hash mismatch sets `bad_password` whatever the status (S1 reintroduced) | The erase race test fails, as expected |
+| Mutation: `password_ok = False` removed | **All 357 tests pass (T1)** |
+| Mutation: `login` hash comparison removed | Its race test fails, as expected |
+| Mutation: `change_password` hash comparison removed | Its race test fails, as expected |
+
+Mutations ran against the full suite in a scratch copy, not in the repository. Not verified: behaviour against a real Redis, and CI
+(none is configured).
 
 # Review of the R1-R3 and R5 fixes (2026-12-23)
 

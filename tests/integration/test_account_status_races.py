@@ -186,6 +186,7 @@ async def test__login__password_replaced_during_password_check_gets_no_tokens(
     code = outcome.code if isinstance(outcome, DomainError) else None
     live_tokens = await _live_token_count(migrated_engine, target)
     assert (code, live_tokens) == (ErrorCode.INVALID_CREDENTIALS, 0)
+    assert await _login_failure_reasons(migrated_engine, target) == ["bad_password"]
 
 
 async def test__change_password__password_replaced_during_hashing_keeps_the_newer_hash(

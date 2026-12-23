@@ -106,3 +106,34 @@ This section supersedes the statuses and figures above. Every gate below was run
 - n3-n5 and m1-m9 stay open as recorded in `code-reviewer-findings.md`.
 
 Not verified: CI (none configured), behaviour against a real Redis, mutation check of the S1 fix.
+
+## Verification after the T1 assertion (2026-12-23)
+
+**Tier:** Standard (pre-commit). **Branch:** `feature/task-003-p3-admin` (HEAD `edb54f0` plus uncommitted changes; 0 behind `origin/development`).
+This section supersedes the statuses and figures above. Every gate below was run in this verification.
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL (expected before commit) | 3 modified files: 1 test, 2 task documents (this report included) |
+| 2 | File naming | PASS | All files in `tasks/TASK-003/` and `specs/` follow the convention |
+| 3 | Context Summary | PASS | Given in chat |
+| 4 | Tests (`uv run pytest --cov`) | PASS | 357 passed, 0 xfailed, 1 warning (23.55 s); no `xfail` marker in `tests/` |
+| 5 | Lint (`ruff check .`) | PASS | All checks passed |
+| 6 | Format (`ruff format --check .`) | PASS | 157 files already formatted |
+| 7 | Types (`mypy .`) | PASS | No issues in 153 source files |
+| 8 | Coverage | PASS | 98% total; `services/auth.py` 98%, `services/admin.py` 97%, `services/erasure.py` 95% |
+| 9 | OWASP Top 10 (manual) | PASS | No source change since `edb54f0` |
+| 10 | Reviewed against GOLDEN-PRINCIPLES.md | PASS | `edb54f0` reviewed in `code-reviewer-findings.md`; the one-line T1 assertion self-reviewed only |
+
+**Result:** FAIL only on check 1, which a commit resolves. All code gates are green.
+
+Mutation check (scratch copy): with `password_ok = False` removed from `login`, the race test now fails
+(`['inactive_account'] == ['bad_password']`), so T1 is closed.
+
+### Open items
+
+- **T1:** closed in `code-reviewer-findings.md`; its evidence table describes `edb54f0` before this assertion.
+- **M5:** child login erasure returns an interim 409; the DPO decision is open.
+- **S2:** the R4 text is missing from `code-reviewer-findings.md`. T2 (optional), n3-n5 and m1-m9 stay open.
+
+Not verified: CI (none configured), behaviour against a real Redis.
