@@ -657,3 +657,33 @@
 - Two overlapping confirms of one key: a later rejecting scan can delete the live object (read in code, not reproduced).
 - OI-03.1 should say that the purge job deletes by the prefix `avatars/{user_id}/`.
 - Spec still names `ObjectStorage.confirm` (planned in Task 26).
+
+---
+
+## Verification Report: Task 25 route guards, matrix completeness, 403 error codes
+
+**Tier:** Standard
+**Date:** 2026-12-24
+**Branch:** feature/epic-01-p2-part11 (HEAD `0d5a250` plus uncommitted changes)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL | Modified: `tests/e2e/test_permission_matrix.py`, `tests/helpers.py`, `tests/unit/test_route_guards.py`, `tasks/TASK-001/code-reviewer-findings.md`; this report adds `verify-report.md` |
+| 2 | File naming | PASS | All `tasks/` and `specs/` files are skill-prefixed (README, MANIFEST, `.task-counter` exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run pytest --cov`: 866 passed, 1 warning; route guard, matrix and isolation files alone: 175 passed |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 210 files already formatted |
+| 7 | Types | PASS | `mypy .` and `mypy src tests`: no issues in 206 source files |
+| 8 | Coverage | PASS | 99% total; no `src/` change in the working tree, the change is test code |
+| 9 | OWASP review | PASS | Manual review of the diff: tests only, no new input, auth or secret surface |
+| 10 | GOLDEN-PRINCIPLES review | PASS | Manual review of the diff; test names follow the repository's `test__component__behavior` form |
+
+**Result:** FAIL (1 blocking issue; all automated gates pass)
+
+### Blocking Issues
+- The extension of Task 25 is not committed. Commit the four modified files and this report, after the user approves the commit.
+
+### Notes (non-blocking)
+- P1 `/admin` routes are excluded from the permission matrix; `test_route_guards.py` requires `require_admin` on them.
+- No mutation probes were run here to show that the new checks fail on a bad route.

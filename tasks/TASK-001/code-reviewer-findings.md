@@ -1493,3 +1493,42 @@ Both Major findings of the previous Task 24 review are fixed, and all gates pass
 - Two-session overlap probe in a scratch copy: passes on the current code, fails without `populate_existing`.
 - 14 mutations in a scratch copy. Detected (10): stale-key check, locked same-key return, comparison with the live ORM attribute, storage time limit, error mapping, caught delete error, user row lock, prefix check, and the gate on both routes. Not detected by the full suite (4): the three under Minor, and the profile row lock, which the user row lock already covers.
 - DoD "no uncommitted changes" is not met: 11 modified files (including this review) and 3 new files are uncommitted.
+
+---
+
+# Task 25 review: tenant isolation, permission matrix and route guards (commit `0d5a250`, worktree `epic-01-p2-part11`) — 2026-12-24
+
+## Summary
+The three test files do what Task 25 asks, and all gates pass. Removing any single tenant filter on the trainer endpoints makes a new test fail, as does widening a role. The main gap is the route-guard test: it checks only `/trainer/` and `/me`, so an unguarded admin route passes the whole suite. No critical issues; 1 major, 3 minor. No production code changed.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- [ ] **An unguarded admin route, or one under a new prefix, is not detected** - `tests/unit/test_route_guards.py:1,13-15`. The docstring says every new route is guarded by construction, but only two prefixes are checked. Reproduced: an open `GET /admin/leak` and an open `GET /players` were each added, and all 862 tests passed. Admin is the most exposed case: its router has no router-level guard (`src/api/v1/admin/routes.py`), so each handler must remember `_AdminDep`. The plan asked only for the two prefixes, so this is a gap in the plan too.
+  **Fix:** check every route under `/api/v1`. Require `require_admin` for `/admin/`, the current rules for `/trainer/` and `/me`, and `get_principal` for the rest, with an explicit list of public routes and a reason for each.
+
+### Minor (Consider)
+- [ ] **A new endpoint can be left out of the matrix unnoticed** - `tests/e2e/test_permission_matrix.py:73`. Reproduced: a new `GET /me/extra` open to every role passes all tests. The matrix covers all current role-restricted P2 endpoints.
+  **Fix:** compare the (method, path) pairs of the app with the matrix plus a list of deliberate exclusions, and fail on a difference.
+- [ ] **The `/me` guard test accepts routes without the forced-password-change gate** - `tests/unit/test_route_guards.py:60-61`. `get_principal` alone is enough. With the gate removed from `/me/email-change`, no test for that route fails; the avatar routes and `PATCH /me` are covered by their own tests. The email-change gap was already reported in its own review.
+  **Fix:** require `get_gated_principal`, and list `GET /me` and `POST /me/password` as the allowed exceptions. The separate role-guard condition is then unnecessary, because `require_role` depends on the gate.
+- [ ] **The matrix does not check why a caller got 403** - `tests/e2e/test_permission_matrix.py:135`. Only the status is compared, so `FORBIDDEN`, `CHILD_FORBIDDEN` and `PASSWORD_CHANGE_REQUIRED` look the same.
+  **Fix:** for 403 rows also assert `error_code`: `CHILD_FORBIDDEN` for a child on a route open to players, otherwise `FORBIDDEN`.
+
+### Checked, not counted
+- Leaving out the plan's `GET /coaches/{id}` cases is correct. The delivered route is `GET /public/coaches/{coach_id}`, cross-tenant by FR-043 and the API spec, and `tests/e2e/test_coaches.py` covers when a profile is hidden. The plan text (Tasks 20 and 25) still describes the old route.
+- Each tenant in the isolation test has its own player. That `DELETE /trainer/players/{id}` leaves another trainer's link to a shared player alone is covered by `test__end_link__deactivates_only_this_trainers_link_and_audits`.
+
+### Positive Notes
+- Each isolation case repeats the request as the owner, so a 404 cannot come from a wrong path or a broken fixture.
+- The data is compared before and after the foreign request, including the audit row count.
+- The guard test walks the production app and fails if it finds no routes, so it cannot pass on an empty list.
+- The matrix uses complete accounts, so refusals come from access rules and not from missing data.
+
+## Verification Evidence
+- Worktree: `uv run pytest -q` 862 passed, 1 warning; the three new files alone: 171 passed. `ruff check .` passed; `ruff format --check .` 210 files formatted; `mypy src tests` no issues in 206 files.
+- 16 mutations in a scratch copy. Detected by the new tests (11): six tenant filters, trainer router guards, unguarded `/me` route, two widened roles, child guard. Detected only by older tests (1): ending every trainer's link. Not detected (3): unguarded admin route, unguarded route under a new prefix, new `/me` route missing from the matrix. Partly detected (1): the password-change gate removed from all `/me` routes that use it; no email-change test failed.
+- DoD: the task's code is committed; only this review is uncommitted.
