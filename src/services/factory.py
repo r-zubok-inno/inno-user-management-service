@@ -29,6 +29,7 @@ from src.services.child_login import ChildLoginService
 from src.services.coaches import CoachService
 from src.services.commitments import CommitmentGuard
 from src.services.contexts import ContextService
+from src.services.email_change import EmailChangeService
 from src.services.erasure import ErasureService
 from src.services.impersonation import ImpersonationService
 from src.services.players import PlayerService
@@ -85,6 +86,23 @@ class ServiceBuilder:
 
     def profile(self) -> ProfileService:
         return ProfileService(uow=self._uow(), users=UserRepository(self._session))
+
+    def email_change(self) -> EmailChangeService:
+        deps = self._deps
+        return EmailChangeService(
+            uow=self._uow(),
+            users=UserRepository(self._session),
+            players=PlayerRepository(self._session),
+            refresh_tokens=RefreshTokenRepository(self._session),
+            one_time_tokens=OneTimeTokenRepository(self._session),
+            issuer=self._issuer(),
+            audit=self._audit(),
+            hasher=deps.hasher,
+            limiter=RateLimiter(deps.redis, deps.clock),
+            principal_cache=self._cache(),
+            clock=deps.clock,
+            ttl=timedelta(hours=deps.settings.email_change_ttl_hours),
+        )
 
     def availability(self) -> AvailabilityService:
         return AvailabilityService(

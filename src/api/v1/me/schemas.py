@@ -1,6 +1,6 @@
 from uuid import UUID
 
-from pydantic import BaseModel, Field, ValidationInfo, field_validator
+from pydantic import BaseModel, EmailStr, Field, ValidationInfo, field_validator
 
 from src.api.v1.auth.schemas import UserBrief
 from src.api.v1.common.schemas import Password, StrictRequest, Timezone, known_timezone
@@ -49,6 +49,11 @@ class UpdateMe(StrictRequest):
 class ChangePasswordRequest(StrictRequest):
     current_password: str = Field(min_length=1, max_length=128)
     new_password: Password
+
+
+class EmailChangeRequest(StrictRequest):
+    new_email: EmailStr
+    current_password: str = Field(min_length=1, max_length=128)
 
 
 class ContextItem(BaseModel):

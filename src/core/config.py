@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     refresh_grace_seconds: int = 5
     password_reset_ttl_minutes: int = 60
     email_verify_ttl_hours: int = 24
+    email_change_ttl_hours: int = 24
     trainer_setup_ttl_hours: int = 24
     impersonation_ttl_minutes: int = 60
     # CONFIRM with the DPO (plan D-06): must be >= database backup retention. Bounds stop typos.

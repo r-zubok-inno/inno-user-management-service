@@ -1354,3 +1354,52 @@ Seen again while reading this code; not part of this change:
 | Caller row lock removed from `redeem` | full suite | not detected |
 
 - DoD "no uncommitted changes" is not met: 2 modified files and 1 new file are uncommitted, plus this review.
+
+---
+
+# Task 23 review: email change and the user-then-token lock order (uncommitted on `e5ff162`, worktree `epic-01-p2-part9`) — 2026-12-24
+
+## Summary
+No defect was found in the request and confirm logic, and it matches the spec and decisions P2-D20..D23. The new lock order holds for password reset, email verification and email change, but `setup` still uses the old order. No critical issues; 1 major (missing tests for security rules, not a defect), 5 minor.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- [ ] **Security rules of the flow have no test** - `src/services/auth.py:179`, `src/services/email_change.py:59,65,72,74,99`. Each rule below was removed in turn and all 640 tests still passed:
+  - a password reset cancels a pending email change. This one matters most: without it, someone who knew the old password can still confirm their address after the owner resets the password, and so take the account;
+  - a deactivated user cannot confirm, and cannot request;
+  - wrong passwords count toward the login limit, and an exhausted limit blocks the request;
+  - a password changed during verification rejects the request.
+  **Fix:** add one test per rule. Start with the password reset case, modelled on `test__email_change__password_change_cancels_the_pending_change`.
+
+### Minor (Consider)
+- [ ] **`setup` still locks the token before the user** - `src/services/auth.py:211-214`. `resend_invite` locks the user and then supersedes the setup token (`src/services/admin.py:182,189`). Reproduced with a forced pause: PostgreSQL aborts `setup` with `deadlock detected`, an untranslated `OperationalError`, so the client would get a 500. The window is small and the pattern is older than this change, but it is the one token flow left out.
+  **Fix:** let `_consume_locking_owner` accept the allowed statuses (`PENDING`, `ACTIVE` for setup), use it in `setup`, and add `setup` to the lock-order test.
+- [ ] **Confirm can deadlock with a session refresh** - `src/services/email_change.py:98,109`, `src/services/sessions.py:139,157`. Refresh locks its token and then needs the user row for the insert; confirm does the reverse. Reproduced with a forced pause: the refresh was aborted. This is the known open pattern (TASK-003 m1, child removal), now with one more path.
+  **Fix:** lock the user first in refresh, or retry once on SQLSTATE `40P01`. A separate change is reasonable.
+- [ ] **The new address stays stored after it is needed** - `src/repositories/one_time_tokens.py:29,59`. Consume and supersede clear `delivery_ciphertext` but not `payload`. Mistyped or abandoned addresses, which may belong to other people, stay until the account is erased.
+  **Fix:** clear `payload` on supersede. On consume, clear it after `confirm` has read it. Expired rows need a cleanup job or a stated retention rule.
+- [ ] **The lock-and-consume sequence exists twice** - `src/services/email_change.py:96-103`, `src/services/auth.py:347`. The docstring of `_consume_locking_owner` says it is "shared with email change", but `confirm` has its own copy.
+  **Fix:** move it to one collaborator that returns the user and the token, or correct the docstring.
+- [ ] **Smaller gaps in tests and documents**
+  - Also not detected when removed: the verified flag and cache invalidation on confirm, superseding of verification links, both audit records, the forced-password-change gate, the IP limit on confirm, and the address re-check in `request_password_reset`.
+  - `tasks/TASK-001/writing-plans-plan-p2.md:8662` still lists a deadlock between a new reset/verify request and confirm. This change removes it.
+  - `specs/api-designer-spec.md:422-431` lacks the 403 codes, the limit of 3 per hour and the revocation rules. Task 26 does not list these corrections.
+
+### To confirm
+- The old address gets no notice of the change (already open item 9 in the plan). Recommended before production: it is the owner's only signal if someone else changes the address.
+
+### Positive Notes
+- A taken address looks the same as a free one at request time; the conflict appears only to the holder of the mailed token.
+- Password verification runs outside the transaction, and the hash is compared again under the row lock.
+- The job reads the address from the row, so no address or token enters Redis.
+- The lock-order tests check the held locks directly instead of hoping for a race.
+
+## Verification Evidence
+- Worktree: `uv run pytest -q` 640 passed, 1 warning; `ruff check .` passed; `ruff format --check .` 204 files formatted; `mypy src tests` no issues in 200 files. Coverage of `email_change.py` is 96% (lines 73, 75 and 103 not run).
+- Lock-order test file run 3 more times: 5 passed each time.
+- Two deadlock probes and 16 mutations ran in a scratch copy, each mutation against the full suite. Detected (3): session revocation removed, worker registration removed, impersonation guard removed. Not detected (13): the rules listed under Major and in the last Minor item.
+- DoD "no uncommitted changes" is not met: 13 modified and 4 new files are uncommitted, plus this review.

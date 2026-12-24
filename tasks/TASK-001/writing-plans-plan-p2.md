@@ -54,6 +54,12 @@ The documents leave these open or contradict each other. The plan follows the "C
 | P2-D17 | Redemption under impersonation | Allowed, `act_user_id` recorded in the audit row. | Same as other parent actions (TASK-002 R-01). |
 | P2-D18 | Rate limit for register | 10/min per IP (`register_rate_limit`, `REGISTER_PER_IP`), for anonymous and signed-in calls, instead of the default 300/min. Decided 2026-12-23. | It hashes passwords and can reveal registered emails. |
 | P2-D19 | New account's email verification with a coach link | Stays unverified; a verification mail is sent. | The trainer can copy the code, so holding it does not prove mailbox ownership. |
+| P2-D20 | Email change under impersonation | `403 IMPERSONATION_FORBIDDEN` on the request (adds to the spec). | The new address outlives the session and controls password reset. |
+| P2-D21 | Email change by a child login | `403 CHILD_FORBIDDEN` (spec says "any"). | A child's own mailbox would allow a password reset outside the parent's control. |
+| P2-D22 | Email change limits | 3 requests per hour per user; wrong passwords count against the 5/min login limiter. | Each request mails an arbitrary address. |
+| P2-D23 | Side effects of email change | Confirm revokes all refresh families and open reset/verification tokens; a password change or reset cancels a pending email change. | The spec's "all other families" has no current family on a public route. |
+| P2-D24 | Avatar rejection codes | Only `422 UPLOAD_REJECTED` (size, type, scan); foreign or unknown key is `404`. | Spec catalogue. No new codes. |
+| P2-D25 | Declared avatar type | Kept as the key extension and checked against magic bytes at confirm. | No extra table or column. |
 
 ## Pre-checks already done (2026-12-14)
 
@@ -88,7 +94,7 @@ Create:
 | `src/repositories/tenancy.py` | Link-based context queries |
 | `src/repositories/players.py`, `coaches.py`, `share_links.py`, `availability.py` | One repository per aggregate |
 | `src/services/token_issuer.py` | `OneTimeTokenIssuer` extracted from `AuthService` |
-| `src/services/availability.py`, `players.py`, `coaches.py`, `share_links.py`, `registration.py`, `contexts.py`, `email_change.py` | Domain services |
+| `src/services/availability.py`, `players.py`, `coaches.py`, `share_links.py`, `registration.py`, `contexts.py`, `email_change.py`, `avatars.py` | Domain services |
 | `src/integrations/stub_gateways.py` | `NoCommitmentsRsvpGateway`, `UnconfiguredObjectStorage` |
 | `src/api/providers.py` | FastAPI dependency providers for the new services |
 | `src/api/v1/{trainer,public}/{__init__,routes,schemas}.py`, `src/api/v1/me/players.py`, `src/api/v1/me/availability.py` | HTTP layer |
@@ -7231,67 +7237,1359 @@ git commit -m "test(share-links): concurrency coverage for redemption (TASK-001 
 
 # Phase G: Profile extras, hardening, docs
 
-### Task 23: Email change (request and confirm)
+### Task 23: Email change (`POST /me/email-change`, `POST /auth/email-change/confirm`)
 
-**Files:**
-- Modify: `src/core/config.py` (`email_change_ttl_hours: int = 24`), `src/jobs/identity_jobs.py`, `src/jobs/worker.py`, `src/services/profile.py`, `src/api/v1/me/routes.py`, `src/api/v1/me/schemas.py`, `src/api/v1/auth/routes.py` (confirm lives beside `verify-email`)
-- Test: `tests/integration/test_profile_email_change.py`, `tests/e2e/test_email_change.py`, extend `tests/integration/test_jobs.py`
+Revised 2026-12-24 against merged code (`e5ff162`) and `specs/api-designer-spec.md`. Decisions P2-D20..D23.
 
-Contract: `POST /me/email {new_email, current_password}` -> 202 (always, even if the address is taken, to prevent enumeration; the mail goes only if free), `POST /auth/confirm-email-change {token}` -> 200.
+**Already in the code, do not recreate:** `OneTimeTokenPurpose.EMAIL_CHANGE` (allowed by migration `0001`), `JobName.SEND_EMAIL_CHANGE`, `EmailTemplate.EMAIL_CHANGE` (there are no template files), `one_time_tokens.payload`, `OneTimeTokenIssuer.issue(..., payload=)`, `uq_users_email -> EMAIL_TAKEN` in `src/db/errors.py`, `PlayerRepository.is_child_login`, `forbid_impersonation`. No migration.
 
-**Step 1: Tests (exact names)**
-1. `test__email_change__request_with_wrong_password_is_invalid_credentials`.
-2. `test__email_change__request_stores_payload_and_queues_mail_to_the_new_address`: token row has `payload == {"new_email": "<lower>"}`, job `SEND_EMAIL_CHANGE`; the job's recipient is the payload address, not `users.email` (assert through the fake mailer).
-3. `test__email_change__taken_address_returns_the_same_response_and_sends_nothing`.
-4. `test__email_change__confirm_swaps_email_marks_verified_revokes_all_sessions_and_invalidates_cache` (all refresh families of the user revoked: security event, decision from P1 `change_password`).
-5. `test__email_change__confirm_loses_the_race_to_another_account_with_email_taken` (the address was registered after the request: `IntegrityError` becomes `EMAIL_TAKEN`).
-6. `test__email_change__expired_or_used_token_is_token_invalid` and wrong purpose token (a password-reset token) is `TOKEN_INVALID`.
-7. e2e: request -> read token with `reveal_token(..., JobName.SEND_EMAIL_CHANGE)` -> confirm -> old email can no longer log in, new one can.
+**Contract**
 
-**Step 2:** Run. Expected: FAIL.
+| Endpoint | Request | Success | Errors |
+|:---|:---|:---|:---|
+| `POST /me/email-change` (Bearer) | `{new_email, current_password}` | 202 `{"status":"accepted"}` | 401 `INVALID_CREDENTIALS`/`UNAUTHENTICATED`, 403 `PASSWORD_CHANGE_REQUIRED`/`IMPERSONATION_FORBIDDEN`/`CHILD_FORBIDDEN`, 422, 429 |
+| `POST /auth/email-change/confirm` (public) | `{token}` | 204 | 400 `TOKEN_INVALID`, 409 `EMAIL_TAKEN`, 429 |
 
-**Step 3: Implement.** `ProfileService.request_email_change(user_id, new_email, password, ctx)`: verify the password (outside a transaction, as `change_password` does), then in a transaction check `users.get_by_email(new_email)` is free, and only then `issuer.issue(user.id, OneTimeTokenPurpose.EMAIL_CHANGE, ttl, JobName.SEND_EMAIL_CHANGE, payload={"new_email": new_email.lower()})`. `ProfileService.confirm_email_change(token, ctx)`: consume the token (same helper `AuthService.verify_email` uses), set `user.email`, `email_verified_at = now`, revoke all families, `audit.record("user.email_changed", ...)`, invalidate the cache. The `ProfileService` gains the `issuer` and `settings` constructor arguments: update `build_profile_service` and every direct constructor call in tests (`grep -rn build_profile_service tests src`).
+A taken target address is treated exactly like a free one at request time (token issued, mail sent, 202). The conflict appears only at confirm.
 
-Job: `send_email_change(ctx, ott_id)` loads the row, decrypts, and sends to `payload["new_email"]`; add `EmailTemplate.EMAIL_CHANGE` template file next to the others.
+**Lock order (read before coding).** Confirm supersedes the user's open reset and verification tokens while it holds the `users` row lock. The merged `confirm_password_reset` and `verify_email` lock the token row first and the user second, which would deadlock against it. All three flows must lock **user, then token**: `find_open` (no lock), `get_for_update`, `consume`.
 
-**Step 4:** `uv run ruff format . && uv run pytest -q && uv run mypy src tests`. Expected: PASS.
+**Files**
+- Create: `src/services/email_change.py`, `tests/integration/test_email_change_service.py`, `tests/integration/test_email_change_races.py`, `tests/e2e/test_email_change.py`
+- Modify: `src/core/config.py`, `src/core/rate_limit.py`, `src/services/{auth,factory}.py`, `src/api/providers.py`, `src/api/v1/me/{routes,schemas}.py`, `src/api/v1/auth/{routes,schemas}.py`, `src/jobs/{identity_jobs,worker}.py`
+- Test: extend `tests/integration/test_identity_jobs.py`
+
+#### Task 23.1: Request and confirm service
+
+**Step 1: Write the failing tests**
+
+```python
+# tests/integration/test_email_change_service.py
+from datetime import timedelta
+
+from pytest import mark, raises
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.core.config import Settings
+from src.core.errors import DomainError, ErrorCode
+from src.core.ports import JobName
+from src.core.security import PasswordHasher
+from src.models.identity import OneTimeToken, User
+from src.services.factory import ServiceBuilder
+from tests.conftest import STRONG_PASSWORD
+from tests.fakes.clock import FrozenClock
+from tests.fakes.queue import InMemoryJobQueue
+from tests.helpers import (
+    create_player_profile,
+    create_user,
+    make_ctx,
+    read,
+    reveal_token,
+    text_columns_containing,
+)
+
+pytestmark = mark.integration
+
+_OLD = "old@example.com"
+_NEW = "new@example.com"
+
+
+async def test__email_change__request_with_wrong_password_is_invalid_credentials(
+    builder: ServiceBuilder,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    job_queue: InMemoryJobQueue,
+) -> None:
+    user = await create_user(db_session, hasher, email=_OLD)
+
+    with raises(DomainError) as raised:
+        await _request(builder, user, password="wrong-password-000")
+
+    assert raised.value.code is ErrorCode.INVALID_CREDENTIALS
+    assert job_queue.sent == []
+
+
+async def test__email_change__request_stores_payload_and_queues_the_job(
+    builder: ServiceBuilder,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    job_queue: InMemoryJobQueue,
+) -> None:
+    user = await create_user(db_session, hasher, email=_OLD)
+
+    await _request(builder, user)
+
+    async def payloads(session: AsyncSession) -> list[dict[str, str] | None]:
+        return list((await session.execute(select(OneTimeToken.payload))).scalars())
+
+    assert await read(db_session, payloads) == [{"new_email": _NEW}]
+    assert [item.job for item in job_queue.sent] == [JobName.SEND_EMAIL_CHANGE]
+    # The address is nowhere else: not in audit_log, not yet on the user.
+    assert await text_columns_containing(db_session, _NEW) == ["one_time_tokens.payload"]
+
+
+async def test__email_change__taken_address_is_accepted_and_fails_only_at_confirm(
+    builder: ServiceBuilder,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    job_queue: InMemoryJobQueue,
+    settings: Settings,
+) -> None:
+    user = await create_user(db_session, hasher, email=_OLD)
+    await create_user(db_session, hasher, email=_NEW)
+    await _request(builder, user)
+    token = await reveal_token(db_session, settings, job_queue, JobName.SEND_EMAIL_CHANGE)
+
+    with raises(DomainError) as raised:
+        await builder.email_change().confirm(token, make_ctx())
+
+    assert raised.value.code is ErrorCode.EMAIL_TAKEN
+
+
+async def test__email_change__same_address_sends_nothing(
+    builder: ServiceBuilder,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    job_queue: InMemoryJobQueue,
+) -> None:
+    user = await create_user(db_session, hasher, email=_OLD)
+
+    await _request(builder, user, new_email=_OLD.upper())
+
+    assert job_queue.sent == []
+
+
+async def test__email_change__child_login_is_forbidden(
+    builder: ServiceBuilder, db_session: AsyncSession, hasher: PasswordHasher
+) -> None:
+    parent = await create_user(db_session, hasher, email="parent@example.com")
+    child = await create_user(db_session, hasher, email=_OLD)
+    await create_player_profile(db_session, parent, is_dependent=True, login_user=child)
+
+    with raises(DomainError) as raised:
+        await _request(builder, child)
+
+    assert raised.value.code is ErrorCode.CHILD_FORBIDDEN
+
+
+async def test__email_change__fourth_request_in_an_hour_is_rate_limited(
+    builder: ServiceBuilder, db_session: AsyncSession, hasher: PasswordHasher
+) -> None:
+    user = await create_user(db_session, hasher, email=_OLD)
+    for _ in range(3):
+        await _request(builder, user)
+
+    with raises(DomainError) as raised:
+        await _request(builder, user)
+
+    assert raised.value.code is ErrorCode.RATE_LIMITED
+
+
+@mark.parametrize("spoil", ["used", "expired"])
+async def test__email_change__used_or_expired_token_is_token_invalid(
+    spoil: str,
+    builder: ServiceBuilder,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    job_queue: InMemoryJobQueue,
+    settings: Settings,
+    clock: FrozenClock,
+) -> None:
+    user = await create_user(db_session, hasher, email=_OLD)
+    await _request(builder, user)
+    token = await reveal_token(db_session, settings, job_queue, JobName.SEND_EMAIL_CHANGE)
+    if spoil == "used":
+        await builder.email_change().confirm(token, make_ctx())
+    else:
+        clock.advance(timedelta(hours=25))
+
+    with raises(DomainError) as raised:
+        await builder.email_change().confirm(token, make_ctx())
+
+    assert raised.value.code is ErrorCode.TOKEN_INVALID
+
+
+async def test__email_change__password_reset_token_is_token_invalid(
+    builder: ServiceBuilder,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    job_queue: InMemoryJobQueue,
+    settings: Settings,
+) -> None:
+    await create_user(db_session, hasher, email=_OLD)
+    await builder.auth().request_password_reset(_OLD)
+    token = await reveal_token(db_session, settings, job_queue, JobName.SEND_PASSWORD_RESET)
+
+    with raises(DomainError) as raised:
+        await builder.email_change().confirm(token, make_ctx())
+
+    assert raised.value.code is ErrorCode.TOKEN_INVALID
+
+
+async def test__email_change__confirm_kills_reset_links_sent_to_the_old_address(
+    builder: ServiceBuilder,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    job_queue: InMemoryJobQueue,
+    settings: Settings,
+) -> None:
+    user = await create_user(db_session, hasher, email=_OLD)
+    await builder.auth().request_password_reset(_OLD)
+    reset = await reveal_token(db_session, settings, job_queue, JobName.SEND_PASSWORD_RESET)
+    await _request(builder, user)
+    token = await reveal_token(db_session, settings, job_queue, JobName.SEND_EMAIL_CHANGE)
+    await builder.email_change().confirm(token, make_ctx())
+
+    with raises(DomainError) as raised:
+        await builder.auth().confirm_password_reset(reset, "another-strong-passphrase-77")
+
+    assert raised.value.code is ErrorCode.TOKEN_INVALID
+
+
+async def test__email_change__password_change_cancels_the_pending_change(
+    builder: ServiceBuilder,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    job_queue: InMemoryJobQueue,
+    settings: Settings,
+) -> None:
+    user = await create_user(db_session, hasher, email=_OLD)
+    await _request(builder, user)
+    token = await reveal_token(db_session, settings, job_queue, JobName.SEND_EMAIL_CHANGE)
+    await builder.auth().change_password(
+        user_id=user.id,
+        family_id=user.id,  # any id: there are no sessions to keep
+        current_password=STRONG_PASSWORD,
+        new_password="another-strong-passphrase-77",
+    )
+
+    with raises(DomainError) as raised:
+        await builder.email_change().confirm(token, make_ctx())
+
+    assert raised.value.code is ErrorCode.TOKEN_INVALID
+
+
+async def _request(
+    builder: ServiceBuilder,
+    user: User,
+    *,
+    new_email: str = _NEW,
+    password: str = STRONG_PASSWORD,
+) -> None:
+    await builder.email_change().request(
+        user_id=user.id, new_email=new_email, current_password=password, ctx=make_ctx()
+    )
+```
+
+**Step 2:** `uv run pytest tests/integration/test_email_change_service.py -q`. Expected: FAIL, `ServiceBuilder` has no attribute `email_change`.
+
+**Step 3: Implement**
+
+`src/core/config.py`, after `email_verify_ttl_hours`:
+
+```python
+    email_change_ttl_hours: int = 24
+```
+
+`src/core/rate_limit.py`, after `VERIFY_RESEND_PER_USER`:
+
+```python
+EMAIL_CHANGE_PER_USER = RateRule("email_change_user", 3, 3600)  # decision P2-D22
+```
+
+```python
+# src/services/email_change.py
+from datetime import timedelta
+from uuid import UUID
+
+from src.core.context import RequestContext
+from src.core.errors import DomainError, ErrorCode
+from src.core.ports import Clock, JobName
+from src.core.rate_limit import EMAIL_CHANGE_PER_USER, LOGIN_PER_USER, RateLimiter
+from src.core.security import PasswordHasher, hash_token
+from src.db.session import UnitOfWork
+from src.models.enums import OneTimeTokenPurpose, UserStatus
+from src.repositories.one_time_tokens import OneTimeTokenRepository
+from src.repositories.players import PlayerRepository
+from src.repositories.refresh_tokens import RefreshTokenRepository
+from src.repositories.users import UserRepository
+from src.services.audit import AuditService
+from src.services.principal_cache import PrincipalCache, invalidate_after_commit
+from src.services.token_issuer import OneTimeTokenIssuer
+
+# Links mailed to the old address must stop working once the address changes.
+_OLD_ADDRESS_PURPOSES = (OneTimeTokenPurpose.PASSWORD_RESET, OneTimeTokenPurpose.EMAIL_VERIFY)
+
+
+class EmailChangeService:
+    """Owns transactions. Row lock order is always user, then one-time token."""
+
+    def __init__(
+        self,
+        *,
+        uow: UnitOfWork,
+        users: UserRepository,
+        players: PlayerRepository,
+        refresh_tokens: RefreshTokenRepository,
+        one_time_tokens: OneTimeTokenRepository,
+        issuer: OneTimeTokenIssuer,
+        audit: AuditService,
+        hasher: PasswordHasher,
+        limiter: RateLimiter,
+        principal_cache: PrincipalCache,
+        clock: Clock,
+        ttl: timedelta,
+    ) -> None:
+        self._uow = uow
+        self._users = users
+        self._players = players
+        self._refresh_tokens = refresh_tokens
+        self._otts = one_time_tokens
+        self._issuer = issuer
+        self._audit = audit
+        self._hasher = hasher
+        self._limiter = limiter
+        self._cache = principal_cache
+        self._clock = clock
+        self._ttl = ttl
+
+    async def request(
+        self, *, user_id: UUID, new_email: str, current_password: str, ctx: RequestContext
+    ) -> None:
+        """No uniqueness check on purpose: a taken address must look like a free one."""
+        await self._limiter.check(LOGIN_PER_USER, str(user_id))
+        async with self._uow.begin():
+            user = await self._users.get_by_id(user_id)
+            is_child = await self._players.is_child_login(user_id)
+        verified_hash = user.password_hash if user else ""
+        if user is None or not await self._hasher.verify(verified_hash, current_password):
+            await self._limiter.hit(LOGIN_PER_USER, str(user_id))  # only wrong guesses count
+            raise _invalid_credentials()
+        if is_child:
+            raise DomainError(ErrorCode.CHILD_FORBIDDEN, "Child accounts cannot do this.")
+        await self._limiter.hit(EMAIL_CHANGE_PER_USER, str(user_id))  # each call mails a stranger
+        async with self._uow.begin():
+            locked = await self._users.get_for_update(user_id)
+            if locked is None or locked.status is not UserStatus.ACTIVE:
+                raise DomainError(ErrorCode.UNAUTHENTICATED, "Authentication required.")
+            if locked.password_hash != verified_hash:
+                raise _invalid_credentials()
+            if locked.email.casefold() == new_email.casefold():
+                return
+            await self._issuer.issue(
+                user_id,
+                OneTimeTokenPurpose.EMAIL_CHANGE,
+                self._ttl,
+                JobName.SEND_EMAIL_CHANGE,
+                payload={"new_email": new_email},
+            )
+            self._audit.record(
+                "user.email_change_requested",
+                actor_user_id=user_id,
+                target_type="user",
+                target_id=user_id,
+                ctx=ctx,
+            )
+
+    async def confirm(self, token: str, ctx: RequestContext) -> None:
+        token_hash = hash_token(token)
+        async with self._uow.begin():
+            now = self._clock.now()
+            found = await self._otts.find_open(token_hash, OneTimeTokenPurpose.EMAIL_CHANGE, now)
+            user = await self._users.get_for_update(found.user_id) if found else None
+            if user is None or user.status is not UserStatus.ACTIVE:
+                raise _token_invalid()
+            ott = await self._otts.consume(token_hash, OneTimeTokenPurpose.EMAIL_CHANGE, now)
+            if ott is None or ott.payload is None:
+                raise _token_invalid()
+            # uq_users_email decides the race; UnitOfWork turns it into EMAIL_TAKEN.
+            user.email = ott.payload["new_email"]
+            user.is_email_verified = True
+            for purpose in _OLD_ADDRESS_PURPOSES:
+                await self._otts.supersede_open(user.id, purpose, now)
+            await self._refresh_tokens.revoke_user_families(user.id, now)
+            self._audit.record(
+                "user.email_changed",
+                actor_user_id=user.id,
+                target_type="user",
+                target_id=user.id,
+                ctx=ctx,
+            )
+        await invalidate_after_commit(self._cache.invalidate(user.id), user_count=1)
+
+
+def _invalid_credentials() -> DomainError:
+    return DomainError(ErrorCode.INVALID_CREDENTIALS, "Invalid credentials.")
+
+
+def _token_invalid() -> DomainError:
+    return DomainError(ErrorCode.TOKEN_INVALID, "Token is invalid or expired.")
+```
+
+`src/services/factory.py` (import `EmailChangeService`, add after `profile()`):
+
+```python
+    def email_change(self) -> EmailChangeService:
+        deps = self._deps
+        return EmailChangeService(
+            uow=self._uow(),
+            users=UserRepository(self._session),
+            players=PlayerRepository(self._session),
+            refresh_tokens=RefreshTokenRepository(self._session),
+            one_time_tokens=OneTimeTokenRepository(self._session),
+            issuer=self._issuer(),
+            audit=self._audit(),
+            hasher=deps.hasher,
+            limiter=RateLimiter(deps.redis, deps.clock),
+            principal_cache=self._cache(),
+            clock=deps.clock,
+            ttl=timedelta(hours=deps.settings.email_change_ttl_hours),
+        )
+```
+
+`src/services/auth.py`, two additions so a password reset or change cancels a pending email change:
+
+```python
+# in confirm_password_reset, next to revoke_user_families:
+            await self._otts.supersede_open(user.id, OneTimeTokenPurpose.EMAIL_CHANGE, now)
+
+# in change_password, inside the second transaction, next to revoke_user_families:
+            await self._otts.supersede_open(
+                user_id, OneTimeTokenPurpose.EMAIL_CHANGE, self._clock.now()
+            )
+```
+
+**Step 4:** `uv run pytest tests/integration/test_email_change_service.py -q`. Expected: PASS.
 
 **Step 5: Commit**
 
 ```bash
-git add -A
-git commit -m "feat(me): email change with confirmation to the new address (TASK-001 P2)"
+git add src/core src/services tests/integration/test_email_change_service.py
+git commit -m "feat(auth): add email change service (TASK-001 P2)"
+```
+
+#### Task 23.2: Lock order
+
+**Step 1: Write the failing test.** It holds the user row, starts each confirm flow, and proves the flow has not locked the token row while it waits.
+
+```python
+# tests/integration/test_email_change_races.py
+from asyncio import create_task, sleep, wait_for
+
+from pytest import mark
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+
+from src.core.config import Settings
+from src.core.ports import JobName
+from src.core.security import PasswordHasher
+from src.models.identity import OneTimeToken
+from src.repositories.users import UserRepository
+from src.services.factory import ServiceBuilder, ServiceDeps
+from tests.conftest import STRONG_PASSWORD
+from tests.fakes.queue import InMemoryJobQueue
+from tests.helpers import create_user, make_ctx, reveal_token, sent_ott_id
+
+pytestmark = mark.integration
+
+_BLOCKED_SECONDS = 0.3
+_TIMEOUT_SECONDS = 5
+_EMAIL = "player@example.com"
+_JOBS = {
+    "password_reset": JobName.SEND_PASSWORD_RESET,
+    "verify_email": JobName.SEND_VERIFICATION_EMAIL,
+    "email_change": JobName.SEND_EMAIL_CHANGE,
+}
+
+
+@mark.parametrize("flow", sorted(_JOBS))
+async def test__confirm_flows__lock_the_user_before_the_token(
+    flow: str,
+    migrated_engine: AsyncEngine,
+    clean_committed_data: None,
+    hasher: PasswordHasher,
+    service_deps: ServiceDeps,
+    job_queue: InMemoryJobQueue,
+    settings: Settings,
+) -> None:
+    async with (
+        AsyncSession(migrated_engine, expire_on_commit=False) as session,
+        AsyncSession(migrated_engine, expire_on_commit=False) as holder,
+        AsyncSession(migrated_engine, expire_on_commit=False) as probe,
+    ):
+        user = await create_user(session, hasher, email=_EMAIL)
+        builder = ServiceBuilder(session=session, queue=job_queue, deps=service_deps)
+        if flow == "password_reset":
+            await builder.auth().request_password_reset(_EMAIL)
+        elif flow == "verify_email":
+            await builder.auth().resend_verification(user.id)
+        else:
+            await builder.email_change().request(
+                user_id=user.id,
+                new_email="new@example.com",
+                current_password=STRONG_PASSWORD,
+                ctx=make_ctx(),
+            )
+        token = await reveal_token(session, settings, job_queue, _JOBS[flow])
+        ott_id = await sent_ott_id(job_queue, _JOBS[flow])
+        confirms = {
+            "password_reset": lambda: builder.auth().confirm_password_reset(
+                token, "another-strong-passphrase-77"
+            ),
+            "verify_email": lambda: builder.auth().verify_email(token),
+            "email_change": lambda: builder.email_change().confirm(token, make_ctx()),
+        }
+
+        async with holder.begin():
+            assert await UserRepository(holder).get_for_update(user.id) is not None
+            confirm = create_task(confirms[flow]())
+            await sleep(_BLOCKED_SECONDS)
+            assert not confirm.done()
+            async with probe.begin():  # raises LockNotAvailable if the token row is held
+                await probe.execute(
+                    select(OneTimeToken.id)
+                    .where(OneTimeToken.id == ott_id)
+                    .with_for_update(nowait=True)
+                )
+        await wait_for(confirm, _TIMEOUT_SECONDS)
+```
+
+**Step 2:** `uv run pytest tests/integration/test_email_change_races.py -q`. Expected: `email_change` passes, the other two FAIL on the `nowait` lock.
+
+**Step 3: Implement** in `src/services/auth.py`. Add the private method and use it in both flows.
+
+```python
+    async def _consume_locking_owner(self, token: str, purpose: OneTimeTokenPurpose) -> User:
+        """Lock order user -> token, shared with email change. Call inside a transaction."""
+        now = self._clock.now()
+        token_hash = hash_token(token)
+        found = await self._otts.find_open(token_hash, purpose, now)
+        user = await self._users.get_for_update(found.user_id) if found else None
+        if user is None or user.status is not UserStatus.ACTIVE:
+            raise _token_invalid()
+        if await self._otts.consume(token_hash, purpose, now) is None:
+            raise _token_invalid()
+        return user
+```
+
+```python
+    async def confirm_password_reset(self, token: str, new_password: str) -> None:
+        new_hash = await self._prepare_password(
+            token, OneTimeTokenPurpose.PASSWORD_RESET, new_password
+        )
+        async with self._uow.begin():
+            user = await self._consume_locking_owner(token, OneTimeTokenPurpose.PASSWORD_RESET)
+            now = self._clock.now()
+            user.password_hash = new_hash
+            user.must_change_password = False
+            await self._otts.supersede_open(user.id, OneTimeTokenPurpose.EMAIL_CHANGE, now)
+            await self._refresh_tokens.revoke_user_families(user.id, now)
+            self._audit.record(
+                "user.password_reset", actor_user_id=user.id, target_type="user", target_id=user.id
+            )
+        await self._cache.invalidate(user.id)
+
+    async def verify_email(self, token: str) -> None:
+        async with self._uow.begin():
+            user = await self._consume_locking_owner(token, OneTimeTokenPurpose.EMAIL_VERIFY)
+            user.is_email_verified = True
+        await self._cache.invalidate(user.id)
+```
+
+`setup` stays as it is: email change never touches `TRAINER_SETUP` tokens.
+
+**Step 4:** `uv run pytest tests/integration tests/e2e/test_auth_token_routes.py -q`. Expected: PASS.
+
+**Step 5: Commit**
+
+```bash
+git add src/services/auth.py tests/integration/test_email_change_races.py
+git commit -m "fix(auth): lock the user before the one-time token on confirm (TASK-001 P2)"
+```
+
+#### Task 23.3: Mail job
+
+**Step 1: Failing test**, appended to `tests/integration/test_identity_jobs.py` (import `send_email_change`). The file's `_seed` helper creates `player@example.com`; set the payload on the seeded row.
+
+```python
+async def test__send_email_change__mails_the_new_address_not_the_current_one(
+    db_session: AsyncSession,
+    session_factory_for_jobs: SessionFactory,
+    hasher: PasswordHasher,
+    settings: Settings,
+    clock: FrozenClock,
+) -> None:
+    ott_id, _ = await _seed(db_session, hasher, clock, OneTimeTokenPurpose.EMAIL_CHANGE)
+    async with db_session.begin():
+        row = await db_session.get(OneTimeToken, UUID(ott_id))
+        assert row is not None
+        row.payload = {"new_email": "new@example.com"}
+    sender = RecordingEmailSender()
+
+    await send_email_change(
+        _ctx(session_factory_for_jobs, sender, settings, clock), ott_id=ott_id
+    )
+
+    assert [(mail.to, mail.template, mail.link) for mail in sender.sent] == [
+        (
+            "new@example.com",
+            EmailTemplate.EMAIL_CHANGE,
+            f"{settings.frontend_base_url}/confirm-email-change?token=raw-token",
+        )
+    ]
+```
+
+**Step 2:** Run that file. Expected: ImportError.
+
+**Step 3: Implement.** In `src/jobs/identity_jobs.py`:
+
+```python
+async def send_email_change(ctx: Mapping[str, Any], *, ott_id: str) -> None:
+    await _send(
+        ctx,
+        ott_id,
+        OneTimeTokenPurpose.EMAIL_CHANGE,
+        EmailTemplate.EMAIL_CHANGE,
+        "confirm-email-change",
+    )
+```
+
+In `_send`, replace the line `recipient = user.email if user is not None else None` with:
+
+```python
+            if purpose is OneTimeTokenPurpose.EMAIL_CHANGE:
+                recipient = (row.payload or {}).get("new_email")
+            else:
+                recipient = user.email if user is not None else None
+```
+
+In `src/jobs/worker.py`, import `send_email_change` and add it to `WorkerSettings.functions` (`tests/unit/test_worker_settings.py` fails without it).
+
+**Step 4:** `uv run pytest tests/integration/test_identity_jobs.py tests/unit/test_worker_settings.py -q`. Expected: PASS.
+
+**Step 5: Commit**
+
+```bash
+git add src/jobs tests/integration/test_identity_jobs.py
+git commit -m "feat(jobs): send the email change confirmation to the new address (TASK-001 P2)"
+```
+
+#### Task 23.4: Routes
+
+**Step 1: Failing test**
+
+```python
+# tests/e2e/test_email_change.py
+from http import HTTPStatus
+
+from httpx import AsyncClient
+from pytest import mark
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.core.config import Settings
+from src.core.ports import JobName
+from src.core.security import PasswordHasher
+from tests.conftest import STRONG_PASSWORD
+from tests.e2e.conftest import bearer, login
+from tests.fakes.queue import InMemoryJobQueue
+from tests.helpers import create_user, reveal_token
+
+pytestmark = mark.integration
+
+
+async def test__email_change__new_address_logs_in_and_old_sessions_are_revoked(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    job_queue: InMemoryJobQueue,
+    settings: Settings,
+) -> None:
+    await create_user(db_session, hasher, email="old@example.com")
+    session = await login(client, "old@example.com")
+
+    requested = await client.post(
+        "/api/v1/me/email-change",
+        json={"new_email": "new@example.com", "current_password": STRONG_PASSWORD},
+        headers=bearer(session["access_token"]),
+    )
+    token = await reveal_token(db_session, settings, job_queue, JobName.SEND_EMAIL_CHANGE)
+    confirmed = await client.post("/api/v1/auth/email-change/confirm", json={"token": token})
+
+    assert (requested.status_code, requested.json()) == (HTTPStatus.ACCEPTED, {"status": "accepted"})
+    assert confirmed.status_code == HTTPStatus.NO_CONTENT
+    refreshed = await client.post(
+        "/api/v1/auth/refresh", json={"refresh_token": session["refresh_token"]}
+    )
+    assert refreshed.status_code == HTTPStatus.UNAUTHORIZED
+    old = await client.post(
+        "/api/v1/auth/login",
+        json={"identifier": "old@example.com", "password": STRONG_PASSWORD},
+    )
+    assert old.status_code == HTTPStatus.UNAUTHORIZED
+    assert (await login(client, "new@example.com"))["access_token"]
+```
+
+Also add an impersonation case: start impersonation as in `tests/e2e/test_r01_super_admin_forbidden.py`, call `POST /me/email-change` with that token, expect 403 `IMPERSONATION_FORBIDDEN`.
+
+**Step 2:** Run. Expected: FAIL with 404.
+
+**Step 3: Implement**
+
+`src/api/v1/me/schemas.py` (import `EmailStr`):
+
+```python
+class EmailChangeRequest(StrictRequest):
+    new_email: EmailStr
+    current_password: str = Field(min_length=1, max_length=128)
+```
+
+`src/api/v1/auth/schemas.py`:
+
+```python
+class EmailChangeConfirm(StrictRequest):
+    token: str = _TOKEN
+```
+
+`src/api/providers.py`:
+
+```python
+async def get_email_change_service(builder: BuilderDep) -> EmailChangeService:
+    return builder.email_change()
+```
+
+`src/api/v1/me/routes.py` (import `RequestContextDep`, `forbid_impersonation`, `AcceptedResponse`, the provider, the service and schema):
+
+```python
+@router.post(
+    "/email-change",
+    status_code=HTTPStatus.ACCEPTED,
+    response_model=AcceptedResponse,
+    summary="Request an email change",
+    operation_id="me_email_change",
+    dependencies=[Depends(forbid_impersonation)],
+    responses=error_responses(
+        ErrorCode.UNAUTHENTICATED,
+        ErrorCode.INVALID_CREDENTIALS,
+        ErrorCode.PASSWORD_CHANGE_REQUIRED,
+        ErrorCode.IMPERSONATION_FORBIDDEN,
+        ErrorCode.CHILD_FORBIDDEN,
+        ErrorCode.VALIDATION_ERROR,
+        ErrorCode.RATE_LIMITED,
+    ),
+)
+async def request_email_change(
+    body: EmailChangeRequest,
+    principal: Annotated[Principal, Depends(get_gated_principal)],
+    ctx: RequestContextDep,
+    service: Annotated[EmailChangeService, Depends(get_email_change_service)],
+) -> AcceptedResponse:
+    await service.request(
+        user_id=principal.user_id,
+        new_email=str(body.new_email),
+        current_password=body.current_password,
+        ctx=ctx,
+    )
+    return AcceptedResponse()
+```
+
+`src/api/v1/auth/routes.py`, after `verify_email`:
+
+```python
+@router.post(
+    "/email-change/confirm",
+    status_code=HTTPStatus.NO_CONTENT,
+    response_class=Response,
+    summary="Confirm an email change",
+    operation_id="auth_email_change_confirm",
+    dependencies=[Depends(ip_rate_limit)],
+    responses=error_responses(
+        ErrorCode.TOKEN_INVALID, ErrorCode.EMAIL_TAKEN, ErrorCode.RATE_LIMITED
+    ),
+)
+async def confirm_email_change(
+    body: EmailChangeConfirm,
+    ctx: RequestContextDep,
+    service: Annotated[EmailChangeService, Depends(get_email_change_service)],
+) -> Response:
+    await service.confirm(body.token, ctx)
+    return Response(status_code=HTTPStatus.NO_CONTENT)
+```
+
+**Step 4:** `uv run ruff format . && uv run ruff check . && uv run mypy src tests && uv run pytest -q`. Expected: PASS.
+
+**Step 5: Commit**
+
+```bash
+git add src/api tests/e2e/test_email_change.py
+git commit -m "feat(me): email change endpoints (TASK-001 P2)"
 ```
 
 ---
 
 ### Task 24: Avatar upload (`POST /me/avatar/upload-url`, `POST /me/avatar/confirm`) and `avatar_url`
 
-Decision P2-D5: object storage is a port. Production uses `UnconfiguredObjectStorage` (502 `NOT_AVAILABLE`) until the S3/MinIO choice is made; tests use `InMemoryObjectStorage`.
+Revised 2026-12-24. Decisions P2-D5, D24, D25.
 
-**Files:**
+**Already in the code, do not recreate:** `profiles.avatar_key` (migration `0001` and model; **no migration**), `ObjectStorage` port (`presign_upload`, `describe`, `scan`, `delete`, `url_for`), `UnconfiguredObjectStorage`, `InMemoryObjectStorage` (`put`, `infected`, `deleted`), `ErrorCode.UPLOAD_REJECTED` (**no `FILE_*` codes**), erasure clearing `avatar_key`. Where the spec says `ObjectStorage.confirm`, the port's `describe` + `scan` do that job.
+
+**Contract**
+
+| Endpoint | Request | Success | Errors |
+|:---|:---|:---|:---|
+| `POST /me/avatar/upload-url` | `{content_type, size_bytes}` | 200 `{upload_url, object_key, required_headers, expires_at}` | 401, 403 `PASSWORD_CHANGE_REQUIRED`, 422 (bad type, size over 5 242 880), 502 `NOT_AVAILABLE` |
+| `POST /me/avatar/confirm` | `{object_key}` | 200 `ProfileResponse` (not `MeResponse`) | 401, 403, 404 `NOT_FOUND`, 422 `UPLOAD_REJECTED`, 502 |
+
+**Files**
 - Create: `src/services/avatars.py`, `tests/integration/test_avatar_service.py`, `tests/e2e/test_avatar.py`
-- Modify: `src/models/identity.py` (`Profile.avatar_key: Mapped[str | None]`), migration `0002_profile_graph.py` (add `ALTER TABLE profiles ADD COLUMN avatar_key varchar(255)`; downgrade drops it), `src/api/v1/me/schemas.py` (`avatar_url` on the profile response), `src/services/profile.py` (map key to URL via the storage port), `src/api/v1/me/routes.py`
+- Modify: `src/core/ports.py`, `src/repositories/users.py`, `src/services/{profile,factory}.py`, `src/api/providers.py`, `src/api/v1/me/{routes,schemas}.py`
 
-**Step 1: Tests**
-1. `upload_url`: returns `{upload_url, headers, key, expires_at}`, key matches `^avatars/<user_id>/[0-9a-f]{32}\.(jpg|png|webp)$`; content type outside `image/jpeg|png|webp` is 422; `size_bytes` over 5 MB (5 242 880) is 422 (`FILE_TOO_LARGE`); the presign expiry is `clock.now() + 10 minutes`.
-2. `confirm` success: after `object_storage.put(key, b"\x89PNG\r\n\x1a\n" + b"0" * 100)` the profile has `avatar_key == key` and `GET /me` returns `avatar_url == object_storage.url_for(key)`; the previous avatar object is deleted (`object_storage.deleted == [old_key]`).
-3. `confirm` rejects: a key under another user's prefix (`FORBIDDEN`... use `NOT_FOUND` to avoid enumeration), a missing object (`NOT_FOUND`), size above 5 MB (`FILE_TOO_LARGE`, object deleted), wrong magic bytes (`INVALID_FILE_TYPE`, object deleted), infected (`infected.add(key)` -> `INFECTED_FILE`, object deleted).
-4. With the default `UnconfiguredObjectStorage` both endpoints return 502 `NOT_AVAILABLE` (e2e, using an app state override).
+#### Task 24.1: `AvatarService`
 
-Add `FILE_TOO_LARGE` (413), `INVALID_FILE_TYPE` (422), `INFECTED_FILE` (422) to `ErrorCode` and `_STATUS_BY_CODE` if they are not among the 39 codes already (check with `grep -n "FILE_" src/core/errors.py`; the api spec lists them, so most likely present).
+**Step 1: Write the failing tests**
 
-**Step 2:** Run. FAIL.
+```python
+# tests/integration/test_avatar_service.py
+from datetime import timedelta
+from re import fullmatch
+from uuid import UUID
 
-**Step 3: Implement** `AvatarService.upload_url` (validate content type and size from `StrictRequest`, build key with `uuid4().hex`, call `presign_upload(expires_in=timedelta(minutes=10))`) and `confirm(user_id, key)` (prefix check with `key.startswith(f"avatars/{user_id}/")`; `describe` -> `None` is 404; size; magic-number table `{b"\xff\xd8\xff": "jpg", b"\x89PNG\r\n\x1a\n": "png", b"RIFF": "webp"}` plus, for webp, `head[8:12] == b"WEBP"`; `scan`; on any failure delete the uploaded object before raising; on success set `profile.avatar_key`, delete the previous object AFTER the transaction commits). Wire the builder and providers. The user-facing profile response (`GET/PATCH /me`) gets `avatar_url: str | None` populated in `ProfileService.get`.
+from pytest import mark, raises
+from sqlalchemy.ext.asyncio import AsyncSession
 
-**Step 4:** Run `uv run ruff format . && uv run pytest tests/integration/test_avatar_service.py tests/e2e/test_avatar.py tests/integration/test_migrations.py -q && uv run mypy src tests`. Expected: PASS.
+from src.core.errors import DomainError, ErrorCode
+from src.core.security import PasswordHasher
+from src.models.identity import User
+from src.services.factory import ServiceBuilder
+from tests.fakes.clock import FrozenClock
+from tests.fakes.storage import InMemoryObjectStorage
+from tests.helpers import create_user
+
+pytestmark = mark.integration
+
+_PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 100
+_JPEG = b"\xff\xd8\xff" + b"0" * 100
+_WEBP = b"RIFF\x00\x00\x00\x00WEBP" + b"0" * 100
+_MAX_BYTES = 5 * 1024 * 1024
+
+
+@mark.parametrize(
+    ("content_type", "extension"),
+    [("image/png", "png"), ("image/jpeg", "jpg"), ("image/webp", "webp")],
+)
+async def test__avatar__upload_url_issues_a_key_under_the_caller(
+    content_type: str,
+    extension: str,
+    builder: ServiceBuilder,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    clock: FrozenClock,
+) -> None:
+    user = await create_user(db_session, hasher)
+
+    upload = await builder.avatars().upload_url(user.id, content_type, 100)
+
+    assert fullmatch(rf"avatars/{user.id}/[0-9a-f]{{32}}\.{extension}", upload.object_key)
+    assert upload.presigned.expires_at == clock.now() + timedelta(minutes=10)
+
+
+@mark.parametrize(
+    ("content_type", "data"),
+    [("image/png", _PNG), ("image/jpeg", _JPEG), ("image/webp", _WEBP)],
+)
+async def test__avatar__confirm_saves_the_key(
+    content_type: str,
+    data: bytes,
+    builder: ServiceBuilder,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    object_storage: InMemoryObjectStorage,
+) -> None:
+    user = await create_user(db_session, hasher)
+    key = await _uploaded(builder, object_storage, user, data, content_type=content_type)
+
+    profile = await builder.avatars().confirm(user.id, key)
+
+    assert profile.avatar_key == key
+
+
+async def test__avatar__replacing_deletes_the_previous_object(
+    builder: ServiceBuilder,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    object_storage: InMemoryObjectStorage,
+) -> None:
+    user = await create_user(db_session, hasher)
+    first = await _uploaded(builder, object_storage, user, _PNG)
+    await builder.avatars().confirm(user.id, first)
+    second = await _uploaded(builder, object_storage, user, _PNG)
+
+    await builder.avatars().confirm(user.id, second)
+    await builder.avatars().confirm(user.id, second)  # a retry must not delete the live object
+
+    assert object_storage.deleted == [first]
+    assert second in object_storage.objects
+
+
+@mark.parametrize(
+    "data",
+    [_JPEG, b"not an image", b"RIFF\x00\x00\x00\x00WAVE", _PNG + b"0" * _MAX_BYTES],
+    ids=["type_mismatch", "text", "riff_not_webp", "too_large"],
+)
+async def test__avatar__rejected_object_is_deleted(
+    data: bytes,
+    builder: ServiceBuilder,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    object_storage: InMemoryObjectStorage,
+) -> None:
+    user = await create_user(db_session, hasher)
+    key = await _uploaded(builder, object_storage, user, data)
+
+    with raises(DomainError) as raised:
+        await builder.avatars().confirm(user.id, key)
+
+    assert raised.value.code is ErrorCode.UPLOAD_REJECTED
+    assert object_storage.deleted == [key]
+
+
+async def test__avatar__infected_object_is_rejected(
+    builder: ServiceBuilder,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    object_storage: InMemoryObjectStorage,
+) -> None:
+    user = await create_user(db_session, hasher)
+    key = await _uploaded(builder, object_storage, user, _PNG)
+    object_storage.infected.add(key)
+
+    with raises(DomainError) as raised:
+        await builder.avatars().confirm(user.id, key)
+
+    assert raised.value.code is ErrorCode.UPLOAD_REJECTED
+
+
+@mark.parametrize(
+    "template",
+    [
+        "avatars/{other}/0123456789abcdef0123456789abcdef.png",
+        "avatars/{own}/../{other}/0123456789abcdef0123456789abcdef.png",
+        "avatars/{own}/0123456789abcdef0123456789abcdef.png",  # never uploaded
+    ],
+)
+async def test__avatar__foreign_malformed_or_missing_key_is_not_found(
+    template: str,
+    builder: ServiceBuilder,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    object_storage: InMemoryObjectStorage,
+) -> None:
+    user = await create_user(db_session, hasher)
+    other = await create_user(db_session, hasher, email="other@example.com")
+    object_storage.put(template.format(own=other.id, other=other.id), _PNG)
+
+    with raises(DomainError) as raised:
+        await builder.avatars().confirm(user.id, template.format(own=user.id, other=other.id))
+
+    assert raised.value.code is ErrorCode.NOT_FOUND
+    assert object_storage.deleted == []
+
+
+async def _uploaded(
+    builder: ServiceBuilder,
+    storage: InMemoryObjectStorage,
+    user: User,
+    data: bytes,
+    *,
+    content_type: str = "image/png",
+) -> str:
+    user_id: UUID = user.id
+    upload = await builder.avatars().upload_url(user_id, content_type, 100)
+    storage.put(upload.object_key, data)
+    return upload.object_key
+```
+
+**Step 2:** Run. Expected: FAIL, no attribute `avatars`.
+
+**Step 3: Implement**
+
+`src/core/ports.py`, above `ObjectStorage`; also extend its docstring:
+
+```python
+class ObjectStorageError(Exception):
+    """Raised by an ObjectStorage adapter when the store call failed and a retry may succeed."""
+```
+
+```python
+class ObjectStorage(Protocol):
+    """File bytes never pass through this API (api spec, content type).
+
+    Adapter requirement: a presigned upload must not be able to overwrite an existing object
+    (for example a signed `If-None-Match: *` header), or content could change after validation.
+    """
+```
+
+`src/repositories/users.py`, after `get_profile`:
+
+```python
+    async def get_profile_for_update(self, user_id: UUID) -> Profile | None:
+        """Re-reads even if the row is already in the identity map."""
+        return await self._session.get(Profile, user_id, populate_existing=True, with_for_update=True)
+```
+
+```python
+# src/services/avatars.py
+from dataclasses import dataclass
+from datetime import timedelta
+from re import compile as compile_pattern
+from uuid import UUID, uuid4
+
+from structlog import get_logger
+
+from src.core.errors import DomainError, ErrorCode
+from src.core.ports import ObjectStorage, ObjectStorageError, PresignedUpload, StoredObject
+from src.db.session import UnitOfWork
+from src.models.enums import UserStatus
+from src.models.identity import Profile
+from src.repositories.users import UserRepository
+
+MAX_AVATAR_BYTES = 5 * 1024 * 1024
+_UPLOAD_TTL = timedelta(minutes=10)
+_EXTENSIONS = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
+_OBJECT_NAME = compile_pattern(r"[0-9a-f]{32}\.(jpg|png|webp)")
+_logger = get_logger(__name__)
+
+
+@dataclass(frozen=True)
+class AvatarUpload:
+    object_key: str
+    presigned: PresignedUpload
+
+
+class AvatarService:
+    def __init__(self, *, uow: UnitOfWork, users: UserRepository, storage: ObjectStorage) -> None:
+        self._uow = uow
+        self._users = users
+        self._storage = storage
+
+    async def upload_url(self, user_id: UUID, content_type: str, size_bytes: int) -> AvatarUpload:
+        object_key = f"{_prefix(user_id)}{uuid4().hex}.{_EXTENSIONS[content_type]}"
+        presigned = await self._storage.presign_upload(
+            key=object_key,
+            content_type=content_type,
+            size_bytes=size_bytes,
+            expires_in=_UPLOAD_TTL,
+        )
+        return AvatarUpload(object_key, presigned)
+
+    async def confirm(self, user_id: UUID, object_key: str) -> Profile:
+        """Storage I/O happens outside transactions, so no row lock waits on the network."""
+        extension = _extension_of(user_id, object_key)
+        async with self._uow.begin():
+            current = await self._users.get_profile(user_id)
+        if current is None:
+            raise _not_found()
+        if current.avatar_key == object_key:
+            return current  # retry of a confirmed upload
+        stored = await self._storage.describe(object_key)
+        if stored is None:
+            raise _not_found()
+        if not _is_acceptable(stored, extension) or not await self._storage.scan(object_key):
+            await self._discard(object_key)
+            raise DomainError(ErrorCode.UPLOAD_REJECTED, "The uploaded file was rejected.")
+        async with self._uow.begin():
+            user = await self._users.get_for_update(user_id)  # erasure takes the same lock
+            if user is None or user.status is not UserStatus.ACTIVE:
+                raise DomainError(ErrorCode.UNAUTHENTICATED, "Account is not active.")
+            profile = await self._users.get_profile_for_update(user_id)
+            if profile is None:
+                raise _not_found()
+            previous_key = profile.avatar_key
+            profile.avatar_key = object_key
+        if previous_key is not None and previous_key != object_key:
+            await self._discard(previous_key)
+        return profile
+
+    async def _discard(self, object_key: str) -> None:
+        """Best effort: a leftover object must not turn a finished request into a 500."""
+        try:
+            await self._storage.delete(object_key)
+        except ObjectStorageError:
+            _logger.warning("avatar.delete_failed", object_key=object_key)
+
+
+def _prefix(user_id: UUID) -> str:
+    return f"avatars/{user_id}/"
+
+
+def _extension_of(user_id: UUID, object_key: str) -> str:
+    """Only keys of the shape issued to this user; anything else is reported as missing."""
+    prefix = _prefix(user_id)
+    found = _OBJECT_NAME.fullmatch(object_key.removeprefix(prefix))
+    if not object_key.startswith(prefix) or found is None:
+        raise _not_found()
+    return found.group(1)
+
+
+def _is_acceptable(stored: StoredObject, extension: str) -> bool:
+    """Size cap and magic bytes against the type declared at upload time (kept in the key)."""
+    if stored.size_bytes > MAX_AVATAR_BYTES:
+        return False
+    head = stored.head
+    if extension == "jpg":
+        return head.startswith(b"\xff\xd8\xff")
+    if extension == "png":
+        return head.startswith(b"\x89PNG\r\n\x1a\n")
+    return head.startswith(b"RIFF") and head[8:12] == b"WEBP"
+
+
+def _not_found() -> DomainError:
+    return DomainError(ErrorCode.NOT_FOUND, "Not found.")
+```
+
+`src/services/factory.py`:
+
+```python
+    def avatars(self) -> AvatarService:
+        return AvatarService(
+            uow=self._uow(),
+            users=UserRepository(self._session),
+            storage=self._deps.storage,
+        )
+```
+
+**Step 4:** `uv run pytest tests/integration/test_avatar_service.py -q && uv run mypy src tests`. Expected: PASS.
 
 **Step 5: Commit**
 
 ```bash
-git add -A
-git commit -m "feat(me): avatar upload through a presigned-URL port (TASK-001 P2)"
+git add src/core/ports.py src/repositories/users.py src/services tests/integration/test_avatar_service.py
+git commit -m "feat(me): add avatar upload service (TASK-001 P2)"
+```
+
+#### Task 24.2: Routes and `avatar_url`
+
+**Step 1: Failing tests**
+
+```python
+# tests/e2e/test_avatar.py
+from http import HTTPStatus
+
+from httpx import AsyncClient
+from pytest import mark
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.api.state import AppState
+from src.core.security import PasswordHasher
+from src.integrations.stub_gateways import UnconfiguredObjectStorage
+from tests.e2e.conftest import bearer, login
+from tests.fakes.storage import InMemoryObjectStorage
+from tests.helpers import create_user
+
+pytestmark = mark.integration
+
+_PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 100
+_UPLOAD_URL = "/api/v1/me/avatar/upload-url"
+_CONFIRM = "/api/v1/me/avatar/confirm"
+_UPLOAD_BODY = {"content_type": "image/png", "size_bytes": 108}
+
+
+async def test__avatar__upload_then_confirm_exposes_the_url_on_me(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    object_storage: InMemoryObjectStorage,
+) -> None:
+    await create_user(db_session, hasher, email="player@example.com")
+    headers = bearer((await login(client, "player@example.com"))["access_token"])
+
+    upload = (await client.post(_UPLOAD_URL, json=_UPLOAD_BODY, headers=headers)).json()
+    object_storage.put(upload["object_key"], _PNG)
+    confirmed = await client.post(
+        _CONFIRM, json={"object_key": upload["object_key"]}, headers=headers
+    )
+    me = await client.get("/api/v1/me", headers=headers)
+
+    expected_url = object_storage.url_for(upload["object_key"])
+    assert set(upload) == {"upload_url", "object_key", "required_headers", "expires_at"}
+    assert confirmed.status_code == HTTPStatus.OK
+    assert confirmed.json() == me.json()["profile"]
+    assert confirmed.json()["avatar_url"] == expected_url
+
+
+@mark.parametrize(
+    "body",
+    [
+        {"content_type": "image/gif", "size_bytes": 10},
+        {"content_type": "image/png", "size_bytes": 0},
+        {"content_type": "image/png", "size_bytes": 5 * 1024 * 1024 + 1},
+    ],
+)
+async def test__avatar__invalid_upload_request_is_422(
+    body: dict[str, str | int],
+    client: AsyncClient,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+) -> None:
+    await create_user(db_session, hasher, email="player@example.com")
+    headers = bearer((await login(client, "player@example.com"))["access_token"])
+
+    response = await client.post(_UPLOAD_URL, json=body, headers=headers)
+
+    assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+
+
+async def test__avatar__without_object_storage_is_not_available(
+    client: AsyncClient,
+    app_state: AppState,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+) -> None:
+    user = await create_user(db_session, hasher, email="player@example.com")
+    headers = bearer((await login(client, "player@example.com"))["access_token"])
+    app_state.object_storage = UnconfiguredObjectStorage()
+    key = f"avatars/{user.id}/0123456789abcdef0123456789abcdef.png"
+
+    upload = await client.post(_UPLOAD_URL, json=_UPLOAD_BODY, headers=headers)
+    confirm = await client.post(_CONFIRM, json={"object_key": key}, headers=headers)
+
+    assert upload.status_code == HTTPStatus.BAD_GATEWAY
+    assert confirm.status_code == HTTPStatus.BAD_GATEWAY
+    assert (await client.get("/api/v1/me", headers=headers)).status_code == HTTPStatus.OK
+```
+
+**Step 2:** Run. Expected: FAIL with 404.
+
+**Step 3: Implement**
+
+`src/services/profile.py`: take the storage port and expose the URL mapping.
+
+```python
+    def __init__(self, *, uow: UnitOfWork, users: UserRepository, storage: ObjectStorage) -> None:
+        self._uow = uow
+        self._users = users
+        self._storage = storage
+
+    def avatar_url(self, profile: Profile) -> str | None:
+        return self._storage.url_for(profile.avatar_key) if profile.avatar_key else None
+```
+
+`ServiceBuilder.profile()` passes `storage=self._deps.storage` (it is the only constructor call).
+
+`src/api/v1/me/schemas.py` (import `datetime`, `StrEnum`; remove the "P1 always null" comment so the field reads `avatar_url: str | None`):
+
+```python
+class AvatarContentType(StrEnum):
+    JPEG = "image/jpeg"
+    PNG = "image/png"
+    WEBP = "image/webp"
+
+
+class UploadUrlRequest(StrictRequest):
+    content_type: AvatarContentType
+    size_bytes: int = Field(gt=0, le=MAX_AVATAR_BYTES)  # from src.services.avatars
+
+
+class UploadUrlResponse(BaseModel):
+    upload_url: str
+    object_key: str
+    required_headers: dict[str, str]
+    expires_at: datetime
+
+
+class ConfirmUploadRequest(StrictRequest):
+    object_key: str = Field(min_length=1, max_length=255)
+```
+
+`src/api/providers.py`:
+
+```python
+async def get_avatar_service(builder: BuilderDep) -> AvatarService:
+    return builder.avatars()
+```
+
+`src/api/v1/me/routes.py`: replace `_to_me` with the two mappers below, pass `service.avatar_url(profile)` from `get_me` and `update_me`, and add the routes.
+
+```python
+def _to_me(
+    user: User, profile: Profile, principal: Principal, avatar_url: str | None
+) -> MeResponse:
+    return MeResponse(
+        user=to_user_brief(user),
+        profile=_to_profile(profile, avatar_url),
+        trainer_id=principal.trainer_id,
+        impersonated_by=principal.act,
+    )
+
+
+def _to_profile(profile: Profile, avatar_url: str | None) -> ProfileResponse:
+    return ProfileResponse(
+        first_name=profile.first_name,
+        last_name=profile.last_name,
+        phone=profile.phone,
+        school=profile.school,
+        timezone=profile.timezone,
+        avatar_url=avatar_url,
+    )
+```
+
+```python
+@router.post(
+    "/avatar/upload-url",
+    response_model=UploadUrlResponse,
+    summary="Get a presigned avatar upload URL",
+    operation_id="me_avatar_upload_url",
+    responses=error_responses(
+        ErrorCode.UNAUTHENTICATED,
+        ErrorCode.PASSWORD_CHANGE_REQUIRED,
+        ErrorCode.VALIDATION_ERROR,
+        ErrorCode.NOT_AVAILABLE,
+    ),
+)
+async def avatar_upload_url(
+    body: UploadUrlRequest,
+    principal: Annotated[Principal, Depends(get_gated_principal)],
+    service: Annotated[AvatarService, Depends(get_avatar_service)],
+) -> UploadUrlResponse:
+    upload = await service.upload_url(principal.user_id, body.content_type, body.size_bytes)
+    return UploadUrlResponse(
+        upload_url=upload.presigned.url,
+        object_key=upload.object_key,
+        required_headers=dict(upload.presigned.headers),
+        expires_at=upload.presigned.expires_at,
+    )
+
+
+@router.post(
+    "/avatar/confirm",
+    response_model=ProfileResponse,
+    summary="Validate and save an uploaded avatar",
+    operation_id="me_avatar_confirm",
+    responses=error_responses(
+        ErrorCode.UNAUTHENTICATED,
+        ErrorCode.PASSWORD_CHANGE_REQUIRED,
+        ErrorCode.NOT_FOUND,
+        ErrorCode.UPLOAD_REJECTED,
+        ErrorCode.NOT_AVAILABLE,
+    ),
+)
+async def avatar_confirm(
+    body: ConfirmUploadRequest,
+    principal: Annotated[Principal, Depends(get_gated_principal)],
+    service: Annotated[AvatarService, Depends(get_avatar_service)],
+    profiles: _ProfileServiceDep,
+) -> ProfileResponse:
+    profile = await service.confirm(principal.user_id, body.object_key)
+    return _to_profile(profile, profiles.avatar_url(profile))
+```
+
+**Step 4:** `uv run ruff format . && uv run ruff check . && uv run mypy src tests && uv run pytest -q`. Expected: PASS.
+
+**Step 5: Commit**
+
+```bash
+git add src tests/e2e/test_avatar.py
+git commit -m "feat(me): avatar upload endpoints and avatar_url (TASK-001 P2)"
 ```
 
 ---
@@ -7325,7 +8623,7 @@ git commit -m "test(security): tenant isolation, permission matrix and route-gua
 ### Task 26: Spec and documentation updates, final verification
 
 **Files:**
-- Modify: `specs/architect-architecture.md` (P2 data model, tenancy rules, switch-context sequence, ports), `specs/api-designer-spec.md` (corrections: `birth_date`/`gender` nullable, `Idempotency-Key` deferred, `UserBrief.email` is a plain string, `POST /auth/register` dual response and optional-field request model (P2-D13..D19), `share_link.redeemed` audit, `WRONG_LINK_KIND`, `CHILD_CANNOT_REDEEM`, `ACCOUNT_EXISTS`), `specs/MANIFEST.md` (key decisions P2-D1..D12), `README.md` (run notes: `APP_PUBLIC_BASE_URL`, object storage not configured)
+- Modify: `specs/architect-architecture.md` (P2 data model, tenancy rules, switch-context sequence, ports), `specs/api-designer-spec.md` (corrections: `birth_date`/`gender` nullable, `Idempotency-Key` deferred, `UserBrief.email` is a plain string, `POST /auth/register` dual response and optional-field request model (P2-D13..D19), `share_link.redeemed` audit, `WRONG_LINK_KIND`, `CHILD_CANNOT_REDEEM`, `ACCOUNT_EXISTS`, email-change `403` codes and 3/hour limit (P2-D20..D23), `502 NOT_AVAILABLE` on both avatar routes, `ObjectStorage.confirm` wording replaced by `describe` + `scan`), `specs/MANIFEST.md` (key decisions P2-D1..D25), `README.md` (run notes: `APP_PUBLIC_BASE_URL`, object storage not configured)
 - Do NOT create new unprefixed `.md` files (AGENTS.md naming rule). Do not duplicate content: reference the plan's decision table by ID.
 
 **Step 1:** `grep -n "P2-D" specs/*.md` must be empty before and non-empty after, so the diff is reviewable.
@@ -7359,6 +8657,9 @@ git commit -m "docs(specs): record P2 tenancy, profile graph and API corrections
 | `ACCOUNT_EXISTS` reveals that an email is registered to anyone holding a valid static code | Spec behaviour; bounded only by the per-IP limit (open item 6) |
 | Constraint name drift breaks error translation | `tests/unit/test_db_errors.py` plus the constraint tests in Task 3 use the real names; a rename fails both |
 | `EmailStr` rejects the synthetic child address in responses | `UserBrief.email` becomes `str` (Task 16); the e2e test covers `/me` for a child |
+| Presigned PUT stays valid after confirm and could overwrite the validated object | Adapter requirement recorded on the port (Task 24.1); verify when the real adapter is written |
+| Unconfirmed uploads and erased users leave orphan objects | Bucket lifecycle rule and the follow-up purge job (OI-03.1) |
+| Rare deadlock: a new reset/verify request while an email change confirms | Postgres aborts one request; the client retries |
 | Object storage choice unmade | Port plus stub (D5); avatar endpoints return 502 until configured |
 | Principal cache stale after link/coach changes | Every mutating service invalidates the affected user (grep `invalidate(` in Tasks 13, 15, 20, 21) |
 | Raising inside `uow.begin()` rolls back audit/event rows | Services return the `DomainError` out of the block and raise after commit where the side effect must persist (Task 7) |
@@ -7372,3 +8673,5 @@ git commit -m "docs(specs): record P2 tenancy, profile graph and API corrections
 5. P2-D10: `trainer_profiles` carries only `business_name`, `slug`, `logo_key`: confirm that no further trainer profile fields are needed in the UI.
 6. P2-D18: resolved 2026-12-23, stricter class of 10/min per IP.
 7. P2-D14: accepted 2026-12-23, single optional-field request model.
+8. P2-D20 and D21: confirm the two extra `403` restrictions on email change.
+9. Email change sends no notice to the old address (not in any requirement): decide whether to add one before production.

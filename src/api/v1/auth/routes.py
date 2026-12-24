@@ -15,10 +15,15 @@ from src.api.deps import (
     register_rate_limit,
     require_role,
 )
-from src.api.providers import get_impersonation_service, get_registration_service
+from src.api.providers import (
+    get_email_change_service,
+    get_impersonation_service,
+    get_registration_service,
+)
 from src.api.v1.auth.schemas import (
     AcceptedResponse,
     AuthResponse,
+    EmailChangeConfirm,
     LoginRequest,
     LogoutRequest,
     PasswordResetConfirm,
@@ -40,6 +45,7 @@ from src.api.v1.common.responses import error_responses
 from src.core.errors import DomainError, ErrorCode
 from src.models.enums import Role
 from src.services.auth import AuthService
+from src.services.email_change import EmailChangeService
 from src.services.impersonation import ImpersonationService
 from src.services.registration import RegistrationService
 
@@ -227,6 +233,26 @@ async def password_reset_confirm(body: PasswordResetConfirm, service: _AuthServi
 )
 async def verify_email(body: VerifyEmailRequest, service: _AuthServiceDep) -> Response:
     await service.verify_email(body.token)
+    return Response(status_code=HTTPStatus.NO_CONTENT)
+
+
+@router.post(
+    "/email-change/confirm",
+    status_code=HTTPStatus.NO_CONTENT,
+    response_class=Response,
+    summary="Confirm an email change",
+    operation_id="auth_email_change_confirm",
+    dependencies=[Depends(ip_rate_limit)],
+    responses=error_responses(
+        ErrorCode.TOKEN_INVALID, ErrorCode.EMAIL_TAKEN, ErrorCode.RATE_LIMITED
+    ),
+)
+async def confirm_email_change(
+    body: EmailChangeConfirm,
+    ctx: RequestContextDep,
+    service: Annotated[EmailChangeService, Depends(get_email_change_service)],
+) -> Response:
+    await service.confirm(body.token, ctx)
     return Response(status_code=HTTPStatus.NO_CONTENT)
 
 

@@ -6,19 +6,22 @@ from fastapi import APIRouter, Depends, Response
 
 from src.api.deps import (
     Principal,
+    RequestContextDep,
+    forbid_impersonation,
     get_auth_service,
     get_gated_principal,
     get_principal,
     get_profile_service,
     require_role,
 )
-from src.api.providers import get_context_service
-from src.api.v1.auth.schemas import to_user_brief
+from src.api.providers import get_context_service, get_email_change_service
+from src.api.v1.auth.schemas import AcceptedResponse, to_user_brief
 from src.api.v1.common.responses import error_responses
 from src.api.v1.me.schemas import (
     ChangePasswordRequest,
     ContextItem,
     ContextsResponse,
+    EmailChangeRequest,
     MeResponse,
     ProfileResponse,
     UpdateMe,
@@ -28,6 +31,7 @@ from src.models.enums import Role
 from src.models.identity import Profile, User
 from src.services.auth import AuthService
 from src.services.contexts import ContextService
+from src.services.email_change import EmailChangeService
 from src.services.profile import ProfileService
 
 router = APIRouter(prefix="/me", tags=["me"])
@@ -106,6 +110,38 @@ async def change_password(
         new_password=body.new_password,
     )
     return Response(status_code=HTTPStatus.NO_CONTENT)
+
+
+@router.post(
+    "/email-change",
+    status_code=HTTPStatus.ACCEPTED,
+    response_model=AcceptedResponse,
+    summary="Request an email change",
+    operation_id="me_email_change",
+    dependencies=[Depends(forbid_impersonation)],
+    responses=error_responses(
+        ErrorCode.UNAUTHENTICATED,
+        ErrorCode.INVALID_CREDENTIALS,
+        ErrorCode.PASSWORD_CHANGE_REQUIRED,
+        ErrorCode.IMPERSONATION_FORBIDDEN,
+        ErrorCode.CHILD_FORBIDDEN,
+        ErrorCode.VALIDATION_ERROR,
+        ErrorCode.RATE_LIMITED,
+    ),
+)
+async def request_email_change(
+    body: EmailChangeRequest,
+    principal: Annotated[Principal, Depends(get_gated_principal)],
+    ctx: RequestContextDep,
+    service: Annotated[EmailChangeService, Depends(get_email_change_service)],
+) -> AcceptedResponse:
+    await service.request(
+        user_id=principal.user_id,
+        new_email=str(body.new_email),
+        current_password=body.current_password,
+        ctx=ctx,
+    )
+    return AcceptedResponse()
 
 
 def _to_me(user: User, profile: Profile, principal: Principal) -> MeResponse:

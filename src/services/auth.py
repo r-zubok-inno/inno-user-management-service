@@ -153,9 +153,13 @@ class AuthService:
         """Always succeeds from the caller's view. Decision A10: unknown emails skip two INSERTs."""
         await self._limiter.hit(PASSWORD_RESET_PER_EMAIL, email)
         async with self._uow.begin():
-            user = await self._users.find_by_email(email)
+            found = await self._users.find_by_email(email)
+            # Lock order user -> token: the insert below also needs a lock on the user row.
+            user = await self._users.get_for_update(found.id) if found else None
             if user is None or user.status is not UserStatus.ACTIVE:
                 return
+            if user.email.casefold() != email.casefold():
+                return  # the address changed while we waited for the lock
             await self._issuer.issue(
                 user.id,
                 OneTimeTokenPurpose.PASSWORD_RESET,
@@ -168,15 +172,11 @@ class AuthService:
             token, OneTimeTokenPurpose.PASSWORD_RESET, new_password
         )
         async with self._uow.begin():
+            user = await self._consume_locking_owner(token, OneTimeTokenPurpose.PASSWORD_RESET)
             now = self._clock.now()
-            ott = await self._otts.consume(
-                hash_token(token), OneTimeTokenPurpose.PASSWORD_RESET, now
-            )
-            user = await self._users.get_for_update(ott.user_id) if ott else None
-            if user is None or user.status is not UserStatus.ACTIVE:
-                raise _token_invalid()  # raising rolls the consume back
             user.password_hash = new_hash
             user.must_change_password = False
+            await self._otts.supersede_open(user.id, OneTimeTokenPurpose.EMAIL_CHANGE, now)
             await self._refresh_tokens.revoke_user_families(user.id, now)
             self._audit.record(
                 "user.password_reset", actor_user_id=user.id, target_type="user", target_id=user.id
@@ -185,18 +185,14 @@ class AuthService:
 
     async def verify_email(self, token: str) -> None:
         async with self._uow.begin():
-            now = self._clock.now()
-            ott = await self._otts.consume(hash_token(token), OneTimeTokenPurpose.EMAIL_VERIFY, now)
-            user = await self._users.get_for_update(ott.user_id) if ott else None
-            if user is None or user.status is not UserStatus.ACTIVE:
-                raise _token_invalid()
+            user = await self._consume_locking_owner(token, OneTimeTokenPurpose.EMAIL_VERIFY)
             user.is_email_verified = True
         await self._cache.invalidate(user.id)
 
     async def resend_verification(self, user_id: UUID) -> None:
         await self._limiter.hit(VERIFY_RESEND_PER_USER, str(user_id))
         async with self._uow.begin():
-            user = await self._users.get_by_id(user_id)
+            user = await self._users.get_for_update(user_id)  # lock order user -> token
             if user is None or user.is_email_verified or is_synthetic_email(user.email):
                 return  # nothing to verify or no mailbox: still 202, nothing sent
             await self._issuer.issue(
@@ -256,6 +252,9 @@ class AuthService:
             locked.must_change_password = False
             await self._refresh_tokens.revoke_user_families(
                 user_id, self._clock.now(), except_family_id=family_id
+            )
+            await self._otts.supersede_open(
+                user_id, OneTimeTokenPurpose.EMAIL_CHANGE, self._clock.now()
             )
             self._audit.record(
                 "user.password_changed",
@@ -344,6 +343,18 @@ class AuthService:
             now=self._clock.now(),
         )
         return session is not None
+
+    async def _consume_locking_owner(self, token: str, purpose: OneTimeTokenPurpose) -> User:
+        """Lock order user -> token, shared with email change. Call inside a transaction."""
+        now = self._clock.now()
+        token_hash = hash_token(token)
+        found = await self._otts.find_open(token_hash, purpose, now)
+        user = await self._users.get_for_update(found.user_id) if found else None
+        if user is None or user.status is not UserStatus.ACTIVE:
+            raise _token_invalid()
+        if await self._otts.consume(token_hash, purpose, now) is None:
+            raise _token_invalid()
+        return user
 
     async def _prepare_password(
         self, token: str, purpose: OneTimeTokenPurpose, new_password: str
