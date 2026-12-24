@@ -15,6 +15,7 @@ from src.services.auth import AuthService
 from src.services.factory import ServiceBuilder, ServiceDeps
 from tests.conftest import STRONG_PASSWORD
 from tests.fakes.clock import FrozenClock
+from tests.fakes.purchases import FakePurchaseGateway
 from tests.fakes.queue import InMemoryJobQueue
 from tests.fakes.rsvp import FakeRsvpGateway
 from tests.fakes.storage import InMemoryObjectStorage
@@ -52,6 +53,7 @@ def _service(
         redis=redis,
         storage=InMemoryObjectStorage(clock),
         rsvp=FakeRsvpGateway(),
+        purchases=FakePurchaseGateway(),
     )
     return ServiceBuilder(session=session, queue=queue, deps=deps).auth()
 

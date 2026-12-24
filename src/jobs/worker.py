@@ -11,6 +11,7 @@ from src.db.session import create_engine, create_session_factory
 from src.integrations.console_email import ConsoleEmailSender
 from src.jobs.identity_jobs import (
     expire_impersonation_sessions,
+    notify_parent_approval_request,
     purge_erasure_ledger,
     send_email_change,
     send_password_reset,
@@ -47,6 +48,7 @@ class WorkerSettings:
         send_trainer_invite,
         send_welcome_email,
         send_email_change,
+        notify_parent_approval_request,
     ]
     cron_jobs = [
         cron(expire_impersonation_sessions, minute=_EVERY_FIVE_MINUTES),

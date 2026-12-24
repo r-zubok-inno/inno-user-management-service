@@ -13,6 +13,7 @@ from src.core.security import PasswordHasher, encrypt_delivery, hash_token
 from src.db.session import SessionFactory
 from src.jobs.identity_jobs import (
     expire_impersonation_sessions,
+    notify_parent_approval_request,
     purge_erasure_ledger,
     send_email_change,
     send_password_reset,
@@ -25,8 +26,17 @@ from src.models.enums import OneTimeTokenPurpose, UserStatus
 from src.models.identity import ImpersonationSession, OneTimeToken, RefreshToken, UserErasure
 from src.services.factory import ServiceBuilder
 from tests.fakes.clock import FrozenClock
-from tests.fakes.email import RecordingEmailSender
-from tests.helpers import create_admin, create_user, delivery_ciphertext_of, make_ctx, read
+from tests.fakes.email import RecordingEmailSender, SentEmail
+from tests.helpers import (
+    create_admin,
+    create_approval,
+    create_player_profile,
+    create_trainer,
+    create_user,
+    delivery_ciphertext_of,
+    make_ctx,
+    read,
+)
 
 pytestmark = mark.integration
 
@@ -351,3 +361,33 @@ async def test__send_email_change__mails_the_new_address_not_the_current_one(
             f"{settings.frontend_base_url}/confirm-email-change?token=raw-token",
         )
     ]
+
+
+@mark.parametrize(("age_hours", "mails"), [(0, 1), (48, 0)])
+async def test__notify_parent_approval_request__mails_only_while_pending(
+    db_session: AsyncSession,
+    settings: Settings,
+    clock: FrozenClock,
+    hasher: PasswordHasher,
+    session_factory_for_jobs: object,
+    age_hours: int,
+    mails: int,
+) -> None:
+    trainer = await create_trainer(db_session, hasher)
+    parent = await create_user(db_session, hasher, email="parent@example.com")
+    child = await create_player_profile(db_session, parent, is_dependent=True)
+    approval = await create_approval(
+        db_session, trainer, child, requested_at=clock.now() - timedelta(hours=age_hours)
+    )
+    sender = RecordingEmailSender()
+    expected = [
+        SentEmail(
+            parent.email, EmailTemplate.APPROVAL_REQUEST, f"{settings.frontend_base_url}/approvals"
+        )
+    ][:mails]
+
+    await notify_parent_approval_request(
+        _ctx(session_factory_for_jobs, sender, settings, clock), approval_id=str(approval.id)
+    )
+
+    assert sender.sent == expected

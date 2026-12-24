@@ -13,6 +13,7 @@ from src.core.security import AccessTokenCodec, PasswordHasher
 from src.main import create_app
 from tests.conftest import STRONG_PASSWORD
 from tests.fakes.clock import FrozenClock
+from tests.fakes.purchases import FakePurchaseGateway
 from tests.fakes.queue import InMemoryJobQueue
 from tests.fakes.rsvp import FakeRsvpGateway
 from tests.fakes.session import borrow
@@ -29,6 +30,7 @@ def app_state(
     job_queue: InMemoryJobQueue,
     object_storage: InMemoryObjectStorage,
     rsvp: FakeRsvpGateway,
+    purchases: FakePurchaseGateway,
     db_session: AsyncSession,
 ) -> AppState:
     def _queue() -> JobQueue:
@@ -44,6 +46,7 @@ def app_state(
         job_queue_factory=_queue,
         object_storage=object_storage,
         rsvp=rsvp,
+        purchases=purchases,
     )
 
 

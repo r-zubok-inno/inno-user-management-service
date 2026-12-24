@@ -17,6 +17,9 @@ class JobName(StrEnum):
     SEND_EMAIL_CHANGE = "send_email_change"
     SEND_TRAINER_INVITE = "send_trainer_invite"
     PURGE_ERASURE_LEDGER = "purge_erasure_ledger"
+    NOTIFY_PARENT_APPROVAL_REQUEST = "notify_parent_approval_request"
+    NOTIFY_CHILD_DECISION = "notify_child_decision"
+    NOTIFY_PARENT_SHARE_LINK_BLOCKED = "notify_parent_share_link_blocked"
 
 
 class JobQueue(Protocol):
@@ -35,6 +38,9 @@ class EmailTemplate(StrEnum):
     WELCOME = "welcome"
     EMAIL_CHANGE = "email_change"
     TRAINER_INVITE = "trainer_invite"
+    APPROVAL_REQUEST = "approval_request"
+    CHILD_DECISION = "child_decision"
+    SHARE_LINK_BLOCKED = "share_link_blocked"
 
 
 class EmailDeliveryError(Exception):
@@ -55,6 +61,24 @@ class RsvpGateway(Protocol):
     async def has_future_paid_commitments(
         self, *, player_profile_id: UUID, trainer_ids: Sequence[UUID]
     ) -> bool: ...
+
+
+class PurchaseGateway(Protocol):
+    """Epic-02/05 boundary (P4-D2): executes a purchase the parent approved.
+
+    The adapter MUST be idempotent by `approval_id`: the caller's commit can fail after this
+    call succeeded. Raise `DomainError(NOT_AVAILABLE)` on failure.
+    """
+
+    async def complete(
+        self,
+        *,
+        approval_id: UUID,
+        subject_type: str,
+        subject_id: UUID,
+        amount_cents: int | None,
+        token_amount: int | None,
+    ) -> None: ...
 
 
 @dataclass(frozen=True)

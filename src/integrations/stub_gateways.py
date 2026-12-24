@@ -15,6 +15,21 @@ class NoCommitmentsRsvpGateway:
         return False
 
 
+class UnavailablePurchaseGateway:
+    """Until Epic-02/05 exist nothing can be charged, so nothing can be approved."""
+
+    async def complete(
+        self,
+        *,
+        approval_id: UUID,
+        subject_type: str,
+        subject_id: UUID,
+        amount_cents: int | None,
+        token_amount: int | None,
+    ) -> None:
+        raise DomainError(ErrorCode.NOT_AVAILABLE, "Purchases are not available yet.")
+
+
 class UnconfiguredObjectStorage:
     """Decision P2-D5: no object store is chosen yet. Every I/O call is a 502."""
 
