@@ -47,6 +47,10 @@ class VerifyEmailRequest(StrictRequest):
     token: str = _TOKEN
 
 
+class EmailChangeConfirm(StrictRequest):
+    token: str = _TOKEN
+
+
 class SetupRequest(StrictRequest):
     token: str = _TOKEN
     new_password: Password

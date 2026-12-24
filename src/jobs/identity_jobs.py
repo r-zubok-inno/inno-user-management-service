@@ -46,6 +46,16 @@ async def send_verification_email(ctx: Mapping[str, Any], *, ott_id: str) -> Non
     )
 
 
+async def send_email_change(ctx: Mapping[str, Any], *, ott_id: str) -> None:
+    await _send(
+        ctx,
+        ott_id,
+        OneTimeTokenPurpose.EMAIL_CHANGE,
+        EmailTemplate.EMAIL_CHANGE,
+        "confirm-email-change",
+    )
+
+
 async def send_trainer_invite(ctx: Mapping[str, Any], *, ott_id: str) -> None:
     await _send(
         ctx,
@@ -142,7 +152,10 @@ async def _send(
                 row_id=token_id,
             )
             user = await UserRepository(session).get_by_id(row.user_id)
-            recipient = user.email if user is not None else None
+            if purpose is OneTimeTokenPurpose.EMAIL_CHANGE:
+                recipient = (row.payload or {}).get("new_email")
+            else:
+                recipient = user.email if user is not None else None
     if recipient is None or raw_token is None:
         _logger.info("job.skipped", ott_id=ott_id)
         return

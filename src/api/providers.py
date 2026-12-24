@@ -9,6 +9,7 @@ from src.services.availability import AvailabilityService
 from src.services.child_login import ChildLoginService
 from src.services.coaches import CoachService
 from src.services.contexts import ContextService
+from src.services.email_change import EmailChangeService
 from src.services.factory import ServiceBuilder
 from src.services.impersonation import ImpersonationService
 from src.services.players import PlayerService
@@ -36,6 +37,10 @@ async def get_coach_service(builder: BuilderDep) -> CoachService:
 
 async def get_context_service(builder: BuilderDep) -> ContextService:
     return builder.contexts()
+
+
+async def get_email_change_service(builder: BuilderDep) -> EmailChangeService:
+    return builder.email_change()
 
 
 async def get_player_service(builder: BuilderDep) -> PlayerService:

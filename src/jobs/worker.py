@@ -12,6 +12,7 @@ from src.integrations.console_email import ConsoleEmailSender
 from src.jobs.identity_jobs import (
     expire_impersonation_sessions,
     purge_erasure_ledger,
+    send_email_change,
     send_password_reset,
     send_trainer_invite,
     send_verification_email,
@@ -45,6 +46,7 @@ class WorkerSettings:
         send_verification_email,
         send_trainer_invite,
         send_welcome_email,
+        send_email_change,
     ]
     cron_jobs = [
         cron(expire_impersonation_sessions, minute=_EVERY_FIVE_MINUTES),

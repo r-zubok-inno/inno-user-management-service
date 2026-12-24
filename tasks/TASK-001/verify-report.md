@@ -554,3 +554,39 @@
 - `specs/api-designer-spec.md`: the `WRONG_LINK_KIND` row does not describe the new refusal order (trainer or admin with an unknown code now gets 409, not 404).
 - The same-email race test asserts only the returned codes.
 - The comment in the trainer redeem test reads as if two trainers were racing.
+
+---
+
+## Verification Report: Task 23 email change
+
+**Tier:** Standard
+**Date:** 2026-12-24
+**Branch:** feature/epic-01-p2-part9 (uncommitted on `e5ff162`)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL | 15 modified and 4 untracked files, this report included |
+| 2 | File naming | PASS | `tasks/` and `specs/` files are skill-prefixed (README/MANIFEST exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run pytest --cov=src`: 651 passed, 1 warning; `test_email_change_races.py` 6 passed in each of 5 repeat runs |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 204 files already formatted |
+| 7 | Types | PASS | `mypy .`: no issues in 200 source files |
+| 8 | Coverage | PASS | TOTAL 99%; `email_change.py` 99% (line 103 not run) |
+| 9 | OWASP (manual) | PASS | Re-authentication, impersonation and child blocks, rate limits, no account oracle at request time, hashed single-use token. Open Minor items below. Not exhaustive |
+| 10 | Review against GOLDEN-PRINCIPLES | PASS | Task 23 review: 0 Critical; its 1 Major (missing tests) is now covered |
+
+**Mutation probe** (scratch copy, the `test_email_change*.py` files, 29 passing unmodified): 14 of 15 removed rules are detected, including password reset cancelling a pending change. Not detected: replacing `get_gated_principal` with `get_principal` on `POST /me/email-change`. This has no effect on behaviour, because `forbid_impersonation` on the same route also applies the password-change gate.
+
+**Result:** FAIL (1 blocking issue: the work is not committed). All code gates pass.
+
+### Blocking Issues
+- Commit the work, including the 4 untracked files. No code fix is needed.
+
+### Open items (non-blocking, from the Task 23 review)
+- `setup` still locks the token before the user; a concurrent `resend_invite` can deadlock it (500).
+- Confirm can deadlock with a session refresh.
+- The new address stays in `one_time_tokens.payload` after consume or supersede.
+- The lock-and-consume sequence is duplicated; the `_consume_locking_owner` docstring says it is shared.
+- `specs/api-designer-spec.md` email-change section lacks the 403 codes, the hourly limit and the revocation rules.
+- The old address gets no notice of the change (plan open item 9).

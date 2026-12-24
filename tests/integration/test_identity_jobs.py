@@ -14,6 +14,7 @@ from src.db.session import SessionFactory
 from src.jobs.identity_jobs import (
     expire_impersonation_sessions,
     purge_erasure_ledger,
+    send_email_change,
     send_password_reset,
     send_trainer_invite,
     send_verification_email,
@@ -325,3 +326,28 @@ async def test__send_welcome_email__delivery_failure_is_retried(
         await send_welcome_email(
             _ctx(session_factory_for_jobs, sender, settings, clock), user_id=str(user.id)
         )
+
+
+async def test__send_email_change__mails_the_new_address_not_the_current_one(
+    db_session: AsyncSession,
+    session_factory_for_jobs: SessionFactory,
+    hasher: PasswordHasher,
+    settings: Settings,
+    clock: FrozenClock,
+) -> None:
+    ott_id, _ = await _seed(db_session, hasher, clock, OneTimeTokenPurpose.EMAIL_CHANGE)
+    async with db_session.begin():
+        row = await db_session.get(OneTimeToken, UUID(ott_id))
+        assert row is not None
+        row.payload = {"new_email": "new@example.com"}
+    sender = RecordingEmailSender()
+
+    await send_email_change(_ctx(session_factory_for_jobs, sender, settings, clock), ott_id=ott_id)
+
+    assert [(mail.to, mail.template, mail.link) for mail in sender.sent] == [
+        (
+            "new@example.com",
+            EmailTemplate.EMAIL_CHANGE,
+            f"{settings.frontend_base_url}/confirm-email-change?token=raw-token",
+        )
+    ]
