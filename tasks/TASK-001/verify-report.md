@@ -525,3 +525,32 @@
 - Four items of the review's Major finding still have no test (suite stays at 612 passed when each is broken): email target checked before account lookup, coach sending `player_profile_ids`, 100-character name cut, `last_login_at`.
 - Code review Minor findings were not re-probed here: trainer/trainer deadlock, hash before unknown-code 404, coach `redeem` retry returns 404, OpenAPI 201 union, incomplete spec status list.
 - Full-tier checks (CI, PR description) were not run.
+
+---
+
+## Verification Report: Task 22 redemption races and trainer redeem deadlock
+
+**Tier:** Standard
+**Date:** 2026-12-24
+**Branch:** feature/epic-01-p2-part8 (uncommitted on `b235583`)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | WARN | DoD item not met until commit: `registration.py`, `test_registration_service.py`, `code-reviewer-findings.md` modified, `test_registration_races.py` untracked, plus this report |
+| 2 | File naming | PASS | `tasks/TASK-001` and `specs/` files are skill-prefixed (README/MANIFEST exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run pytest --cov=src`: 621 passed, 1 warning. Race file run 5 more times: 8 passed each time |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 200 files already formatted |
+| 7 | Types | PASS | `mypy .`: no issues in 196 source files |
+| 8 | Coverage | PASS | 99% total, `services/registration.py` 98% |
+| 9 | Caller row lock test | PASS | Scratch copy with `get_for_update` replaced by `get_by_id` in `redeem`: the new two-trainers test fails, the other 7 race tests pass |
+| 10 | OWASP review | PASS | Manual review of the diff: non-player, non-coach roles are refused before the link lock and lookup; no new input or auth surface |
+| 11 | Review against GOLDEN-PRINCIPLES | N/A | No separate pass in this run; see the Task 22 review in `code-reviewer-findings.md` |
+
+**Result:** PASS (0 blocking issues; commit pending)
+
+### Recommendations (non-blocking, from the Task 22 review)
+- `specs/api-designer-spec.md`: the `WRONG_LINK_KIND` row does not describe the new refusal order (trainer or admin with an unknown code now gets 409, not 404).
+- The same-email race test asserts only the returned codes.
+- The comment in the trainer redeem test reads as if two trainers were racing.

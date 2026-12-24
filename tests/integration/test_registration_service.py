@@ -135,6 +135,23 @@ async def test__registration__coach_link_rejects_another_email(
     assert await _use_count(db_session, link_id) == 0
 
 
+async def test__registration__coach_link_checks_the_target_before_the_account_lookup(
+    db_session: AsyncSession,
+    builder: ServiceBuilder,
+    coach_link: ShareLink,
+    hasher: PasswordHasher,
+) -> None:
+    # ACCOUNT_EXISTS here would tell the code holder which emails are registered.
+    await create_user(db_session, hasher, email="other@example.com")
+
+    with raises(DomainError) as raised:
+        await builder.registration().register(
+            coach_link.code, _account("other@example.com"), make_ctx()
+        )
+
+    assert raised.value.code is ErrorCode.LINK_EMAIL_MISMATCH
+
+
 @mark.parametrize("case", ["unknown", "malformed", "inactive", "expired", "exhausted", "trainer"])
 async def test__registration__unusable_code_is_one_error_and_creates_nothing(
     db_session: AsyncSession,
