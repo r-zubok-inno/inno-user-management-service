@@ -590,3 +590,70 @@
 - The lock-and-consume sequence is duplicated; the `_consume_locking_owner` docstring says it is shared.
 - `specs/api-designer-spec.md` email-change section lacks the 403 codes, the hourly limit and the revocation rules.
 - The old address gets no notice of the change (plan open item 9).
+
+---
+
+## Verification Report: Task 24 avatar upload
+
+**Tier:** Standard
+**Date:** 2026-12-24
+**Branch:** feature/epic-01-p2-part10 (uncommitted on `63fe053`)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL | 9 modified and 3 untracked files (`src/services/avatars.py`, `tests/e2e/test_avatar.py`, `tests/integration/test_avatar_service.py`); this report adds `verify-report.md` |
+| 2 | File naming | PASS | `tasks/` and `specs/` files are skill-prefixed (README/MANIFEST exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run pytest -q --cov`: 678 passed, 1 warning; `test_erasure_race.py` run 5 more times (see chat) |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 207 files already formatted |
+| 7 | Types | PASS | `mypy .`: no issues in 203 source files |
+| 8 | Coverage | PASS | TOTAL 99%; `services/avatars.py` 97% (lines 50, 65 not run) |
+| 9 | OWASP (manual) | WARN | Gated routes, per-user key check, size and magic-byte checks, scan hook. The overlapping-confirm race (below) can let unchecked content be served once a real storage adapter exists |
+| 10 | Review against GOLDEN-PRINCIPLES | FAIL | Task 24 review: 2 Major still open in the code |
+
+**Result:** FAIL (automated gates pass; not ready to merge)
+
+### Blocking Issues
+- `src/services/avatars.py` `confirm`: the locked block does not check that `avatar_key` is unchanged since the first read, so an overlapping confirm can restore a deleted key and delete the live one (read in code; the reviewer reproduced it, not re-probed here).
+- `src/services/avatars.py`: `ObjectStorageError` from `presign_upload`, `describe` or `scan` is not translated, so the client gets 500 instead of the documented 502 (read in code; not re-probed here).
+- The work is not committed.
+
+### Open, non-blocking
+- OI-03.1 should record that the purge job deletes by the prefix `avatars/{user_id}/`.
+- Spec lacks `502` on both routes and still names `ObjectStorage.confirm` (planned in Task 26).
+- The new tests' mutation detection was not re-checked in this run.
+
+---
+
+## Verification Report: Task 24 avatar upload, re-run after the fixes and new tests
+
+**Tier:** Standard
+**Date:** 2026-12-24
+**Branch:** feature/epic-01-p2-part10 (uncommitted on `63fe053`)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL | 11 modified (this report included) and 3 untracked files: `src/services/avatars.py`, `tests/e2e/test_avatar.py`, `tests/integration/test_avatar_service.py` |
+| 2 | File naming | PASS | `tasks/TASK-001` and `specs/` files are skill-prefixed (README/MANIFEST exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run pytest --cov=src`: 691 passed, 1 warning; avatar service and erasure race files run 5 more times: 35 passed each time |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 207 files already formatted |
+| 7 | Types | PASS | `mypy .`: no issues in 203 source files |
+| 8 | Coverage | PASS | TOTAL 99%; `services/avatars.py` 98% (lines 55, 77 not run) |
+| 9 | OWASP (manual) | PASS | Gated routes, per-user key check, size and magic-byte checks, scan hook, stale confirm refused. One Minor item below. Not exhaustive |
+| 10 | Review against GOLDEN-PRINCIPLES | PASS | Task 24 re-review: 0 Critical, 0 Major. The tests added after it were read in this run |
+
+**Mutation probe** (scratch copy, `test_avatar_service.py`): removing `populate_existing=True`, the time limit in `_discard`, or the early return for a confirmed key now fails exactly one test each. These close the first three Minor items of the re-review.
+
+**Result:** FAIL (1 blocking issue: the work is not committed). All code gates pass.
+
+### Blocking Issues
+- Commit the work, including the 3 untracked files. No code fix is needed.
+
+### Open items (non-blocking)
+- The `avatar.storage_failed` log does not say which operation or key failed.
+- Two overlapping confirms of one key: a later rejecting scan can delete the live object (read in code, not reproduced).
+- OI-03.1 should say that the purge job deletes by the prefix `avatars/{user_id}/`.
+- Spec still names `ObjectStorage.confirm` (planned in Task 26).

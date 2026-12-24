@@ -1403,3 +1403,93 @@ No defect was found in the request and confirm logic, and it matches the spec an
 - Lock-order test file run 3 more times: 5 passed each time.
 - Two deadlock probes and 16 mutations ran in a scratch copy, each mutation against the full suite. Detected (3): session revocation removed, worker registration removed, impersonation guard removed. Not detected (13): the rules listed under Major and in the last Minor item.
 - DoD "no uncommitted changes" is not met: 13 modified and 4 new files are uncommitted, plus this review.
+
+---
+
+# Task 24 review: avatar upload and `avatar_url` (uncommitted on `63fe053`, worktree `epic-01-p2-part10`) — 2026-12-24
+
+## Summary
+The change follows the Task 24 plan and the layering, and all gates pass. Two defects were reproduced: an overlapping confirm can delete the live avatar, and a failing object store returns 500 instead of the documented 502. Both come from the plan's own code. The real storage adapter does not exist yet, so neither can occur in production today. No critical issues; 2 major, 3 minor.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- [ ] **An overlapping confirm can restore a deleted avatar and delete the live one** - `src/services/avatars.py:53-69`. The object is checked before the lock, and the locked block does not check that the profile is unchanged. Reproduced: a confirm of K1 is waiting in `scan`; a second confirm of K1 succeeds; a confirm of K2 succeeds and deletes K1; the first confirm then resumes, saves K1 and deletes K2. The profile points to a missing object and both files are gone.
+  There is also a security side. K1 no longer exists, so the "no overwrite" rule on the port does not stop its presigned URL (valid for 10 minutes) from being used again. Content that was never checked or scanned would then be served as the avatar. This follows from the code and the port contract; it was not run against a real store.
+  **Fix:** copy `current.avatar_key` to a local variable before the storage calls (the locked re-read refreshes the same ORM object). Under the lock, return the profile if the key is already `object_key`; if it differs from the copy, raise a 409, for example `INVALID_STATE_TRANSITION`. Tried in a scratch copy: the stale confirm is refused and the 22 existing avatar tests pass. The 409 must be added to the route and the spec.
+- [ ] **Storage failures return 500 instead of 502** - `src/services/avatars.py:36,53,56`. `ObjectStorageError` is new in this change, but only `_discard` catches it. Raised from `presign_upload`, `describe` or `scan`, it reaches the client as `500 INTERNAL_ERROR` (reproduced for all three). The contract is `502 NOT_AVAILABLE`, and the port says a retry may succeed.
+  **Fix:** translate it to `DomainError(ErrorCode.NOT_AVAILABLE, ...) from exc` around these calls, with one test per call. Also set a time limit, as `CommitmentGuard` does for the booking service, or state on the port that the adapter must.
+
+### Minor (Consider)
+- [ ] **Behaviour without a test** - each item was removed in turn and all 673 tests still passed:
+  - the forced-password-change gate on both routes (`src/api/v1/me/routes.py:169,197`);
+  - `avatar_url` in the `PATCH /me` response (`src/api/v1/me/routes.py:79`);
+  - the user row lock that protects against erasure (`src/services/avatars.py:60`).
+- [ ] **A key without the user prefix is not tested** - `src/services/avatars.py:88`. Removing the `startswith` check is not detected. Other users' keys are still refused by the pattern; only a bare `<hex>.png` would pass. Add that case to the malformed-key test.
+- [ ] **A failed delete can leave an old avatar in storage with only a log line** - `src/services/avatars.py:72-77`. After replacement no row refers to the old key. The purge job for erased users (OI-03.1) therefore has to delete by the prefix `avatars/{user_id}/`, not by the stored key, which erasure also clears. Record this in OI-03.1.
+
+### Already planned, not counted
+- The spec lacks `502` on both routes and still names `ObjectStorage.confirm`: listed in Task 26.
+- Unconfirmed uploads stay in the bucket until a lifecycle rule exists: listed in the plan's risks.
+
+### Positive Notes
+- No transaction or row lock is held during storage calls.
+- Keys are random and tied to the user; other users' keys and path tricks return the same 404 as a missing object.
+- The declared type is kept in the key and checked against the file's first bytes, so no extra column is needed.
+- The previous object is deleted only after the commit, and a failed delete does not fail the request.
+- `GET /me` keeps working when object storage is not configured.
+
+## Verification Evidence
+- Worktree: `uv run pytest -q` 673 passed, 1 warning; `ruff check .` passed; `ruff format --check .` 207 files formatted; `mypy .` no issues in 203 files.
+- Probes in a scratch copy: 1 overlap case and 3 storage-failure cases, all reproduced as described.
+- 12 mutations in a scratch copy, each against the full suite. Detected (4): active-account check, size check, deletion of rejected objects, and both same-key guards removed together. Not detected (8): the four under the first Minor item (the gate counts as two), the prefix check, and three that are covered by another guard (early return alone, same-key delete guard alone, profile row lock).
+- DoD "no uncommitted changes" is not met: 7 modified and 3 new files are uncommitted, plus this review.
+
+---
+
+# Task 24 re-review: avatar fixes (uncommitted on `63fe053`, worktree `epic-01-p2-part10`) — 2026-12-24
+
+## Summary
+Both Major findings of the previous Task 24 review are fixed, and all gates pass. A stale overlapping confirm now gets `409 INVALID_STATE_TRANSITION` and the live avatar is kept; this was also confirmed with two real database sessions. Storage errors and timeouts now return `502 NOT_AVAILABLE`. No critical or major issues; 4 minor.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **The overlap tests cannot detect the loss of the fresh re-read (fix this one first)** - `tests/integration/test_avatar_service.py:189`, `src/repositories/users.py:49`. Both overlapping confirms share one session, so they also share one `Profile` object. With `populate_existing=True` removed, all 689 tests pass, but a probe with two sessions fails: the stale confirm is accepted again, which is the original bug.
+  **Fix:** add a test with two `AsyncSession`s on `migrated_engine`, like the one in `test_erasure_race.py`. Pause the first confirm in `scan` and let the second session confirm the same key and then a newer one. The probe did this: it passes on the current code and fails without `populate_existing`.
+- [ ] **The hanging-delete test does not test the time limit** - `tests/integration/test_avatar_service.py:282,315`. `_hang` returns normally after 1 s, so with the limit in `_discard` removed the delete counts as successful and the test still passes.
+  **Fix:** make `_hang` wait forever (`await Event().wait()`) and wrap the call in `wait_for`, or assert the `avatar.delete_failed` log event.
+- [ ] **The early return for an already confirmed key is not tested** - `src/services/avatars.py:56`. Removing it passes all tests. It matters: without it, a retry is scanned again, and a rejected scan deletes the live object while the profile still points to it.
+  **Fix:** confirm a key, mark it infected in the fake, confirm it again, and assert success with nothing deleted. The same loss remains possible, though unlikely, when two confirms of one key overlap and only the later scan rejects it, because `_discard` at line 69 does not check whether the key has become live (read in code, not reproduced).
+- [ ] **The storage-failure log does not say what failed** - `src/services/avatars.py:107`. It records only the exception type, and the `DomainError` handler logs nothing, so the adapter's message is lost. A failed lookup, scan and presign look the same in the logs.
+  **Fix:** pass the operation name to `_storage_call` and log it with `object_key`, as `_discard` already does. Log the adapter's message only if the port requires it to be free of signed URLs and credentials.
+
+### Notes, not counted
+- `confirm` can take about 30 s in the worst case (lookup, scan and delete, 10 s each). Check this against the proxy timeout when the real adapter is chosen.
+- After the 409 the uploaded object is kept, so the client can send the same confirm again. The spec could say so.
+- Still open from the previous review: OI-03.1 should say that the purge job deletes by the prefix `avatars/{user_id}/`. The `ObjectStorage.confirm` wording in the spec is planned for Task 26.
+
+### Status of the previous findings
+- Fixed: overlapping confirm (Major), storage failures as 500 (Major), missing tests for the password-change gate, `PATCH /me` `avatar_url`, the user row lock, and a key without the user prefix.
+- Open: the OI-03.1 note.
+
+### Positive Notes
+- The previous key is copied before the storage calls, which avoids comparing the refreshed ORM object with itself; a test detects that mistake.
+- An overlapping confirm of the same key returns success instead of a needless 409.
+- One helper maps errors and sets the time limit for all three calls, and keeps the cause with `from exc`.
+- The routes and the spec both list the new 409 and 502.
+
+## Verification Evidence
+- Worktree: `pytest -q` 689 passed, 1 warning; `ruff check .` passed; `ruff format --check .` 207 files formatted; `mypy .` no issues in 203 files. The avatar and erasure-race test files were run 3 more times: 42 passed each time.
+- Two-session overlap probe in a scratch copy: passes on the current code, fails without `populate_existing`.
+- 14 mutations in a scratch copy. Detected (10): stale-key check, locked same-key return, comparison with the live ORM attribute, storage time limit, error mapping, caught delete error, user row lock, prefix check, and the gate on both routes. Not detected by the full suite (4): the three under Minor, and the profile row lock, which the user row lock already covers.
+- DoD "no uncommitted changes" is not met: 11 modified files (including this review) and 3 new files are uncommitted.

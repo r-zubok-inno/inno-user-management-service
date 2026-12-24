@@ -46,6 +46,12 @@ class UserRepository:
     async def get_profile(self, user_id: UUID) -> Profile | None:
         return await self._session.get(Profile, user_id)
 
+    async def get_profile_for_update(self, user_id: UUID) -> Profile | None:
+        """Re-reads even if the row is already in the identity map."""
+        return await self._session.get(
+            Profile, user_id, populate_existing=True, with_for_update=True
+        )
+
     async def lock_active_trainer_for_share(self, trainer_id: UUID) -> bool:
         """`SELECT ... FOR SHARE` on an active trainer row (TASK-002 R-02, race control step 2).
 

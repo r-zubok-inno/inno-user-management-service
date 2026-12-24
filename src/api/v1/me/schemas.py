@@ -1,9 +1,12 @@
+from datetime import datetime
+from enum import StrEnum
 from uuid import UUID
 
 from pydantic import BaseModel, EmailStr, Field, ValidationInfo, field_validator
 
 from src.api.v1.auth.schemas import UserBrief
 from src.api.v1.common.schemas import Password, StrictRequest, Timezone, known_timezone
+from src.services.avatars import MAX_AVATAR_BYTES
 
 _NOT_NULLABLE = ("first_name", "last_name", "timezone")
 
@@ -14,9 +17,7 @@ class ProfileResponse(BaseModel):
     phone: str | None
     school: str | None
     timezone: Timezone
-    avatar_url: (
-        str | None
-    )  # P1 always null; presigned URL derivation arrives with the avatar flow in P2
+    avatar_url: str | None
 
 
 class MeResponse(BaseModel):
@@ -54,6 +55,28 @@ class ChangePasswordRequest(StrictRequest):
 class EmailChangeRequest(StrictRequest):
     new_email: EmailStr
     current_password: str = Field(min_length=1, max_length=128)
+
+
+class AvatarContentType(StrEnum):
+    JPEG = "image/jpeg"
+    PNG = "image/png"
+    WEBP = "image/webp"
+
+
+class UploadUrlRequest(StrictRequest):
+    content_type: AvatarContentType
+    size_bytes: int = Field(gt=0, le=MAX_AVATAR_BYTES)
+
+
+class UploadUrlResponse(BaseModel):
+    upload_url: str
+    object_key: str
+    required_headers: dict[str, str]
+    expires_at: datetime
+
+
+class ConfirmUploadRequest(StrictRequest):
+    object_key: str = Field(min_length=1, max_length=255)
 
 
 class ContextItem(BaseModel):

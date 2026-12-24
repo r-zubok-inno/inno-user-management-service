@@ -70,8 +70,16 @@ class StoredObject:
     head: bytes  # first bytes of the object, enough for a magic-number check
 
 
+class ObjectStorageError(Exception):
+    """Raised by an ObjectStorage adapter when the store call failed and a retry may succeed."""
+
+
 class ObjectStorage(Protocol):
-    """File bytes never pass through this API (api spec, content type)."""
+    """File bytes never pass through this API (api spec, content type).
+
+    Adapter requirement: a presigned upload must not be able to overwrite an existing object
+    (for example a signed `If-None-Match: *` header), or content could change after validation.
+    """
 
     async def presign_upload(
         self, *, key: str, content_type: str, size_bytes: int, expires_in: timedelta
