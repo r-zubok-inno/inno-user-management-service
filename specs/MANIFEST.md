@@ -6,8 +6,8 @@ Identity, authentication, RBAC and trainer-tenancy service (Epic-01). It issues 
 
 | File | Purpose | Depends On | Last Updated |
 |------|---------|------------|--------------|
-| architect-architecture.md | System design, components, data flow | - | 2026-12-23 (TASK-001, child login rejects impersonation) |
-| api-designer-spec.md | Endpoints, schemas, authentication | architect-architecture | 2026-12-23 (TASK-001, child login rejects impersonation) |
+| architect-architecture.md | System design, components, data flow | - | 2026-12-24 (TASK-001, P2 tenancy, profile graph, ports) |
+| api-designer-spec.md | Endpoints, schemas, authentication | architect-architecture | 2026-12-24 (TASK-001, P2 contract corrections) |
 | docs-generator-implementation.md | Build process, deployment, tooling | - | - |
 
 ## Key Decisions
@@ -23,6 +23,8 @@ Identity, authentication, RBAC and trainer-tenancy service (Epic-01). It issues 
 - P3 admin rules (TASK-003): lifecycle checks are 404 -> 403 -> 409; pending users are stopped by erasure, not deactivation; trainer deactivation invalidates the cache of active tenant users by id in batched pipelines, best-effort after commit (30 s TTL is the bound); admin free-text reasons never go into append-only `audit_log` (`user_status_changes.reason`, scrubbed on erasure); `user_erasures` is purged nightly at `legal_retention_until`
 - Impersonation (TASK-003): session row keyed by the refresh family id, checked on every `act` request; fail-closed audit middleware; erasure is in-place anonymisation with a retention ledger purged nightly
 - API: `/api/v1`, tenant only via JWT claim, refresh token in JSON body, one error envelope with `error_code` catalogue; `switch-context` returns a token pair; `POST /admin/users/{id}/resend-invite` closes the lost-job gap
+- P2 rules (TASK-001, `P2-D1..D25` in `tasks/TASK-001/writing-plans-plan-p2.md`): availability and coach assignment (D1-D3); deferred to P4: `Idempotency-Key`, parent notification (D4, D8); object store and RSVP are stubs (D5, D6); profile schema and tenant validity (D9-D11); child login in P2 (D7); registration and redemption (D12-D19); email change is refused under impersonation and for child logins, 3/hour, revokes sessions (D20-D23); avatar validation (D24, D25)
+- Avatar objects of erased users are purged by the prefix `avatars/{user_id}/`, not by the stored key (OI-03.1)
 
 ## Tech Stack
 

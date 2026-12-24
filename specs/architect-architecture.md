@@ -455,7 +455,7 @@ changes the plan and code must take.
 - **API spec deltas (`/api-designer`):** deactivate/reactivate add `403 FORBIDDEN` (super_admin target or self); replace
   "deletes `principal:*:{trainer_id}` keys" with "invalidates the principal cache of the trainer and of every user with an
   active link or coach profile under it"; document that `reason` is stored outside the audit log.
-- OI-03.1 (object purge), OI-02.2 and the R-01 deferred route tests are unchanged.
+- OI-03.1 (object purge, see the P2 section for the avatar prefix), OI-02.2 and the R-01 deferred route tests are unchanged.
 
 ### [TASK-003] P3 admin phase (2026-12-16)
 
@@ -473,8 +473,68 @@ the revised versions above. Not repeated here.
 **Runbook:** after a database restore, re-run erasure for every `user_erasures.original_user_id`; `erasure_retention_years` must be at
 least the backup retention.
 
-**Open:** OI-03.1 (avatar/logo object purge, follow-up job); retention period (DPO); D-05 cascade to child logins (spec owner);
+**Open:** OI-03.1 (avatar/logo object purge, follow-up job, see the P2 section); retention period (DPO); D-05 cascade to child logins (spec owner);
 D-10 residual risk of a third-party name inside a reason (DPO);
 erasure of a child login on its own (DPO). Interim: `409 CHILD_LOGIN_ERASURE_UNSUPPORTED`, so no success is reported while the
 child's profile data is kept; only parent erasure removes it today, which also erases the parent (TASK-003 M5). NFR-003 `EXPLAIN` on 10 000 users is a manual check, not run in CI.
 
+
+### [TASK-001] P2 tenancy, profile graph and onboarding (2026-12-24)
+
+**Sources:** decisions `P2-D1..D25` in `tasks/TASK-001/writing-plans-plan-p2.md` (not repeated here). HTTP contract:
+`api-designer-spec.md`.
+
+**Data model** (migration `0002_profile_graph`)
+
+| Table | Holds | Invariant enforced by the database |
+|:---|:---|:---|
+| `trainer_profiles` | tenant root, keyed by the trainer's `user_id` (P2-D10) | unique `slug`; tenant tables reference it by `trainer_id` |
+| `coach_profiles` | coach membership of one tenant | one active row per user (`uq_coach_one_active_trainer`, P2-D3) |
+| `player_profiles` | own and dependent players; `owner_user_id`, optional `login_user_id` (P2-D9) | one own profile per user; unique `login_user_id` |
+| `trainer_player_links` | player to trainer, `active` or `inactive` | unique `(trainer_id, player_profile_id)`; a re-link reactivates the row |
+| `share_links`, `share_link_events` | invitations and their `opened` / `registered` events | unique `code`; CHECK on the shape of each kind and on `use_count` |
+| `availability_windows` | weekly local windows per subject (P2-D1, D2) | GiST exclusion, no overlap of half-open ranges |
+
+**Tenancy rules**
+
+- A player context comes from an active link on the own profile, or for a child login on the profile it logs in as.
+  Links on dependents alone give the parent no context (P2-D11). A coach context comes from the active coach row. The
+  trainer user must be `active`. `TenantContextService` is the single place that decides this.
+- Tenant routes take `trainer_id` from `require_tenant_scope` only. Another tenant's row is `404`.
+- Occupancy-creating paths lock the trainer row `FOR SHARE` (TASK-002 R-02). Anonymous redemption locks trainer, then
+  share link. Signed-in redemption locks the redeeming user, then trainer, then share link.
+- The one public cross-tenant profile read is `GET /public/coaches/{coach_id}` (opt-in `is_public`, FR-043).
+
+**Switch-context sequence** (one transaction)
+
+1. `require_role(PLAYER, COACH)` admits the caller.
+2. Load the user (must be `active`), then validate the link to the requested trainer: `404 CONTEXT_NOT_LINKED`.
+3. Rotate the presented refresh token. It must belong to the caller's family (`fid`). The successor stores the new
+   `trainer_id`.
+4. A grace replay whose successor holds a different tenant is `401 REFRESH_INVALID`, not a retry.
+5. A real change of tenant writes audit `auth.context_switched`.
+6. Commit, then raise any error, so that a reuse-triggered family revocation persists.
+
+**Account rules**
+
+- Email change locks the user row, then the one-time token. Restrictions, limits and revocation: P2-D20..D23.
+- A dependent's login is a separate `users` row (P2-D7). Removing the dependent disables it and revokes its families.
+
+**Ports**
+
+| Port (`core/ports.py`) | Production adapter today | Rule for a real adapter |
+|:---|:---|:---|
+| `ObjectStorage` | `UnconfiguredObjectStorage`: I/O raises `502 NOT_AVAILABLE`, `url_for` returns `None` (P2-D5) | a presigned upload must not overwrite an existing object; raise `ObjectStorageError` on failure |
+| `RsvpGateway` | `NoCommitmentsRsvpGateway` (P2-D6) | called with no DB lock held, bounded to 3 s by `CommitmentGuard` |
+
+Adapters present in `src/integrations/` are `arq_queue.py`, `console_email.py` and `stub_gateways.py`. The
+`smtp_email` and `s3_storage` modules named in the core decisions above are not written yet.
+
+**Avatar storage and purge (OI-03.1)**
+
+- Every avatar key of a user is under `avatars/{user_id}/`. Confirm calls `describe`, then `scan`, outside any
+  transaction, and saves the key under the user and profile row locks.
+- The purge job for erased users must delete **by the prefix `avatars/{user_id}/`**, not by the stored key: erasure
+  clears `avatar_key`, a failed delete after replacement leaves objects no row refers to, and unconfirmed uploads never
+  had a row. Run it for every erased user id, child logins included.
+- `ObjectStorage` has no list or delete-by-prefix operation. The purge task must add one to the port.

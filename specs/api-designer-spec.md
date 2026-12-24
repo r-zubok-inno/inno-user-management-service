@@ -16,10 +16,10 @@
 | IDs | UUIDv7 strings |
 | Timestamps | ISO 8601 UTC, `YYYY-MM-DDTHH:MM:SSZ`. Availability times are local wall-clock `HH:MM` plus the profile timezone |
 | Pagination | Keyset on `(created_at, id)`. Query: `cursor` (opaque base64), `limit` (default 50, 1-200). Response `CursorPage[T]` |
-| Idempotency | `Idempotency-Key` header (required on approvals approve/deny; accepted on `POST /me/players`). Same key + same body replays the stored response; same key + different body returns `422 IDEMPOTENCY_KEY_REUSED` |
-| Rate limit | Redis fixed window. `429` + `Retry-After` (seconds). Classes: login 10/min per IP and 5/min per email; password-reset request 5/hour per email; verify-resend 3/hour per user; `POST /auth/register` 10/min per IP; all other routes 300/min per principal (per IP on unauthenticated routes) |
+| Idempotency | `Idempotency-Key` header (required on approvals approve/deny, P4; ignored on `POST /me/players` until then, P2-D4). Same key + same body replays the stored response; same key + different body returns `422 IDEMPOTENCY_KEY_REUSED` |
+| Rate limit | Redis fixed window. `429` + `Retry-After` (seconds). Classes: login 10/min per IP and 5/min per email; password-reset request 5/hour per email; verify-resend 3/hour per user; email change 3/hour per user (P2-D22); `POST /auth/register` 10/min per IP; all other routes 300/min per principal (per IP on unauthenticated routes) |
 | Request id | Every response carries `X-Request-Id`. Error bodies echo it as `request_id` |
-| Impersonation | A response to a request whose token carries `act` has `X-Impersonated-By: <ADMIN_USER_ID>` (D-11). Admin routes and `POST /me/players/{player_id}/login` reject any principal with `act` (`403 IMPERSONATION_FORBIDDEN`) |
+| Impersonation | A response to a request whose token carries `act` has `X-Impersonated-By: <ADMIN_USER_ID>` (D-11). Admin routes, `POST /me/email-change` (P2-D20) and `POST /me/players/{player_id}/login` reject any principal with `act` (`403 IMPERSONATION_FORBIDDEN`) |
 | Forced password change | While `must_change_password=true`, every route except `POST /me/password`, `POST /auth/setup`, `POST /auth/logout`, `GET /me` returns `403 PASSWORD_CHANGE_REQUIRED` |
 | Content type | `application/json` only. File bytes never pass through this API (presigned upload) |
 | Status codes | `200` read/update/action with body; `201` create; `202` accepted (async or no-oracle); `204` no body (delete/logout) |
@@ -69,10 +69,10 @@ Token failures (`401`) never say which check failed, except the specified codes.
 | `IMPERSONATION_EXPIRED` | 401 | any request whose `act` session is closed or expired |
 | `PASSWORD_CHANGE_REQUIRED` | 403 | forced-change gate |
 | `FORBIDDEN` | 403 | role not allowed, permission matrix cell |
-| `IMPERSONATION_FORBIDDEN` | 403 | impersonated principal on `/admin/*` or `POST /me/players/{player_id}/login` |
+| `IMPERSONATION_FORBIDDEN` | 403 | impersonated principal on `/admin/*`, `POST /me/email-change` (P2-D20) or `POST /me/players/{player_id}/login` |
 | `CANNOT_IMPERSONATE_ADMIN` | 403 | impersonate a super_admin |
-| `CHILD_CANNOT_REDEEM` | 403 | child redeems ShareLink (also enqueues `notify_parent_share_link_blocked`) |
-| `CHILD_FORBIDDEN` | 403 | child on create-dependent, payment methods, purchases |
+| `CHILD_CANNOT_REDEEM` | 403 | child redeems ShareLink (the parent notification is deferred to P4, P2-D8) |
+| `CHILD_FORBIDDEN` | 403 | child on create or remove dependent, add or remove trainer link, create child login, `POST /me/email-change` (P2-D21), payment methods, purchases |
 | `LINK_EMAIL_MISMATCH` | 403 | coach_unique redeemed by another email |
 | `EMAIL_NOT_VERIFIED` | 403 | ShareLink redemption by authenticated unverified caller (Q-01.05) |
 | `NOT_FOUND` | 404 | resource missing or in another tenant |
@@ -81,7 +81,7 @@ Token failures (`401`) never say which check failed, except the specified codes.
 | `EMAIL_TAKEN` | 409 | provision trainer, email-change confirm |
 | `SLUG_TAKEN` | 409 | provision trainer, branding slug |
 | `ACCOUNT_EXISTS` | 409 | register with an existing email (`details.action = "login_then_redeem"`) |
-| `WRONG_LINK_KIND` | 409 | coach_unique used by a non-coach |
+| `WRONG_LINK_KIND` | 409 | non-player on `player_static` or non-coach on `coach_unique` (P2-D12); a signed-in, email-verified trainer or super_admin gets it for any well-formed code, before the link lookup |
 | `COACH_ALREADY_ASSIGNED` | 409 | coach active under another trainer |
 | `DUPLICATE_PLAYER` | 409 | same name + birth date under the same owner |
 | `ACTIVE_COMMITMENTS` | 409 | end a trainer-player link (parent `DELETE /me/players/{id}/trainers/{trainer_id}` or trainer `DELETE /trainer/players/{player_id}`) with a future paid RSVP; `details` = count only (TASK-002 OI-02.1) |
@@ -100,7 +100,7 @@ Token failures (`401`) never say which check failed, except the specified codes.
 | `UPLOAD_REJECTED` | 422 | confirm: size/type/virus-scan/SVG sanitiser failure |
 | `IDEMPOTENCY_KEY_REUSED` | 422 | same key, different payload |
 | `RATE_LIMITED` | 429 | any limit; `Retry-After` header |
-| `NOT_AVAILABLE` | 502 | cross-epic gateway stub (Epic-02/05/08) |
+| `NOT_AVAILABLE` | 502 | cross-epic gateway stub (Epic-02/05/08) or booking service failure; object storage not configured, failed or timed out; camp registration (`camp_submission_id`) until P4; player removal when links keep changing (retry) |
 | `AUDIT_UNAVAILABLE` | 503 | impersonation audit write failed (fail-closed, handler did not run) |
 | `INTERNAL_ERROR` | 500 | unhandled; generic message |
 
@@ -155,7 +155,7 @@ class TokenPair(BaseModel):
 class UserBrief(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: UUID
-    email: EmailStr
+    email: str                   # not EmailStr: child logins may hold child+<uuid>@users.invalid
     role: Role
     status: UserStatus
     email_verified: bool
@@ -270,7 +270,7 @@ class SwitchContextRequest(StrictRequest):
 
 **Response:** `TokenPair` (`trainer_id` = requested). The refresh token in the body lets the server rotate inside the same family: the old token becomes consumed (5 s grace applies), the new row stores the new `trainer_id`. The client must replace **both** tokens.
 **Validation:** link must be active (player: `trainer_player_links`; coach: `coach_profiles.is_active`; child: link on the child's own profile only) and the trainer user `active`.
-**Status codes:** 200; 401; 403 `FORBIDDEN` (trainer, super_admin); 404 `CONTEXT_NOT_LINKED`; 422.
+**Status codes:** 200; 401 `UNAUTHENTICATED`, `REFRESH_INVALID`, `REFRESH_REUSE_DETECTED`; 403 `FORBIDDEN` (trainer, super_admin); 404 `CONTEXT_NOT_LINKED`; 422.
 
 ### [TASK-001] POST /auth/password-reset/request (2026-12-14)
 
@@ -357,8 +357,18 @@ class RegistrationResult(BaseModel):
     already_linked: bool
 ```
 
-**Status codes:** 200; 201; 403 `LINK_EMAIL_MISMATCH`, `CHILD_CANNOT_REDEEM`, `EMAIL_NOT_VERIFIED`; 404 `SHARE_LINK_INVALID` (also an unowned `player_profile_ids` entry returns `NOT_FOUND`); 409 `ACCOUNT_EXISTS` (`details.action="login_then_redeem"`), `WRONG_LINK_KIND`, `COACH_ALREADY_ASSIGNED`; 422 (`player_profile_ids: []`); 429 (10/min per IP, P2-D18); 502 `NOT_AVAILABLE` (camp stub).
+**Status codes:** 200; 201; 401 (a present but invalid `Authorization` header is never treated as anonymous); 403 `PASSWORD_CHANGE_REQUIRED`, `LINK_EMAIL_MISMATCH`, `CHILD_CANNOT_REDEEM`, `EMAIL_NOT_VERIFIED`; 404 `SHARE_LINK_INVALID` (also an unowned `player_profile_ids` entry returns `NOT_FOUND`); 409 `ACCOUNT_EXISTS` (`details.action="login_then_redeem"`), `WRONG_LINK_KIND`, `COACH_ALREADY_ASSIGNED`; 422 `VALIDATION_ERROR` (missing `share_code` or anonymous account field, account field sent while signed in, `player_profile_ids: []` or sent by a coach), `WEAK_PASSWORD`; 429 (10/min per IP, P2-D18); 502 `NOT_AVAILABLE` (camp stub).
 **Notes:** lock is `SELECT … FOR UPDATE` on `share_links`; welcome + verification jobs enqueued after commit. A coach_unique code creates a coach (not player) account when the email matches `target_email`.
+
+**Contract rules (P2-D13..D19):**
+- `share_code` is required. Signup without it is not supported; `camp_submission_id` returns `502` until P4 (P2-D13).
+- One request model with optional fields (P2-D14). Anonymous callers must send `email`, `password`, `first_name`, `last_name`, `timezone`. A signed-in caller may send only `player_profile_ids`.
+- A signed-in parent links the own profile plus the listed dependents. `linked_player_profile_ids` holds what this call created or reactivated; `already_linked=true` means nothing changed, so no use is counted and no event or audit row is written (P2-D15).
+- A redemption that changes something writes audit `share_link.redeemed` (ids only) with the `registered` event (P2-D16); under impersonation the row records `act_user_id` (P2-D17).
+- `WRONG_LINK_KIND`: a non-player on `player_static` or a non-coach on `coach_unique` (P2-D12).
+- `CHILD_CANNOT_REDEEM` is checked before `EMAIL_NOT_VERIFIED`, because a child without a mailbox is never verified.
+- `ACCOUNT_EXISTS` also covers the lost race on the unique email constraint. On a coach link the `target_email` match is checked before the account lookup.
+- A new account stays unverified, also with a coach link, and a verification mail is sent (P2-D19).
 
 ### [TASK-001] POST /auth/impersonation/exit (2026-12-14)
 
@@ -376,8 +386,9 @@ class EmailChangeConfirm(StrictRequest):
     token: str = Field(min_length=20, max_length=200)
 ```
 
-**Response:** 204. Atomic consume + email swap in one transaction; the new email is marked verified; all other refresh families are revoked.
-**Status codes:** 204; 400 `TOKEN_INVALID`; 409 `EMAIL_TAKEN` (constraint translation, `uq_users_email`); 429.
+**Response:** 204. Atomic consume + email swap in one transaction; the new email is marked verified. The token lives 24 h.
+**Revocation (P2-D23):** confirm revokes **all** refresh families of the user (a public route has no current family) and supersedes open `password_reset` and `email_verify` tokens. An already issued access token stays valid until it expires (see `architect-architecture.md`, accepted gap).
+**Status codes:** 204; 400 `TOKEN_INVALID` (also when the account is no longer active); 409 `EMAIL_TAKEN` (constraint translation, `uq_users_email`); 422; 429.
 
 ---
 
@@ -427,8 +438,9 @@ class EmailChangeRequest(StrictRequest):
     current_password: str = Field(min_length=1, max_length=128)    # re-authentication
 ```
 
-**Response:** 202 `{"status": "accepted"}`. Supersedes open `email_change` tokens, stores the new email in `one_time_tokens.payload`, enqueues the email to the **new** address. The old email stays active until confirm. A taken target email still returns 202 (no oracle); the conflict surfaces at confirm as `EMAIL_TAKEN`.
-**Status codes:** 202, 401, 422, 429.
+**Response:** 202 `{"status": "accepted"}`. Supersedes open `email_change` tokens, stores the new email in `one_time_tokens.payload`, enqueues the email to the **new** address. The old email stays active until confirm. A taken target email still returns 202 (no oracle); the conflict surfaces at confirm as `EMAIL_TAKEN`. The current address (compared without case) returns 202 and sends nothing. A password change or password reset cancels a pending email change (P2-D23).
+**Limits (P2-D22):** 3 requests per hour per user. Wrong passwords count against the 5/min per-user login limiter, shared with `POST /me/password`; an exhausted limiter blocks the request.
+**Status codes:** 202; 401 `UNAUTHENTICATED`, `INVALID_CREDENTIALS`; 403 `PASSWORD_CHANGE_REQUIRED`, `IMPERSONATION_FORBIDDEN` (token carries `act`, P2-D20: the new address outlives the session and controls password reset), `CHILD_FORBIDDEN` (child login, P2-D21: a child mailbox would allow a password reset outside the parent's control); 422; 429.
 
 ### [TASK-001] POST /me/avatar/upload-url (2026-12-14)
 
@@ -451,7 +463,7 @@ class UploadUrlResponse(BaseModel):
     expires_at: datetime
 ```
 
-**Response:** `200 UploadUrlResponse`. **Status codes:** 200, 401, 403 `PASSWORD_CHANGE_REQUIRED`, 422, 502 `NOT_AVAILABLE` (object storage failed or timed out).
+**Response:** `200 UploadUrlResponse`. The key is `avatars/{user_id}/<32 hex>.<jpg|png|webp>`; the extension records the declared type (P2-D25). **Status codes:** 200, 401, 403 `PASSWORD_CHANGE_REQUIRED`, 422, 502 `NOT_AVAILABLE` (object storage not configured, failed or timed out).
 
 ### [TASK-001] POST /me/avatar/confirm (2026-12-14)
 
@@ -460,8 +472,8 @@ class ConfirmUploadRequest(StrictRequest):
     object_key: str = Field(min_length=1, max_length=255)
 ```
 
-**Response:** `200 ProfileResponse`. `ObjectStorage.confirm` checks size, magic bytes vs declared type, runs the virus-scan hook; only then `avatar_key` is saved.
-**Status codes:** 200; 404 `NOT_FOUND` (unknown key or key not issued to this user); 409 `INVALID_STATE_TRANSITION` (the avatar changed during this request); 422 `UPLOAD_REJECTED`; 502 `NOT_AVAILABLE` (object storage failed or timed out).
+**Response:** `200 ProfileResponse`. The service reads the object with `ObjectStorage.describe`, checks size and magic bytes against the declared type, then runs `ObjectStorage.scan`; only then `avatar_key` is saved. A rejected object is deleted (`422 UPLOAD_REJECTED` for size, type or scan, P2-D24). Confirming the current key again returns `200`.
+**Status codes:** 200; 401; 403 `PASSWORD_CHANGE_REQUIRED`; 404 `NOT_FOUND` (unknown key or key not issued to this user); 409 `INVALID_STATE_TRANSITION` (the avatar changed during this request); 422 `UPLOAD_REJECTED`, `VALIDATION_ERROR`; 502 `NOT_AVAILABLE` (object storage not configured, failed or timed out).
 
 ### [TASK-001] GET /me/contexts (2026-12-14)
 
@@ -518,7 +530,7 @@ class AvailabilityResponse(BaseModel):
 
 ```python
 class Certification(BaseModel):
-    name: str = Field(max_length=120)
+    name: str = Field(min_length=1, max_length=120)
     issuer: str | None = Field(default=None, max_length=120)
     year: int | None = Field(default=None, ge=1950, le=2100)
 
@@ -540,6 +552,7 @@ class UpdateCoachProfile(StrictRequest):
     is_public: bool | None = None
 ```
 
+Explicit `null` for `certifications` or `is_public` returns `422`.
 **Status codes:** 200; 401; 403; 404 (coach profile inactive); 422.
 
 ### [TASK-001] GET/POST /me/players, GET/PATCH/DELETE /me/players/{player_id} (2026-12-14)
@@ -591,8 +604,8 @@ class PlayerProfileResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: UUID
     display_name: str
-    birth_date: date
-    gender: Gender
+    birth_date: date | None              # nullable column; required for dependents (P2-D9)
+    gender: Gender | None
     school: str | None
     jersey_number: int | None
     skill_level: str | None              # free text until Q-01.01
@@ -606,9 +619,9 @@ class PlayerProfileResponse(BaseModel):
 | Endpoint | Query | Response | Status codes |
 |:---|:---|:---|:---|
 | `GET /me/players` | `cursor`, `limit` | `CursorPage[PlayerProfileResponse]` | 200, 401, 403 |
-| `POST /me/players` | `allow_duplicate: bool = false`; header `Idempotency-Key` optional | `201 PlayerProfileResponse` | 201; 403 `CHILD_FORBIDDEN`; 404 (unlinked `trainer_ids`); 409 `DUPLICATE_PLAYER`; 422 `VALIDATION_ERROR`, `INVALID_AGE` |
+| `POST /me/players` | `allow_duplicate: bool = false`; `Idempotency-Key` is ignored until P4 (P2-D4) | `201 PlayerProfileResponse` | 201; 403 `CHILD_FORBIDDEN`; 404 (unlinked `trainer_ids`); 409 `DUPLICATE_PLAYER`; 422 `VALIDATION_ERROR`, `INVALID_AGE` |
 | `GET /me/players/{player_id}` | - | `PlayerProfileResponse` | 200, 404 |
-| `PATCH /me/players/{player_id}` | - | `PlayerProfileResponse` | 200, 404; 409 `DUPLICATE_PLAYER` (name or birth date change collides with another dependent of the same owner); 422 `VALIDATION_ERROR`, `INVALID_AGE` |
+| `PATCH /me/players/{player_id}` | `allow_duplicate: bool = false` | `PlayerProfileResponse` | 200, 404; 409 `DUPLICATE_PLAYER` (name or birth date change collides with another dependent of the same owner); 422 `VALIDATION_ERROR`, `INVALID_AGE` |
 | `DELETE /me/players/{player_id}` | - | 204 (soft: links inactive, profile `is_active=false`) | 204; 403 `CHILD_FORBIDDEN`; 404; 409 `ACTIVE_COMMITMENTS`; 502 `NOT_AVAILABLE` (RSVP check via the Epic-02 gateway) |
 
 PATCH `/me/players/{player_id}` null rule: omitted fields are unchanged. Explicit `null` clears `school`, `jersey_number` and `emergency_contact`; `null` for `display_name`, `birth_date`, `gender` or `token_spend_requires_approval` returns `422 VALIDATION_ERROR` with `details[].field` naming the field. Implementation rule: a `field_validator` (not `model_validator`, which yields `field=null`) runs only for keys the client sent, so it rejects `null` for the four required fields while omitted fields stay untouched; the service applies only keys returned by `model_dump(exclude_unset=True)` (never `is None`) so explicit `null` on `school`/`jersey_number`/`emergency_contact` clears them. Test obligation: PATCH `{"school": null}` clears it, PATCH `{}` changes nothing.
@@ -627,7 +640,7 @@ class AddTrainerLinkRequest(StrictRequest):
 ```
 
 `POST` returns `201 TrainerLinkOut` (new) or `200` (already active). `DELETE` returns `204` and sets link `status=inactive`.
-**Status codes:** POST 200/201, 404; DELETE 204, 404, 409 `ACTIVE_COMMITMENTS`, 502 `NOT_AVAILABLE` (RSVP check via the Epic-02 gateway stub; stub returns no commitments).
+**Status codes:** POST 200/201, 403 `CHILD_FORBIDDEN`, 404; DELETE 204, 403 `CHILD_FORBIDDEN`, 404, 409 `ACTIVE_COMMITMENTS`, 502 `NOT_AVAILABLE` (RSVP check via the Epic-02 gateway stub; stub returns no commitments).
 
 ### [TASK-001] POST /me/players/{player_id}/login (2026-12-14)
 
@@ -701,7 +714,7 @@ class ShareLinkResponse(BaseModel):
     id: UUID
     code: str                         # 22 chars, secrets.token_urlsafe
     kind: ShareLinkKind
-    target_email: EmailStr | None
+    target_email: str | None          # not EmailStr: erasure writes an @invalid placeholder
     expires_at: datetime | None       # player_static: null; coach_unique: +7 d
     max_uses: int | None              # player_static: null; coach_unique: 1
     use_count: int
@@ -710,7 +723,7 @@ class ShareLinkResponse(BaseModel):
 ```
 
 `GET` query: `kind`, `is_active`, `cursor`, `limit`; `CursorPage[ShareLinkResponse]`. `DELETE` deactivates (`is_active=false`), returns 204, idempotent.
-**Status codes:** GET 200; POST 201, 409 `COACH_ALREADY_ASSIGNED`, 422; DELETE 204, 404; all 401/403.
+**Status codes:** GET 200; POST 201, 404, 409 `COACH_ALREADY_ASSIGNED`, 422; DELETE 204, 404; all 401/403.
 
 ### [TASK-001] GET /trainer/players/{player_id}/availability (2026-12-14)
 
@@ -842,7 +855,8 @@ class PublicBranding(BaseModel):
 
 ### [TASK-001] GET /public/coaches/{coach_id} (2026-12-14)
 
-**FR:** FR-043. Only when `is_public` and `is_active`, else `404`.
+**FR:** FR-043. **Auth:** none, rate limited per IP (300/min). `coach_id` is `coach_profiles.id`.
+Published only when the coach profile is `is_public` and `is_active` **and** both the coach user and the trainer user are `active`. Every other case is the same `404 NOT_FOUND`, so the response does not say which condition failed. The lookup is cross-tenant on purpose and returns only the fields below: no email, phone, user id or trainer id.
 
 ```python
 class PublicCoach(BaseModel):
@@ -854,7 +868,7 @@ class PublicCoach(BaseModel):
     trainer_business_name: str
 ```
 
-**Status codes:** 200, 404.
+**Status codes:** 200, 404 `NOT_FOUND`, 422 (`coach_id` is not a UUID), 429 `RATE_LIMITED`.
 
 ---
 
@@ -997,7 +1011,8 @@ Access token claims: `sub=target`, `act=admin`, `exp <= 60 min`, `jti`. The refr
 | P2 | POST | `/auth/switch-context`, `/auth/register`, `/auth/email-change/confirm` | player, coach / public |
 | P2 | GET | `/me/contexts` | player, coach |
 | P2 | GET, PUT | `/me/availability` | player, coach |
-| P2 | POST | `/me/email-change`, `/me/avatar/upload-url`, `/me/avatar/confirm` | any |
+| P2 | POST | `/me/email-change` | any except child login and impersonated |
+| P2 | POST | `/me/avatar/upload-url`, `/me/avatar/confirm` | any |
 | P2 | GET, PATCH | `/me/coach-profile` | coach |
 | P2 | GET, POST | `/me/players` | player |
 | P2 | GET, PATCH, DELETE | `/me/players/{player_id}` | player |
@@ -1012,7 +1027,7 @@ Access token claims: `sub=target`, `act=admin`, `exp <= 60 min`, `jti`. The refr
 | P3 | POST | `/admin/users/trainers`, `/admin/users/{user_id}/resend-invite`, `/deactivate`, `/reactivate`, `/impersonate` (TASK-003, delivered) | super_admin |
 | P3 | PATCH, DELETE | `/admin/users/{user_id}` (TASK-003, delivered) | super_admin |
 | P3 | POST | `/auth/impersonation/exit` (TASK-003, delivered) | impersonated |
-| P4 | POST | `/me/players/{player_id}/login` | player (parent) |
+| P2 | POST | `/me/players/{player_id}/login` (P2-D7) | player (parent) |
 | P4 | GET, POST | `/me/approvals`, `/me/approvals/{approval_id}/approve`, `/deny` | player (parent) |
 | P4 | GET, PATCH, POST | `/trainer/branding`, `/trainer/branding/logo/upload-url`, `/trainer/branding/logo/confirm` | trainer |
 | P4 | GET | `/public/trainers/{slug}/branding` | public |
@@ -1020,5 +1035,6 @@ Access token claims: `sub=target`, `act=admin`, `exp <= 60 min`, `jti`. The refr
 ## Open Items
 
 - Conv §5 and spec §9 were not available in the repository. `ErrorCode` in `src/core/errors.py` is the executable source of the catalogue above (39 codes; 41 after TASK-002 adds `TENANT_NOT_EMPTY` and `TARGET_NOT_ACTIVE`; `DELETE /trainer/players/{player_id}` adds no code). Reconcile with spec §9 when the source document is available.
-- `POST /me/players/{id}/login` is listed in P4 by phase, but the Players CRUD it depends on is P2. Kept in P4; revisit when planning P2.
+- ~~`POST /me/players/{id}/login` phase~~ resolved: delivered in P2 (P2-D7).
+- `P2-D<n>` ids refer to the decision table in `tasks/TASK-001/writing-plans-plan-p2.md`.
 - OI-02.2 (TASK-002): a trainer link blocked by `ACTIVE_COMMITMENTS` cannot be ended by the trainer, so erasure of that trainer stays blocked until the commitment passes or Epic-02 cancels it. Needs a policy from Epic-02 (cancel-and-refund path or a grace period). Not solved by this API.

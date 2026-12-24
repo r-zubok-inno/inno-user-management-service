@@ -1532,3 +1532,85 @@ The three test files do what Task 25 asks, and all gates pass. Removing any sing
 - Worktree: `uv run pytest -q` 862 passed, 1 warning; the three new files alone: 171 passed. `ruff check .` passed; `ruff format --check .` 210 files formatted; `mypy src tests` no issues in 206 files.
 - 16 mutations in a scratch copy. Detected by the new tests (11): six tenant filters, trainer router guards, unguarded `/me` route, two widened roles, child guard. Detected only by older tests (1): ending every trainer's link. Not detected (3): unguarded admin route, unguarded route under a new prefix, new `/me` route missing from the matrix. Partly detected (1): the password-change gate removed from all `/me` routes that use it; no email-change test failed.
 - DoD: the task's code is committed; only this review is uncommitted.
+
+---
+
+# Task 26 review: spec, manifest and README updates for P2 (uncommitted, worktree `epic-01-p2-part12`) — 2026-12-24
+
+## Summary
+The new text was compared with the code and no wrong statement was found in it. The endpoint sections are correct, but some general tables and comments of the API spec were not updated with them, so the spec contradicts itself in a few places. No critical issues; 1 major, 3 minor. No code changed.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- [ ] **General rows contradict the corrected endpoint sections** - `specs/api-designer-spec.md:22,84,103,1014`. A client developer who reads only the tables gets the old contract. `WRONG_LINK_KIND` is also named in the Task 26 list of corrections.
+  - Line 22, "Impersonation": lists only admin routes and child login as rejecting `act`. `POST /me/email-change` rejects it too (`src/api/v1/me/routes.py`, P2-D20).
+  - Line 84, `WRONG_LINK_KIND`: "coach_unique used by a non-coach". A non-player on `player_static` gets it too (P2-D12).
+  - Line 103, `NOT_AVAILABLE`: "cross-epic gateway stub". It also covers object storage that is not configured, failed or timed out, and camp registration.
+  - Line 1014, endpoint index: roles "any" for `/me/email-change`. Child logins and impersonated callers get `403`.
+
+  **Fix:** update the four rows. Add an `**Auth:**` line to the `POST /me/email-change` section, which has none.
+
+### Minor (Consider)
+- [ ] **The switch-context comment gives a weaker rule than the code** - `specs/api-designer-spec.md:268`. It says the refresh token "must belong to the same user". The code requires the same refresh family (`SessionService.rotate`, `family_id`), as the new architecture section says. A token from the user's other device gets `401 REFRESH_INVALID`.
+  **Fix:** "must belong to this session (same refresh family), else `401 REFRESH_INVALID`".
+- [ ] **The purge rule misses uploads that finish after the purge** - `specs/architect-architecture.md:533-540`. A presigned URL lives 10 minutes (`_UPLOAD_TTL`, `src/services/avatars.py`) and erasure does not cancel it. If the purge runs straight after erasure, a later upload leaves personal data under the erased user's prefix.
+  **Fix:** state that the purge runs, or runs again, after the upload URL lifetime has passed since `erased_at`.
+- [ ] **The error code count is out of date** - `specs/api-designer-spec.md:1036`. It says 39, then 41 codes; the catalogue and `ErrorCode` both have 42. This was so before Task 26.
+  **Fix:** remove the number.
+
+### Checked, not counted
+- The plan names `APP_PUBLIC_BASE_URL` for the README. That setting does not exist; the README correctly documents `FRONTEND_BASE_URL`.
+- The requested additions are present: email-change `403` codes, limit and revocation rules, the avatar purge prefix, and the public coach route.
+- After the avatar `409` the uploaded object is kept, so the client can confirm the same key again. The spec still does not say so (note from an earlier review).
+
+### Positive Notes
+- Decisions are referenced by `P2-D<n>` id instead of copying the plan's table.
+- The purge section gives the reasons for deleting by prefix, and records that the port has no such operation yet.
+- The architecture spec now says that the `smtp_email` and `s3_storage` modules do not exist.
+
+## Verification Evidence
+- `uv run pytest -q`: 866 passed, 1 warning. This includes the migration downgrade and upgrade round trip (`tests/integration/test_migrations.py`); the plan's `alembic` commands were not run separately.
+- `ruff check .` passed; `ruff format --check .` 210 files formatted; `mypy src tests` no issues in 206 files; `git diff --check` clean.
+- Error catalogue compared with `ErrorCode` by script: 42 codes each, no difference.
+- New statements compared by reading with the routes, schemas, services, repositories, models and ports they describe.
+- DoD "no uncommitted changes" is not met: the four documentation files and this review are uncommitted.
+
+---
+
+# Task 26 re-review: four stale rows in `api-designer-spec.md` (uncommitted, worktree `epic-01-p2-part12`) — 2026-12-24
+
+## Summary
+The Major finding of the Task 26 review is fixed. The four rows now match the code and the endpoint sections. The `IMPERSONATION_FORBIDDEN` and `CHILD_FORBIDDEN` rows are correct too. No critical or major issues; 5 minor, of which 4 are left over from the previous review. No code changed.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **`POST /me/email-change` still has no `**Auth:**` line** - `specs/api-designer-spec.md:433`. This was part of the previous fix. The restrictions appear only in the status codes and in the index.
+  **Fix:** add `**Auth:** Bearer, any role except a child login; not impersonated (P2-D20, D21).`
+- [ ] **The index row for child login omits the impersonation rule** - `specs/api-designer-spec.md`, Endpoint Index, `/me/players/{player_id}/login`. It says "player (parent)", while the email-change row now names the same restriction.
+  **Fix:** "player (parent), not impersonated".
+- [ ] **Open from the previous review: switch-context comment** - `specs/api-designer-spec.md:268`. It says "same user"; the code requires the same refresh family.
+- [ ] **Open from the previous review: purge timing** - `specs/architect-architecture.md`, "Avatar storage and purge". An upload that finishes after the purge is not covered (upload URL lifetime: 10 minutes).
+- [ ] **Open from the previous review: error code count** - `specs/api-designer-spec.md`, Open Items. It says 39, then 41; there are 42.
+
+### Checked, not counted
+- `NOT_AVAILABLE` says "booking service failure". `CommitmentGuard` (`src/services/commitments.py`) turns only a timeout into `502`; any other adapter exception would be a `500`. The current stub cannot fail, so nothing is wrong today. The Epic-02 adapter must raise `NOT_AVAILABLE` itself, or the guard must catch its error type.
+
+### Positive Notes
+- The `WRONG_LINK_KIND` row also records that a trainer or super_admin gets the code before the link lookup, which matches the check order in `RegistrationService.redeem`.
+- The `NOT_AVAILABLE` row includes the retry case of player removal, which the previous review had not listed.
+
+## Verification Evidence
+- Every place that raises `WRONG_LINK_KIND`, `NOT_AVAILABLE`, `IMPERSONATION_FORBIDDEN` or `CHILD_FORBIDDEN` in `src/` was compared with its catalogue row.
+- `uv run pytest -q`: 866 passed, 1 warning. `ruff check .` passed; `ruff format --check .` 210 files formatted; `mypy src tests` no issues in 206 files; `git diff --check` clean before this section was added.
+- DoD "no uncommitted changes" is not met: the documentation files and this review are uncommitted.
