@@ -1,9 +1,13 @@
 from asyncio import Event, create_task, wait, wait_for
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine, Iterator
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from secrets import token_urlsafe
 from uuid import UUID, uuid7
 
+from fastapi import FastAPI
+from fastapi.dependencies.models import Dependant
+from fastapi.routing import iter_route_contexts
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -25,6 +29,31 @@ from tests.fakes.queue import InMemoryJobQueue
 
 _BLOCKED_SECONDS = 0.3
 _TIMEOUT_SECONDS = 5
+
+
+@dataclass(frozen=True)
+class AppRoute:
+    method: str
+    path: str
+    calls: tuple[object, ...]  # every dependency callable in the route's tree
+
+
+def app_routes(app: FastAPI) -> list[AppRoute]:
+    """One entry per (method, path) of the app. A route without a dependency tree has no calls."""
+    # `app.routes` holds lazy router wrappers, so walking it directly would see no API route.
+    return [
+        AppRoute(method, context.path or "", calls)
+        for context in iter_route_contexts(app.routes)
+        for calls in (tuple(_dependency_calls(getattr(context, "dependant", None))),)
+        for method in sorted(context.methods or {"ANY"})
+        if method != "HEAD"
+    ]
+
+
+def _dependency_calls(dependant: Dependant | None) -> Iterator[object]:
+    for child in dependant.dependencies if dependant else []:
+        yield child.call
+        yield from _dependency_calls(child)
 
 
 async def create_user(
