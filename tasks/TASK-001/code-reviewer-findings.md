@@ -1301,3 +1301,56 @@ The endpoint follows the spec, FR-030 and decisions P2-D13..D19. The single 404 
 | `last_login_at` not set | not detected |
 
 - DoD "no uncommitted changes" is not met: 15 modified and 3 new files are uncommitted, plus this review.
+
+---
+
+# Task 22 review: redemption races and the trainer redeem deadlock (uncommitted on `b235583`, worktree `epic-01-p2-part8`) — 2026-12-24
+
+## Summary
+The deadlock fix is correct: a trainer is refused before the link lock, so they never hold their own row while waiting for another trainer's. The new tests fail when the code they protect is broken, with one exception. No critical issues; 1 major (a missing test, not a defect), 3 minor.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- [ ] **No test protects the caller row lock in `redeem`** - `src/services/registration.py:124`. With `get_for_update` replaced by `get_by_id` there, all 620 project tests still pass. `repeated_redeem_by_one_player_counts_once` (`tests/integration/test_registration_races.py:77`) does not cover it, because calls on one link are already serialised by the link row lock. The lock matters when one player without an own profile redeems two trainers' links at once. Probe, 15 rounds: with the lock all 30 calls succeed; without it 15 of 30 fail with an unhandled `IntegrityError` (a 500).
+  **Fix:** add a race test where one player without an own profile redeems links of two trainers in parallel. Assert both succeed and one own profile exists. One round may pass by luck, so repeat it, or hold the caller row in another transaction and assert that `redeem` waits.
+
+### Minor (Consider)
+- [ ] **The refusal order changed and is not documented** - `src/services/registration.py:135`, `specs/api-designer-spec.md:84`. A trainer or admin role with an unknown or expired code now gets `409 WRONG_LINK_KIND`; before it was `404 SHARE_LINK_INVALID`. This is reasonable and reveals nothing about the code. The spec still describes the error only as "coach_unique used by a non-coach", which also omits a coach using a player link.
+  **Fix:** update the spec row, and add a test for a trainer with an unknown code.
+- [ ] **The same-email race test checks only the returned codes** - `tests/integration/test_registration_races.py:64`. It would not notice a losing call that left a link or a use count behind. It also does not reach the `uq_users_email` conflict: all calls share one link, so its lock serialises them. That conflict is covered by `test__registration__lost_email_race_is_account_exists`.
+  **Fix:** also assert a use count of 1 and one `TrainerPlayerLink`. To exercise the real conflict, use links of two trainers.
+- [ ] **The deadlock test comment can mislead** - `tests/integration/test_registration_races.py:135`. The test does not create a deadlock; it proves that the caller does not wait for the trainer row. That is a sound, deterministic check, but the comment reads as if two trainers were racing.
+  **Fix:** say that the test checks the absence of the wait which makes the deadlock possible.
+
+### Still open from the Task 21 review
+Seen again while reading this code; not part of this change:
+- An unknown code still costs a password hash - `src/services/registration.py:97`.
+- The `redeem` docstring still promises idempotency that coach links do not have - `src/services/registration.py:120`.
+- The 201 response is still documented as a union - `src/api/v1/auth/routes.py:71`.
+
+### Positive Notes
+- The role check sits after the status, child and verification checks, so their error precedence is unchanged.
+- The `case _` branch stays, so a player or coach with the wrong link kind is still refused.
+- The deactivation race tests check both that the call waits and that it then fails.
+- Each caller has its own session and queue, and parallelism stays below the pool limit.
+
+## Verification Evidence
+- Worktree: `uv run pytest -q` 620 passed, 1 existing warning; `ruff check .` passed; `ruff format --check .` 200 files formatted; `mypy src tests` no issues in 196 files.
+- Race file run 5 more times: 7 passed each time, 7.2-7.8 s.
+- Mutations in a scratch copy. "Two files" means the race and registration service tests:
+
+| Change | Run against | Result |
+|---|---|---|
+| Early role check removed | two files | 1 failed: trainer redeem test (timeout) |
+| Target email checked after the account lookup | two files | 1 failed: new ordering test |
+| `FOR SHARE` on the trainer removed | two files | 1 failed: deactivation test, trainer case |
+| `FOR UPDATE` removed from `lock_redeemable` | two files | 1 failed: single-use link test |
+| Target email check removed from `redeem` | full suite | 1 failed: existing service test |
+| `EMAIL_TAKEN` not mapped to `ACCOUNT_EXISTS` | full suite | 1 failed: existing service test |
+| Caller row lock removed from `redeem` | full suite | not detected |
+
+- DoD "no uncommitted changes" is not met: 2 modified files and 1 new file are uncommitted, plus this review.

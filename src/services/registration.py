@@ -37,6 +37,7 @@ from src.services.share_links import is_code_shaped
 from src.services.token_issuer import OneTimeTokenIssuer
 
 _AUDIT_REDEEMED = "share_link.redeemed"
+_REDEEMER_ROLES = frozenset((Role.PLAYER, Role.COACH))
 
 
 @dataclass(frozen=True)
@@ -130,6 +131,9 @@ class RegistrationService:
                 )
             if not user.is_email_verified:
                 raise DomainError(ErrorCode.EMAIL_NOT_VERIFIED, "Verify your email first.")
+            # Before the link lock: a trainer holding their own row would deadlock with another.
+            if user.role not in _REDEEMER_ROLES:
+                raise _wrong_link_kind()
             link = await self._lock_link(code)
             match (user.role, link.kind):
                 case (Role.PLAYER, ShareLinkKind.PLAYER_STATIC):
@@ -146,9 +150,7 @@ class RegistrationService:
                     linked = []
                     changed = await self._join_as_coach(link, user.id)
                 case _:
-                    raise DomainError(
-                        ErrorCode.WRONG_LINK_KIND, "This link is for a different account type."
-                    )
+                    raise _wrong_link_kind()
             if changed:
                 await self._record_redemption(link, user.id, ctx, act_user_id=act_user_id)
         if changed:
@@ -340,6 +342,10 @@ def _account_exists() -> DomainError:
 
 def _invalid_link() -> DomainError:
     return DomainError(ErrorCode.SHARE_LINK_INVALID, "This link is not valid.")
+
+
+def _wrong_link_kind() -> DomainError:
+    return DomainError(ErrorCode.WRONG_LINK_KIND, "This link is for a different account type.")
 
 
 def _not_found() -> DomainError:
