@@ -115,6 +115,16 @@ async def notify_child_decision(ctx: Mapping[str, Any], *, approval_id: str) -> 
     await _send_notice(ctx, recipient, EmailTemplate.CHILD_DECISION, "approvals", approval_id)
 
 
+async def notify_parent_share_link_blocked(ctx: Mapping[str, Any], *, child_user_id: str) -> None:
+    session_factory: SessionFactory = ctx["session_factory"]
+    async with session_factory() as session, session.begin():
+        profile = await PlayerRepository(session).child_profile(UUID(child_user_id))
+        recipient = None
+        if profile is not None:
+            recipient = await _active_email(session, profile.owner_user_id)
+    await _send_notice(ctx, recipient, EmailTemplate.SHARE_LINK_BLOCKED, "players", child_user_id)
+
+
 async def expire_impersonation_sessions(ctx: Mapping[str, Any]) -> None:
     """Cron every 5 min. Cleanup only: `get_principal` already rejects an expired session."""
     clock: Clock = ctx["clock"]

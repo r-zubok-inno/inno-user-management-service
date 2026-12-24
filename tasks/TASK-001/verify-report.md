@@ -854,3 +854,30 @@
 - The charge marker stays set on an `approved` row.
 - Two texts are out of date (`writing-plans-plan-p4.md`, `models/approvals.py` comment).
 - CI and other Full-tier checks were not run.
+
+---
+
+## Verification Report: P4 Task 7, parent notice for blocked child share links
+
+**Tier:** Standard
+**Date:** 2026-12-24
+**Branch:** feature/epic-01-p4-part2 (uncommitted on `506fc53`)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | PENDING | Expected before commit: 10 modified files before this report, none untracked. `git diff --check` clean |
+| 2 | File naming | PASS | `tasks/` and `specs/` files are skill-prefixed (README, MANIFEST, `.task-counter` exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run pytest --cov=src`: 971 passed, 1 warning |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 223 files already formatted |
+| 7 | Types | PASS | `mypy .` and `mypy src tests`: no issues in 219 source files |
+| 8 | Coverage | PASS | 99% total; `registration.py` 98% (lines 155, 272, 323, 340 not run, none in the new notice code); `notify_parent_share_link_blocked` covered |
+| 9 | OWASP (manual) | PASS | No new route or input. Notice throttled per child, skipped under impersonation; DB engine hides and redacts parameters in logged errors. Not exhaustive |
+| 10 | GOLDEN-PRINCIPLES review | PASS | No blocking deviations seen in the diff |
+
+**Result:** PASS for commit (0 blocking issues; item 1 closes on commit)
+
+### Open items (non-blocking)
+- Re-review Minor: `RegistrationService.redeem` is long and nested one level deeper.
+- The `OSError` re-review Minor is closed by the `os_error` test case (passed in this run), but its box in `code-reviewer-findings.md` is still unchecked.

@@ -16,6 +16,7 @@ from src.jobs.identity_jobs import (
     expire_purchase_approvals,
     notify_child_decision,
     notify_parent_approval_request,
+    notify_parent_share_link_blocked,
     purge_erasure_ledger,
     purge_idempotency_keys,
     send_email_change,
@@ -428,6 +429,38 @@ async def test__notify_child_decision__mails_only_a_real_child_mailbox(
 
     await notify_child_decision(
         _ctx(session_factory_for_jobs, sender, settings, clock), approval_id=str(approval.id)
+    )
+
+    assert sender.sent == expected
+
+
+@mark.parametrize(
+    ("parent_email", "mails"),
+    [("parent@example.com", 1), ("child+2@users.invalid", 0)],
+)
+async def test__notify_parent_share_link_blocked__mails_only_the_parent(
+    db_session: AsyncSession,
+    settings: Settings,
+    clock: FrozenClock,
+    hasher: PasswordHasher,
+    session_factory_for_jobs: object,
+    parent_email: str,
+    mails: int,
+) -> None:
+    parent = await create_user(db_session, hasher, email=parent_email)
+    child_user = await create_user(db_session, hasher, email="kid@example.com")
+    await create_player_profile(db_session, parent, is_dependent=True, login_user=child_user)
+    sender = RecordingEmailSender()
+    expected = [
+        SentEmail(
+            parent_email,
+            EmailTemplate.SHARE_LINK_BLOCKED,
+            f"{settings.frontend_base_url}/players",
+        )
+    ][:mails]
+
+    await notify_parent_share_link_blocked(
+        _ctx(session_factory_for_jobs, sender, settings, clock), child_user_id=str(child_user.id)
     )
 
     assert sender.sent == expected

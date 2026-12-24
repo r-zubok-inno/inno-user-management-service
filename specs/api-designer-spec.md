@@ -71,7 +71,7 @@ Token failures (`401`) never say which check failed, except the specified codes.
 | `FORBIDDEN` | 403 | role not allowed, permission matrix cell |
 | `IMPERSONATION_FORBIDDEN` | 403 | impersonated principal on `/admin/*`, `POST /me/email-change` (P2-D20) or `POST /me/players/{player_id}/login` |
 | `CANNOT_IMPERSONATE_ADMIN` | 403 | impersonate a super_admin |
-| `CHILD_CANNOT_REDEEM` | 403 | child redeems ShareLink (the parent notification is deferred to P4, P2-D8) |
+| `CHILD_CANNOT_REDEEM` | 403 | child redeems ShareLink. The parent is emailed at most once per child per UTC day, only for a redeemable `player_static` code and not under impersonation; delivery is best effort and never changes the response (P4-D7) |
 | `CHILD_FORBIDDEN` | 403 | child on create or remove dependent, add or remove trainer link, create child login, `POST /me/email-change` (P2-D21), payment methods, purchases |
 | `LINK_EMAIL_MISMATCH` | 403 | coach_unique redeemed by another email |
 | `EMAIL_NOT_VERIFIED` | 403 | ShareLink redemption by authenticated unverified caller (Q-01.05) |

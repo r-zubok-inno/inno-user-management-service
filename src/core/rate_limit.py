@@ -24,6 +24,7 @@ PASSWORD_RESET_PER_EMAIL = RateRule("reset_email", 5, 3600)
 VERIFY_RESEND_PER_USER = RateRule("verify_resend_user", 3, 3600)
 EMAIL_CHANGE_PER_USER = RateRule("email_change_user", 3, 3600)  # decision P2-D22
 RESEND_INVITE_PER_TARGET = RateRule("resend_invite_target", 3, 3600)
+SHARE_BLOCKED_NOTICE_PER_CHILD = RateRule("share_blocked_notice", 1, 86400)  # P4-D7
 DEFAULT_PER_PRINCIPAL = RateRule("default_principal", 300, 60)
 DEFAULT_PER_IP = RateRule("default_ip", 300, 60)  # decision A3
 

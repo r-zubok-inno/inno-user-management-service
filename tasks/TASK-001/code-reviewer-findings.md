@@ -1878,3 +1878,100 @@ The three requested fixes are correct and tested. No critical or major issues; 5
 - The leftover open row, the exception from `cancel` and the marker on an approved row were reproduced with a temporary test file, which was removed afterwards.
 - No source or test file was changed by this review.
 - DoD "no uncommitted changes" is not met: the fixes, migration `0006`, the tests and the task documents are uncommitted.
+
+---
+
+# P4 Task 7 review: throttled parent notice for child share-link attempts (uncommitted on `506fc53`, worktree `epic-01-p4-part2`) — 2026-12-24
+
+## Summary
+The change follows the plan and is correct on the main path: the child still gets `403 CHILD_CANNOT_REDEEM`, and the parent notice is queued in a second transaction because the refusal rolls back the first. No critical or major issues; 6 minor. Decide the first one before merge: it lets a child switch the notice off.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [x] **An invalid code uses up the daily notice** - `src/services/registration.py:228-245`. The limiter runs before `find_redeemable`. Reproduced: one well-shaped unknown code, then a valid code, queues 0 notices. A child can repeat this every day, and an expired link has the same effect by accident. The plan accepts this and names the alternative.
+  **Fix:** look up the link first and call `hit` only for a redeemable code. This costs one more query per blocked attempt, and those are already rate limited. Add the invalid-then-valid case as a test.
+- [x] **A database error in the notice replaces the `403`** - `src/services/registration.py:164-167, 238-245`. The docstring says "best effort", but only `RedisError` is handled. Reproduced: an `OperationalError` from `find_redeemable` leaves `redeem` instead of `CHILD_CANNOT_REDEEM`, and the daily slot is already used, so a retry sends no notice.
+  **Fix:** also catch `SQLAlchemyError` around the second transaction, log `share_link.notice_skipped` and return. Add a test.
+- [x] **The limit is per UTC day, not per 24 h** - `src/core/rate_limit.py:27, 59-63`. `RateLimiter` uses fixed windows, so 86400 s windows start at 00:00 UTC. Reproduced: attempts at 23:59 and 00:01 queue 2 notices. P4-D7 says "once per child per 24 h". The flood protection still holds.
+  **Fix:** change P4-D7 to "per UTC day", or use a `SET NX EX 86400` key.
+- [x] **An admin who impersonates the child triggers the parent mail** - `src/services/registration.py:166`. `act_user_id` is not checked. Reproduced: 1 notice queued. The parent is told about an attempt the child did not make, and the child's slot is used.
+  **Fix:** skip the notice when `act_user_id` is set, or record that this is intended.
+- [x] **A coach invitation also triggers the notice** - `src/services/registration.py:240`. `find_redeemable` accepts both link kinds. Reproduced with a `coach_unique` link. The parent cannot use such a link for the child.
+  **Fix:** notify only for `ShareLinkKind.PLAYER_STATIC`, or state in P4-D7 that every kind counts.
+- [x] **The API spec is out of date** - `specs/api-designer-spec.md:74` still says that the parent notification is deferred to P4. The final P4 documentation task does not list this row.
+  **Fix:** update the row here or add it to that task.
+
+### Checked, not counted
+- A failed enqueue is logged in `ArqJobQueue.flush` and does not change the `403`; the notice is then lost for the day.
+- The job reads the parent's address at send time and skips an inactive parent, a synthetic address and a removed child profile.
+- The job is registered in `WorkerSettings`; `keep_result = 0` lets the same `job_id` be queued again the next day.
+- The mail links to `/players` and does not name the child. This is the current `EmailSender` contract.
+
+### Positive Notes
+- The limiter key hashes the child id, and the response does not reveal whether the code was valid.
+- The tests cover the throttle, the next day, an unknown code and a Redis outage.
+
+## Verification Evidence
+- `uv run pytest -q`: 966 passed, 1 warning (JWT test key length).
+- `ruff check .` passed; `ruff format --check .` 223 files formatted; `mypy .` no issues in 219 files; `git diff --check` clean before this section was added.
+- The first five findings were reproduced with a temporary test file, which was removed afterwards.
+- No source or test file was changed by this review.
+- DoD "no uncommitted changes" is not met: the change is uncommitted.
+
+### Resolution (2026-12-24)
+- All 6 minor findings are fixed. The window stays fixed (`RateLimiter` unchanged); P4-D7 now says "per UTC day".
+- The notice is sent only for `player_static` links and never for an impersonated attempt.
+- `OSError` is caught together with `RedisError` and `SQLAlchemyError`.
+
+---
+
+# P4 Task 7 re-review: fixes for the parent-notice findings (uncommitted on `506fc53`, worktree `epic-01-p4-part2`) — 2026-12-24
+
+## Summary
+All 6 findings of the previous review are fixed, and the fixes match P4-D7 and the API spec row. No critical or major issues; 2 new minor ones, neither blocks the merge.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **The `OSError` branch has no test** - `src/services/registration.py:248`. The outage tests raise `redis.ConnectionError` and `OperationalError`; no test raises `OSError`, so removing it from the `except` would go unnoticed and a refused database connection would replace the `403`.
+  **Fix:** parametrise `test__redeem__child_refusal_survives_a_database_error_and_keeps_the_notice` over `OperationalError(...)` and `ConnectionRefusedError()`.
+- [ ] **`redeem` is long and now nested one level deeper** - `src/services/registration.py:119-175`. The whole transaction body, including the `match`, sits inside `try` / `async with`.
+  **Fix:** move the transaction body to a private method, as `register` does with `_create_account`. `redeem` then keeps the error handling and the cache invalidation.
+
+### Previous findings
+| Finding | Status | Evidence |
+|:---|:---|:---|
+| Invalid code uses up the notice | Fixed | `find_redeemable` runs before `hit`; invalid-then-valid test |
+| Database error replaces the `403` | Fixed | `SQLAlchemyError` and `OSError` caught and logged; the test also shows that the slot is kept |
+| Per UTC day, not per 24 h | Fixed | P4-D7 and the spec row say "per UTC day"; the limiter is unchanged |
+| Impersonated attempt mails the parent | Fixed | `act_user_id is None` check; the route passes `principal.act`; test |
+| Coach link mails the parent | Fixed | `PLAYER_STATIC` check before the limiter; test |
+| API spec row out of date | Fixed | `specs/api-designer-spec.md:74` |
+
+### Checked, not counted
+- If the enqueue fails after the limiter hit, the notice is lost until the next UTC day. The spec says "best effort", and `ArqJobQueue.flush` logs the failure.
+- The Redis call now runs inside a read transaction that holds no row locks.
+- `except A, B, C:` without parentheses is valid here: the project requires Python 3.14.
+
+### Positive Notes
+- The bare `raise` returns the original refusal, so a failed notice cannot change the response.
+- The log entry holds the child id, not the share code.
+
+## Verification Evidence
+- `uv run pytest -q`: 970 passed, 1 warning (JWT test key length).
+- `ruff check .` passed; `ruff format --check .` 223 files formatted; `mypy src tests` no issues in 219 files; `git diff --check` clean before this section was added.
+- No source or test file was changed by this review.
+- DoD "no uncommitted changes" is not met: the change is uncommitted.
