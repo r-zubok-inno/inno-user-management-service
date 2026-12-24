@@ -3,7 +3,12 @@ from datetime import timedelta
 from uuid import UUID
 
 from src.core.errors import DomainError, ErrorCode
-from src.core.ports import PresignedUpload, StoredObject
+from src.core.ports import (
+    ChargeState,
+    PresignedUpload,
+    PurchaseNotChargedError,
+    StoredObject,
+)
 
 
 class NoCommitmentsRsvpGateway:
@@ -27,7 +32,10 @@ class UnavailablePurchaseGateway:
         amount_cents: int | None,
         token_amount: int | None,
     ) -> None:
-        raise DomainError(ErrorCode.NOT_AVAILABLE, "Purchases are not available yet.")
+        raise PurchaseNotChargedError(ErrorCode.NOT_AVAILABLE, "Purchases are not available yet.")
+
+    async def cancel(self, *, approval_id: UUID) -> ChargeState:
+        return ChargeState.NOT_CHARGED
 
 
 class UnconfiguredObjectStorage:

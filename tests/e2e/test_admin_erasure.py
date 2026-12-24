@@ -388,3 +388,27 @@ async def test__erase_parent__expires_approvals_and_drops_notes_and_idempotency_
         (ApprovalStatus.EXPIRED, None),
     ]
     assert list(keys) == []
+
+
+async def test__erase_parent__expires_a_marked_approval_and_keeps_the_marker(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    clock: FrozenClock,
+) -> None:
+    expected_marked_at = clock.now()
+    headers = await _admin(client, db_session, hasher)
+    trainer = await create_trainer(db_session, hasher)
+    parent = await create_user(db_session, hasher, email=_PARENT_EMAIL)
+    kid = await create_player_profile(db_session, parent, is_dependent=True)
+    approval = await create_approval(db_session, trainer, kid, requested_at=clock.now())
+    async with db_session.begin():
+        approval.charge_unconfirmed_at = expected_marked_at
+        db_session.add(approval)
+
+    response = await client.request("DELETE", f"{_USERS}/{parent.id}", json={}, headers=headers)
+
+    assert response.status_code == HTTPStatus.OK, response.text
+    statement = select(PurchaseApproval.status, PurchaseApproval.charge_unconfirmed_at)
+    rows = await read(db_session, lambda s: s.execute(statement))
+    assert [tuple(row) for row in rows] == [(ApprovalStatus.EXPIRED, expected_marked_at)]

@@ -68,6 +68,8 @@ class PurchaseApproval(TimestampMixin, Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     responded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     parent_note: Mapped[str | None] = mapped_column(String(500))  # scrubbed on erasure
+    # Set while the charge outcome is unknown: the row must not be denied or expired.
+    charge_unconfirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class IdempotencyKey(TimestampMixin, Base):

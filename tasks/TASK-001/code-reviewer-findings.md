@@ -1614,3 +1614,267 @@ The Major finding of the Task 26 review is fixed. The four rows now match the co
 - Every place that raises `WRONG_LINK_KIND`, `NOT_AVAILABLE`, `IMPERSONATION_FORBIDDEN` or `CHILD_FORBIDDEN` in `src/` was compared with its catalogue row.
 - `uv run pytest -q`: 866 passed, 1 warning. `ruff check .` passed; `ruff format --check .` 210 files formatted; `mypy src tests` no issues in 206 files; `git diff --check` clean before this section was added.
 - DoD "no uncommitted changes" is not met: the documentation files and this review are uncommitted.
+
+---
+
+# P4 Tasks 1-6 review: purchase approvals (`a711122..b1b43f4`, worktree `epic-01-p4-part1`) — 2026-12-24
+
+## Summary
+The change follows the plan and TASK-002 R-03: committed lazy expiry, one effect under parallel approvals, scoped `404`, and a child guard on every route. No critical issues. 3 major issues, all about money moving when it should not; 7 minor. None can charge anyone today, because `UnavailablePurchaseGateway` always answers `502` and no code calls `ApprovalService.request` yet. Fix them before an Epic-02/05 adapter is connected.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- [x] **One token purchase can be charged twice** - `src/services/approvals.py:99-100`. When the child's flag is off, `request` returns `None` ("the caller may charge") before it looks for an open approval. Sequence: the child requests (row `pending`), the parent turns the flag off, the child buys the same subject again (`None`, the caller charges), the parent approves the old row, and the gateway charges again. Idempotency by `approval_id` does not help, because the direct charge has no approval id. Reproduced: `request` returned `None`, then `approve` called the gateway.
+  **Fix:** call `find_pending` before the flag check. If an open row exists, return it, or close it in the same transaction before returning `None`. Add a test.
+- [x] **A purchase can be recorded as denied after it was charged** - `src/services/approvals.py:276-286`. After the 5 s timeout the outcome at the gateway is unknown, but the row goes back to plain `pending`. The parent can then deny it, or it can expire. A failed commit after a successful gateway call has the same effect. P4-D2 covers only a repeated approve. Reproduced with a gateway that charges and then hangs: one charge, final status `denied`.
+  **Fix:** decide this before the real adapter. Either commit an "approval in progress" marker before the call, which blocks deny and expiry until the outcome is known, or add a cancel/status operation to `PurchaseGateway` that deny and expiry must use. Record the decision next to P4-D2.
+- [x] **The no-approval path skips the trainer link check** - `src/services/approvals.py:99-102`. With the flag off, `request` returns `None` for a trainer the child is no longer linked to, or one that is inactive. The same request with the flag on gives `404`. The docstring tells the caller it may charge, which contradicts the reason for P4-D3. Reproduced with an inactive link.
+  **Fix:** move the `_is_linked` check above the flag check, and add a test.
+
+### Minor (Consider)
+- [ ] **A repeated request ignores changed terms** - `src/services/approvals.py:104-109`. The open row is matched on player and subject only. A repeat with another amount, currency type or trainer returns the old row: a request for 9900 cents returned the row for 100. The parent approves the old amount.
+  **Fix:** compare the terms; on a difference expire the old row and create a new one, or raise a conflict.
+- [ ] **A zero or negative amount gives a raw `IntegrityError`** - `src/services/approvals.py:86`. Only "exactly one amount" is checked; the database constraint catches the rest. Reproduced with 0.
+  **Fix:** also raise `ValueError` when the amount is not positive.
+- [ ] **The child's email links to a page the child cannot use** - `src/jobs/identity_jobs.py`, `notify_child_decision`. The link is `/approvals`, but every `/me/approvals` route answers `CHILD_FORBIDDEN` to a child. The plan specifies this link.
+  **Fix:** choose a page that a child can open.
+- [ ] **Erasure expires approvals without an audit row** - `src/repositories/erasure.py`, `scrub_approvals`. The lazy path and the sweeper both write `approval.expired`; erasure does not.
+  **Fix:** return the ids and record them with `trigger=erasure`, or document that `user.erased` covers them.
+- [ ] **`reserve` can fail if the nightly purge deletes the key at that moment** - `src/repositories/idempotency.py`, `reserve`. If the purge commits between the insert conflict and the select, `scalar_one()` raises and the client gets a `500`. Found by reading, not reproduced; the window is very small.
+  **Fix:** use `scalar_one_or_none()` and retry the insert once.
+- [ ] **`_apply` has nine parameters, passed by position** - `src/services/approvals.py:196-223`. Four of them are neighbouring strings, so a swap would pass type checking.
+  **Fix:** group them in a frozen dataclass.
+- [ ] **Two concurrency cases have no test** - `tests/integration/test_approval_races.py`. The race test uses ten different keys. Parallel calls with the same key, and two parallel `request` calls for one subject, are not covered. The parent row lock should serialise both.
+
+### Checked, not counted
+- Lock order: `request` and decisions take the parent row first, like erasure. No lock cycle was found with child removal, link changes, trainer deactivation or the sweeper.
+- `NOTIFY_PARENT_SHARE_LINK_BLOCKED` and `SHARE_LINK_BLOCKED` are not used yet; they belong to Task 7.
+- P4-D3, D4 and D6 are still marked CONFIRM in the plan.
+- The specs do not yet list `INVALID_STATE_TRANSITION`, `CHILD_FORBIDDEN` or `IDEMPOTENCY_KEY_REUSED` for these routes. That is Task 12.
+
+### Positive Notes
+- The expiry boundary (`expires_at == now`) is the same in the list, the decision and the sweeper, and it is tested at exactly 48 h.
+- Failed decisions release the idempotency key, so a `502` can be retried with the same key.
+- Impersonated decisions record the admin, also when the row expires lazily, with tests for both.
+- Erasure removes the parent's notes and the stored responses that contain them.
+
+## Verification Evidence
+- `uv run pytest -q`: 928 passed, 1 warning. `ruff check .` passed; `ruff format --check .` 222 files formatted; `mypy src tests` no issues in 218 files; `git diff --check` clean.
+- The three major issues, the changed-terms case and the zero-amount case were reproduced with a temporary test file, which was removed afterwards.
+- No source or test file was changed by this review.
+- DoD "no uncommitted changes" is not met: `tasks/TASK-001/writing-plans-plan-p4.md` is untracked, and this review is uncommitted.
+
+---
+
+# P4 Tasks 1-6 fix review: flag-off order, trainer link check, timeout marker (uncommitted, on top of `b1b43f4`) — 2026-12-24
+
+## Summary
+Two of the three major findings are fixed: the open row is looked up before the flag check, and the trainer link is checked on both paths. The third, a purchase recorded as denied after it was charged, is fixed only when the service's own 5 s timeout fires. No critical issues; 2 major and 5 minor. As before, nobody can be charged today, because the stub gateway always answers `502` and nothing calls `ApprovalService.request`. Fix both major issues before an Epic-02/05 adapter is connected.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- [ ] **A charged purchase can still be recorded as denied when the adapter reports the failure** - `src/services/approvals.py:295-308`, `src/core/ports.py:66-71`. The marker is set only on `TimeoutError`. The port tells adapters to raise `DomainError(NOT_AVAILABLE)` on failure, so an adapter that maps its own read timeout or a dropped connection to that error causes a rollback with no marker. Reproduced with a gateway that charges and then raises `NOT_AVAILABLE`: one charge, no marker, deny succeeds, final status `denied`.
+  **Fix:** make the port separate "declined, nothing charged" from "outcome unknown", for example with two exception types. Treat every unknown outcome like the timeout. The stub must report "nothing charged", otherwise every approve today would set the marker.
+- [ ] **A marked row can stay open forever** - `src/services/approvals.py:245-262, 286-294`. Only a successful approve ends the marked state. Two cases reproduced, both with no charge made:
+  1. After the timeout the trainer link ends. Approve and deny both answer `409 INVALID_STATE_TRANSITION`.
+  2. After the timeout the gateway definitively declines the retry (for example "event is full"). The marker stays, so deny answers `409` as well.
+
+  Thirty days later both rows were still `pending`. The sweeper skips them, the parent sees them in the pending list, and the deny message says "Approve again to confirm it", which cannot work. While the link is active, a repeated request for that subject also returns the stuck row.
+  **Fix:** clear the marker when the gateway reports that nothing was charged. For an ended link, add a status or cancel operation to `PurchaseGateway` and use it to resolve the row; skipping the link check on a retry could charge for a relationship that has ended. Until that operation exists, record who resolves such rows and how.
+
+### Minor (Consider)
+- [ ] **The timeout now commits the caller's transaction, which is unsafe for an adapter that shares its session** - `src/services/approvals.py:246-257`. The API spec says approve calls the owning service "in the same transaction". With a test gateway on the same session, a write made before the timeout was committed although the purchase was unfinished. When the timeout interrupted a running query, the result was a raw `PendingRollbackError` instead of `502`. The current port has no session parameter, so this needs a future adapter to happen.
+  **Fix:** state in the port docstring that the adapter must not use the caller's session, and correct the API spec sentence.
+- [ ] **A second timeout overwrites the first marker time** - `src/services/approvals.py:247`. Reconciliation needs the time of the first uncertain call; only the audit log keeps it.
+  **Fix:** set the marker only when it is `None`.
+- [ ] **The marker stays set after a successful retry** - `src/services/approvals.py:269-270`. An `approved` row still looks unconfirmed, so a reconciliation query must also filter by status, and the column comment does not say so.
+  **Fix:** clear it on approval (the audit row keeps the history), or document the rule.
+- [ ] **The parent cannot see that a payment is unconfirmed** - `ApprovalView`, `src/services/approvals.py:41-54`. The list shows a normal `pending` row, possibly with `expires_at` in the past, and deny fails unexpectedly.
+  **Fix:** expose a flag such as `is_charge_unconfirmed`, or record that the UI relies on the `409`.
+- [ ] **Three marker behaviours have no test** - erasure of a marked row (the spec says the marker is kept), the audit actor for an impersonated approve that times out, and a repeated timeout.
+
+### Status of the previous review
+- Major 1 (flag-off order): fixed. Major 3 (trainer link check): fixed. Both have tests.
+- Major 2 (denied after charge): partly fixed; see the first major issue above. Its checkbox in the previous section is ticked too early.
+- Minor "two concurrency cases have no test": fixed. The other 6 minor findings are still open.
+
+### Checked, not counted
+- The expiry rule matches in `effective_status`, the list and the sweeper, including the marker.
+- Migration `0006` adds one nullable column without a default, so it needs no table rewrite. The downgrade drops the marker data.
+- A failed commit after a successful call, and a cancelled request, leave no marker. The architecture spec records this as a known gap for Epic-05.
+
+### Positive Notes
+- The error is returned, not raised, so the marker and its audit row are committed. This follows the existing commit-then-raise rule.
+- The strict xfail markers were removed and the tests kept, so the original bugs are now guarded.
+- The retry test covers deny, sweeper, both lists, a repeated request and the final approve after 48 h.
+
+## Verification Evidence
+- `uv run pytest -q`: 939 passed, 1 warning (JWT test key length), no xfail left. `ruff check .` passed; `ruff format --check .` 223 files formatted; `mypy .` no issues in 219 files; `git diff --check` clean before this section was added.
+- Both major issues and the shared-session case were reproduced with a temporary test file, which was removed afterwards.
+- No source or test file was changed by this review.
+- DoD "no uncommitted changes" is not met: the fix, migration `0006`, the tests and the task documents are uncommitted.
+
+---
+
+# P4 Tasks 1-6 second fix review: unknown gateway outcomes and `PurchaseGateway.cancel` (uncommitted, on top of `b1b43f4`) — 2026-12-24
+
+## Summary
+Both major findings of the previous review are fixed. Every gateway failure except `PurchaseNotChargedError` now sets the marker, and a declined retry or an ended link can clear it. One new major issue remains: while the trainer link is active, a parent can leave the marked state only by approving again, which can take a payment they no longer want. No critical issues; 1 major and 4 new minor. Nobody can be charged today, because the stub gateway always answers `502` and nothing calls `ApprovalService.request`. Fix the major issue before an Epic-02/05 adapter is connected.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- [ ] **After an unknown outcome the parent cannot refuse, and approving again can make a new charge long after 48 h** - `src/services/approvals.py:273-277, 306-317, 373`. Deny on a marked row always answers `409` with "Approve again to confirm it". With an active link, that approve calls `complete`, not a status check. If the first attempt never reached the gateway, it makes the first real charge. The marker also turns off expiry, so BR-009 (48 h) no longer limits it. Reproduced: the connection dropped before any charge; 30 days later deny answered `409`, and approve charged the purchase (0 charges before, 1 after).
+  **Fix:** let deny on a marked row call `PurchaseGateway.cancel`. `NOT_CHARGED`: clear the marker and deny. `CHARGED`: record the row as approved and answer `409`, so the parent knows the payment exists. Unknown: keep the marker and answer `502`. For approve on a marked row past `expires_at`, also use `cancel` instead of `complete`. Update R-03, P4-D2 and the deny message.
+
+### Minor (Consider)
+- [ ] **The port does not say what `complete` must do after `cancel`** - `src/core/ports.py:97-102`, `tests/fakes/purchases.py:41-44`. `cancel` promises that no charge can happen later, but the service leaves the row `pending`. If the trainer link becomes active again within 48 h, approve calls `complete` for the cancelled id. Reproduced with the fake: it charged after `NOT_CHARGED`. An adapter that keeps the promise would decline every approve, and the child's repeated request would return this row until it is denied or expires.
+  **Fix:** close the row after `NOT_CHARGED`, or state in the port that `complete` then raises `PurchaseNotChargedError`. Make the fake follow the rule. State also that `cancel` can be repeated, because the commit after it can fail.
+- [ ] **Any answer from `cancel` other than `CHARGED` counts as "not charged"** - `src/services/approvals.py:335-337`. An adapter that returned `None` cleared the marker (reproduced). Type checking normally prevents this, but the default is the unsafe one.
+  **Fix:** clear the marker only for `ChargeState.NOT_CHARGED`; treat anything else as unknown.
+- [ ] **A failing `cancel` has no test** - `src/services/approvals.py:333-334` is not run by the suite. A temporary test showed the correct result for an exception and for a timeout: `502`, and the marker stays.
+  **Fix:** add both cases.
+- [ ] **The API spec contradicts the port** - `specs/api-designer-spec.md:690-691`. It still says approve calls the owning service "in the same transaction", while the port now forbids the caller's session. The new `409` text also describes only a refused approve after an ended link; approve can now answer `200` there when the earlier charge is confirmed.
+  **Fix:** correct both sentences.
+
+### Status of the previous review
+- Major 1 (adapter-reported failure set no marker): fixed, tested with `NOT_AVAILABLE` and `ConnectionError` after a charge.
+- Major 2 (marked row open forever): both reproduced cases are fixed and tested. A row that nobody retries stays `pending`; R-03 assigns it to Epic-05 reconciliation.
+- Minor "second timeout overwrites the first marker time": fixed, without a test.
+- Minor "adapter that shares the session": the port docstring is fixed, the API spec is not (see above).
+- Still open: the marker stays set after a successful retry; the parent cannot see that a payment is unconfirmed; no tests for erasure of a marked row, the audit actor of an impersonated unknown outcome, or a repeated unknown outcome.
+- The other 6 minor findings of the first P4 review are still open.
+
+### Checked, not counted
+- The broad `except Exception` covers only the gateway call, so database errors are not mistaken for an unknown charge. The log has the error type, not the adapter's message.
+- A first-attempt `PurchaseNotChargedError` rolls back, so today's stub leaves the row `pending`, unmarked and deniable.
+- `effective_status`, the list and the sweeper still use the same expiry rule.
+- A cancelled request and a commit that fails after a charge still leave no marker; R-03 records this gap.
+
+### Positive Notes
+- The safe default is right: an adapter must state that nothing was charged, and everything else blocks deny and expiry.
+- An ended link never leads to a new charge, but a charge that already happened is still recorded as approved.
+- The outcome changes are audited as `approval.charge_unconfirmed` and `approval.charge_not_taken`.
+
+## Verification Evidence
+- `uv run pytest -q`: 944 passed, 1 warning. Coverage 99% total, `services/approvals.py` 97% (lines 97, 108, 320, 333-334, 342 not run).
+- `ruff check .` passed; `ruff format --check .` 223 files formatted; `mypy .` no issues in 219 files; `git diff --check` clean before this section was added.
+- The major issue, the approve after `cancel` and the `None` answer were reproduced with a temporary test file, which was removed afterwards.
+- No source or test file was changed by this review.
+- DoD "no uncommitted changes" is not met: the fixes, migration `0006`, the tests and the task documents are uncommitted.
+
+---
+
+# P4 Tasks 1-6 third fix review: deny and overdue approve settle through `cancel` (uncommitted, on top of `b1b43f4`) — 2026-12-24
+
+## Summary
+The open major finding is fixed. Deny on a marked row now calls `PurchaseGateway.cancel`, and approve after `expires_at` no longer calls `complete`, so neither can start a new charge. No critical or major issues; 5 minor. Fix the first two before an Epic-02/05 adapter is connected. Nobody can be charged today, because the stub gateway always answers `502` and nothing calls `ApprovalService.request`.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **A plain string `"charged"` from `cancel` is treated as "not charged"** - `src/services/approvals.py:261, 357, 365`. `ChargeState` is a `StrEnum`, so the new guard (`charge not in (...)`) accepts the string by equality, but the later checks use `is` and miss it. Reproduced: one charge, `cancel` returned `"charged"`, the row ended as `denied` with the marker cleared. Type checking prevents this only when the adapter is fully typed.
+  **Fix:** guard with `isinstance(charge, ChargeState)`, and add the string case to `test__deny__unrecognised_cancel_answer_keeps_the_row_marked`.
+- [ ] **Approve can still charge an id that was already cancelled** (open from the second fix review) - `src/core/ports.py:100-106`, `src/services/approvals.py:325-331`, `tests/fakes/purchases.py`. After an ended link and `NOT_CHARGED`, the row stays `pending`. When the link became active again within 48 h, approve called `complete` and the fake charged (reproduced). The port promises that no charge can happen after `NOT_CHARGED`, but does not say what `complete` must then do. A commit that fails after deny's `cancel` leads to the same call.
+  **Fix:** state in the port that `complete` after `NOT_CHARGED` raises `PurchaseNotChargedError`, and make the fake do so; or close the row when `cancel` answers `NOT_CHARGED`.
+- [ ] **The port does not say how `cancel` reports failure** - `src/core/ports.py:86-87`. The class docstring says to raise `PurchaseNotChargedError` when nothing was charged, without limiting it to `complete`. If `cancel` raises it, the service treats the outcome as unknown: `502`, marker kept (reproduced). This is safe, but the row stays stuck for as long as the adapter answers that way.
+  **Fix:** say that `cancel` reports this only through `ChargeState.NOT_CHARGED`, or accept the exception as `NOT_CHARGED`.
+- [ ] **`_apply` now mixes the deny settlement with the general flow** - `src/services/approvals.py:223-290`. It has nine parameters and handles the `cancel` answers inline, while approve does the same in `_complete_purchase` and `_settle_without_charging`. The `charge_not_taken` step exists twice (lines 271-272 and 305-306).
+  **Fix:** move the deny branch into its own method and group the actor fields in a frozen dataclass (also covers the open nine-parameter finding).
+- [ ] **P4-D2 in the plan is out of date, and one path has no test** - `tasks/TASK-001/writing-plans-plan-p4.md:32`, `src/services/approvals.py:344`. P4-D2 still says the marker "blocks deny" and that `cancel` is used only for an ended link; R-03 is correct. Line 344 (a first attempt declined with `PurchaseNotChargedError`), the path today's stub takes on every approve, is not run by the suite.
+  **Fix:** update P4-D2 and add a test that such a row stays `pending`, unmarked and deniable.
+
+### Status of the second fix review
+- Major (parent cannot refuse; approve charges after 48 h): fixed. Tests cover deny with and without a charge, before and after 48 h, and overdue approve with an active and an ended link.
+- Minor "any other answer counts as not charged": fixed for `None`, not for a plain string (see above).
+- Minor "failing `cancel` has no test": fixed for an exception and a timeout.
+- Minor "API spec contradicts the port": fixed.
+- Minor "`complete` after `cancel`": repeatable `cancel` is now documented; the rest is open (see above).
+- Tests for erasure of a marked row, an impersonated unknown outcome and a repeated unknown outcome were added.
+- Still open: the marker stays set on an `approved` row (seen again after a refused deny); the parent cannot see that a payment is unconfirmed; the other 6 minor findings of the first P4 review, including the nine parameters.
+
+### Checked, not counted
+- Deny on an overdue marked row ends as `denied`, not `expired`. R-03 records this.
+- After `CHARGED`, deny commits the `approved` status and its audit row, then answers `409`; the parent's note is not stored and no "denied" mail is queued.
+- An unknown `cancel` answer keeps the first marker time, releases the idempotency key and answers `502`, so the same request can be retried.
+- `cancel` runs under the parent row lock with the same 5 s limit as `complete`.
+- A marked row that nobody retries, a commit that fails after a charge and a cancelled request are left to Epic-05 reconciliation, as R-03 says.
+
+### Positive Notes
+- Overdue approve is decided before the link check, so there is one rule: past 48 h, never charge.
+- A refused deny tells the parent that the payment exists, and the stored status matches it.
+
+## Verification Evidence
+- `uv run pytest -q`: 955 passed, 1 warning (JWT test key length), no xfail. Coverage 99% total, `services/approvals.py` 98% (lines 97, 108, 344, 372 not run).
+- `ruff check .` passed; `ruff format --check .` 223 files formatted; `mypy src tests` no issues in 219 files; `git diff --check` clean before this section was added.
+- The string answer, the approve after `cancel`, the exception from `cancel` and the marker on an approved row were reproduced with a temporary test file, which was removed afterwards.
+- No source or test file was changed by this review.
+- DoD "no uncommitted changes" is not met: the fixes, migration `0006`, the tests and the task documents are uncommitted.
+
+---
+
+# P4 Tasks 1-6 fourth fix review: `isinstance` guard, `complete` after `cancel`, P4-D2 (uncommitted, on top of `b1b43f4`) — 2026-12-24
+
+## Summary
+The three requested fixes are correct and tested. No critical or major issues; 5 minor, of which 3 were already open. None of them can cause a charge. Nobody can be charged today, because the stub gateway always answers `502` and nothing calls `ApprovalService.request`. Decide the first two before an Epic-02/05 adapter is connected.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **A cancelled approval stays open although it can never be approved** - `src/services/approvals.py:112-117, 305-307, 325-331`. After an ended link and `NOT_CHARGED`, the row stays `pending` without a marker. The new port rule makes every later `complete` for this id fail. Reproduced: after the link became active again, the child's repeated request returned the same row, and approve answered `502 NOT_AVAILABLE`. The purchase is blocked until the parent denies the row or 48 h pass, and `502` wrongly suggests that a retry can help.
+  **Fix:** close the row when `cancel` answers `NOT_CHARGED` on approve (for example as `expired`, as the overdue path does), so that the child can open a new request. Update R-03.
+- [ ] **The port does not say how `cancel` reports "not charged"** (open from the third fix review) - `src/core/ports.py:86-87, 100-107`. The class docstring asks for `PurchaseNotChargedError` when nothing was charged, without limiting it to `complete`. If `cancel` raises it, deny answers `502` and the marker stays (reproduced). This is safe, but the row stays stuck while the adapter answers that way.
+  **Fix:** say that `cancel` reports this only through `ChargeState.NOT_CHARGED`, or accept the exception as `NOT_CHARGED`.
+- [ ] **`_apply` mixes the deny settlement with the general flow** (open from the third fix review) - `src/services/approvals.py:223-290`. Nine parameters, and the `charge_not_taken` step exists twice.
+  **Fix:** move the deny branch into its own method and group the actor fields in a frozen dataclass.
+- [ ] **The marker stays set on an `approved` row** (open from earlier reviews) - `src/services/approvals.py:263, 284`. Reproduced after a refused deny. Reconciliation that selects by `charge_unconfirmed_at IS NOT NULL` would also pick up settled rows.
+  **Fix:** clear the marker when the charge is confirmed, or state in R-03 that reconciliation must also filter by status.
+- [ ] **Two texts are still out of date** - `tasks/TASK-001/writing-plans-plan-p4.md:32`, `src/models/approvals.py:71`. The reason column of P4-D2 still quotes "call inside the same transaction", which the API spec no longer says. The model comment says a marked row "must not be denied", but deny is now allowed after `cancel` settles the outcome.
+  **Fix:** correct both sentences.
+
+### Status of the third fix review
+- Plain string from `cancel` treated as "not charged": fixed with `isinstance(charge, ChargeState)`. Tested with `None`, `"charged"` and `"not_charged"`; the row stays `pending` and marked.
+- Approve can charge a cancelled id: fixed in the port contract and the fake, and tested after a relink. The leftover open row is the first finding above.
+- P4-D2 out of date: the decision text is fixed, one phrase in the reason column is left. The missing test for a declined first attempt was added.
+- `cancel` failure contract and `_apply` structure: still open, see above.
+- Also still open: the parent cannot see that a payment is unconfirmed, and the other minor findings of the first P4 review.
+
+### Checked, not counted
+- If the commit after deny's `cancel` fails, the marker is still set. A repeated deny calls `cancel` again; an approve gets `PurchaseNotChargedError`, which clears the marker. Neither charges.
+- The rule for `complete` after `cancel` binds the future adapter. The service cannot enforce it, so the adapter needs its own contract test.
+- An unrecognised `cancel` answer is logged with the error type only.
+
+### Positive Notes
+- The guard checks the type, so only a real `ChargeState` can clear the marker.
+- The port now gives an adapter author a testable rule, and the fake follows it.
+
+## Verification Evidence
+- `uv run pytest -q`: 959 passed, 1 warning (JWT test key length).
+- `ruff check .` passed; `ruff format --check .` 223 files formatted; `mypy src tests` no issues in 219 files; `git diff --check` clean before this section was added.
+- The three approval test files: 58 passed; `services/approvals.py` 99% covered by them (lines 97, 108, 372 not run).
+- The leftover open row, the exception from `cancel` and the marker on an approved row were reproduced with a temporary test file, which was removed afterwards.
+- No source or test file was changed by this review.
+- DoD "no uncommitted changes" is not met: the fixes, migration `0006`, the tests and the task documents are uncommitted.

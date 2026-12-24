@@ -10,12 +10,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.errors import ErrorCode
 from src.core.security import PasswordHasher
+from src.models.approvals import PurchaseApproval
 from src.models.audit import AuditLog
 from src.models.identity import User
 from src.services.approvals import NewPurchase
 from src.services.factory import ServiceBuilder
 from tests.e2e.conftest import bearer, login
 from tests.fakes.clock import FrozenClock
+from tests.fakes.purchases import FakePurchaseGateway
 from tests.helpers import (
     create_admin,
     create_player_profile,
@@ -152,3 +154,39 @@ async def test__approvals_approve__impersonator_is_audited(
     statement = select(AuditLog.act_user_id).where(AuditLog.target_id == pending.approval_id)
     acting = await read(db_session, lambda s: s.scalars(statement))
     assert list(acting) == [admin.id]
+
+
+async def test__approvals_approve__impersonated_unknown_outcome_is_audited(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    clock: FrozenClock,
+    pending: Pending,
+    purchases: FakePurchaseGateway,
+) -> None:
+    expected_marked_at = clock.now()
+    admin = await create_admin(db_session, hasher)
+    expected_actors = [(pending.parent.id, admin.id)]
+    admin_headers = bearer((await login(client, admin.email))["access_token"])
+    impersonation = await client.post(
+        f"/api/v1/admin/users/{pending.parent.id}/impersonate",
+        headers=admin_headers,
+        json={"reason": "support"},
+    )
+    headers = bearer(impersonation.json()["access_token"]) | {"Idempotency-Key": "k1"}
+    purchases.error_after_call = ConnectionError("dropped")
+
+    response = await client.post(f"{_BASE}/{pending.approval_id}/approve", headers=headers)
+
+    assert response.status_code == HTTPStatus.BAD_GATEWAY, response.text
+    assert response.json()["error_code"] == ErrorCode.NOT_AVAILABLE
+    actors = select(AuditLog.actor_user_id, AuditLog.act_user_id).where(
+        AuditLog.target_id == pending.approval_id,
+        AuditLog.action == "approval.charge_unconfirmed",
+    )
+    rows = await read(db_session, lambda s: s.execute(actors))
+    assert [tuple(row) for row in rows] == expected_actors
+    marker = select(PurchaseApproval.charge_unconfirmed_at).where(
+        PurchaseApproval.id == pending.approval_id
+    )
+    assert await read(db_session, lambda s: s.scalar(marker)) == expected_marked_at

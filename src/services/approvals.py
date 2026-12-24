@@ -1,7 +1,7 @@
 """Parent purchase approvals (FR-035, BR-009)."""
 
 from asyncio import timeout
-from collections.abc import Mapping
+from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from hashlib import sha256
@@ -10,10 +10,19 @@ from json import dumps
 from typing import Literal
 from uuid import UUID, uuid7
 
+from structlog import get_logger
+
 from src.core.context import RequestContext
 from src.core.errors import DomainError, ErrorCode
 from src.core.pagination import Cursor, PageRequest, build_page
-from src.core.ports import Clock, JobName, JobQueue, PurchaseGateway
+from src.core.ports import (
+    ChargeState,
+    Clock,
+    JobName,
+    JobQueue,
+    PurchaseGateway,
+    PurchaseNotChargedError,
+)
 from src.db.session import UnitOfWork
 from src.models.approvals import PurchaseApproval
 from src.models.enums import ApprovalStatus, LinkStatus, UserStatus
@@ -26,6 +35,7 @@ from src.services.audit import AuditService
 APPROVAL_TTL = timedelta(hours=48)  # BR-009
 _GATEWAY_TIMEOUT_SECONDS = 5.0  # the parent row is locked while the gateway runs
 _ACTIONS = {ApprovalStatus.APPROVED: "approve", ApprovalStatus.DENIED: "deny"}
+_log = get_logger(__name__)
 
 
 @dataclass(frozen=True)
@@ -96,8 +106,6 @@ class ApprovalService:
             )
             if profile is None:
                 raise _not_found()
-            if purchase.amount_cents is None and not profile.token_spend_requires_approval:
-                return None
             if not await self._is_linked(profile.id, purchase.trainer_id):
                 raise _not_found()
             now = self._clock.now()
@@ -105,10 +113,13 @@ class ApprovalService:
                 profile.id, purchase.subject_type, purchase.subject_id
             )
             if existing is not None:
-                if existing.expires_at > now:
+                if effective_status(existing, now) is ApprovalStatus.PENDING:
                     return _to_view(existing, now)
                 self._expire(existing, actor_user_id=child_user_id)
                 await self._approvals.flush()  # frees the partial unique index
+            # After the open-row lookup: a direct charge must not race an open request.
+            if purchase.amount_cents is None and not profile.token_spend_requires_approval:
+                return None
             approval = PurchaseApproval(
                 id=uuid7(),
                 player_profile_id=profile.id,
@@ -192,9 +203,9 @@ class ApprovalService:
     ) -> ApprovalView:
         endpoint = f"POST /me/approvals/{approval_id}/{_ACTIONS[decision]}"
         request_hash = sha256(dumps([endpoint, parent_note]).encode()).hexdigest()
-        # Commit-then-raise (R-03): raising inside the block would undo the lazy expiry.
+        # Commit-then-raise (R-03): raising inside the block would undo what must persist.
         async with self._uow.begin():
-            view = await self._apply(
+            outcome = await self._apply(
                 parent_id,
                 approval_id,
                 decision,
@@ -205,9 +216,9 @@ class ApprovalService:
                 act_user_id,
                 ctx,
             )
-        if view is None:
-            raise DomainError(ErrorCode.APPROVAL_NOT_PENDING, "This request is no longer pending.")
-        return view
+        if isinstance(outcome, DomainError):
+            raise outcome
+        return outcome
 
     async def _apply(
         self,
@@ -220,8 +231,8 @@ class ApprovalService:
         request_hash: str,
         act_user_id: UUID | None,
         ctx: RequestContext | None,
-    ) -> ApprovalView | None:
-        """None: the row is no longer pending."""
+    ) -> ApprovalView | DomainError:
+        """An error is returned, not raised, when its row changes must be committed."""
         await self._lock_active_parent(parent_id)
         now = self._clock.now()
         previous = await self._idempotency.reserve(parent_id, key, endpoint, request_hash, now=now)
@@ -239,51 +250,121 @@ class ApprovalService:
             if approval.status is ApprovalStatus.PENDING:
                 self._expire(approval, actor_user_id=parent_id, act_user_id=act_user_id, ctx=ctx)
             await self._idempotency.release(parent_id, key)
-            return None
+            return DomainError(ErrorCode.APPROVAL_NOT_PENDING, "This request is no longer pending.")
+        failure: DomainError | None = None
         if decision is ApprovalStatus.APPROVED:
-            await self._complete_purchase(approval)
-        else:
+            failure = await self._complete_purchase(approval, now)
+        elif approval.charge_unconfirmed_at is not None:
+            charge = await self._cancel_purchase(approval.id)
+            if isinstance(charge, DomainError):
+                failure = charge
+            elif charge is ChargeState.CHARGED:
+                # The money is taken, so the row must say so; the deny itself is refused.
+                self._close(approval, ApprovalStatus.APPROVED, now)
+                self._record(approval, "approval.approved", parent_id, act_user_id, ctx)
+                await self._idempotency.release(parent_id, key)
+                return DomainError(
+                    ErrorCode.INVALID_STATE_TRANSITION,
+                    "The payment was already taken, so the request is recorded as approved.",
+                )
+            else:
+                approval.charge_unconfirmed_at = None
+                self._record(approval, "approval.charge_not_taken", parent_id, act_user_id, ctx)
+        if failure is not None:
+            self._keep_charge_outcome(approval, failure, now, parent_id, act_user_id, ctx)
+            await self._idempotency.release(parent_id, key)
+            return failure
+        if decision is ApprovalStatus.DENIED:
             approval.parent_note = parent_note
             self._queue.enqueue_after_commit(
                 JobName.NOTIFY_CHILD_DECISION,
                 job_id=f"{JobName.NOTIFY_CHILD_DECISION.value}:{approval.id}",
                 approval_id=str(approval.id),
             )
-        approval.status = decision
-        approval.responded_at = now
-        self._audit.record(
-            f"approval.{decision.value}",
-            actor_user_id=parent_id,
-            act_user_id=act_user_id,
-            target_type="purchase_approval",
-            target_id=approval.id,
-            ctx=ctx,
-        )
+        self._close(approval, decision, now)
+        self._record(approval, f"approval.{decision.value}", parent_id, act_user_id, ctx)
         view = _to_view(approval, now)
         await self._idempotency.complete(
             parent_id, key, status=HTTPStatus.OK.value, body=to_payload(view)
         )
         return view
 
-    async def _complete_purchase(self, approval: PurchaseApproval) -> None:
+    def _keep_charge_outcome(
+        self,
+        approval: PurchaseApproval,
+        failure: DomainError,
+        now: datetime,
+        parent_id: UUID,
+        act_user_id: UUID | None,
+        ctx: RequestContext | None,
+    ) -> None:
+        if not isinstance(failure, PurchaseNotChargedError):
+            approval.charge_unconfirmed_at = approval.charge_unconfirmed_at or now
+            self._record(approval, "approval.charge_unconfirmed", parent_id, act_user_id, ctx)
+            return
+        approval.charge_unconfirmed_at = None
+        self._record(approval, "approval.charge_not_taken", parent_id, act_user_id, ctx)
+        if approval.expires_at <= now:  # only the marker kept this row open
+            self._expire(approval, actor_user_id=parent_id, act_user_id=act_user_id, ctx=ctx)
+
+    async def _complete_purchase(
+        self, approval: PurchaseApproval, now: datetime
+    ) -> DomainError | None:
+        """None: the charge exists. An error is returned when the row must change with it."""
+        # Past the TTL (BR-009) only a marked row gets here: no new charge is allowed.
+        if approval.expires_at <= now:
+            return await self._settle_without_charging(
+                approval,
+                PurchaseNotChargedError(
+                    ErrorCode.APPROVAL_NOT_PENDING, "This request is no longer pending."
+                ),
+            )
         profile = await self._players.get_owned_dependent(
             approval.parent_user_id, approval.player_profile_id
         )
         if profile is None or not await self._is_linked(profile.id, approval.trainer_id):
-            raise DomainError(
-                ErrorCode.INVALID_STATE_TRANSITION, "The player is no longer with this trainer."
+            message = "The player is no longer with this trainer."
+            if approval.charge_unconfirmed_at is None:
+                raise DomainError(ErrorCode.INVALID_STATE_TRANSITION, message)
+            return await self._settle_without_charging(
+                approval, PurchaseNotChargedError(ErrorCode.INVALID_STATE_TRANSITION, message)
             )
         try:
-            async with timeout(_GATEWAY_TIMEOUT_SECONDS):
-                await self._purchases.complete(
+            await _bounded(
+                self._purchases.complete(
                     approval_id=approval.id,
                     subject_type=approval.subject_type,
                     subject_id=approval.subject_id,
                     amount_cents=approval.amount_cents,
                     token_amount=approval.token_amount,
                 )
-        except TimeoutError as exc:
-            raise DomainError(ErrorCode.NOT_AVAILABLE, "Purchase service did not respond.") from exc
+            )
+        except PurchaseNotChargedError as exc:
+            if approval.charge_unconfirmed_at is None:
+                raise  # nothing to persist
+            return exc
+        except Exception as exc:  # any other failure may have followed the charge
+            return _unknown_outcome(approval.id, exc)
+        return None
+
+    async def _settle_without_charging(
+        self, approval: PurchaseApproval, not_charged: PurchaseNotChargedError
+    ) -> DomainError | None:
+        """Only find out what the earlier attempt did."""
+        charge = await self._cancel_purchase(approval.id)
+        if isinstance(charge, DomainError):
+            return charge
+        return None if charge is ChargeState.CHARGED else not_charged
+
+    async def _cancel_purchase(self, approval_id: UUID) -> ChargeState | DomainError:
+        try:
+            charge = await _bounded(self._purchases.cancel(approval_id=approval_id))
+        except Exception as exc:
+            return _unknown_outcome(approval_id, exc)
+        # Only an explicit answer may clear the marker.
+        if not isinstance(charge, ChargeState):
+            return _unknown_outcome(approval_id, TypeError("unrecognised charge state"))
+        return charge
 
     async def _lock_active_parent(self, parent_id: UUID) -> None:
         parent = await self._users.get_for_update(parent_id)
@@ -296,6 +377,27 @@ class ApprovalService:
             return False
         link = await self._players.get_link(trainer_id, player_id, for_update=True)
         return link is not None and link.status is LinkStatus.ACTIVE
+
+    def _close(self, approval: PurchaseApproval, status: ApprovalStatus, now: datetime) -> None:
+        approval.status = status
+        approval.responded_at = now
+
+    def _record(
+        self,
+        approval: PurchaseApproval,
+        action: str,
+        parent_id: UUID,
+        act_user_id: UUID | None,
+        ctx: RequestContext | None,
+    ) -> None:
+        self._audit.record(
+            action,
+            actor_user_id=parent_id,
+            act_user_id=act_user_id,
+            target_type="purchase_approval",
+            target_id=approval.id,
+            ctx=ctx,
+        )
 
     def _expire(
         self,
@@ -319,7 +421,9 @@ class ApprovalService:
 
 def effective_status(approval: PurchaseApproval, now: datetime) -> ApprovalStatus:
     """A list never shows `pending` for a row that approve would reject (R-03)."""
-    if approval.status is ApprovalStatus.PENDING and approval.expires_at <= now:
+    is_overdue = approval.expires_at <= now and approval.charge_unconfirmed_at is None
+
+    if approval.status is ApprovalStatus.PENDING and is_overdue:
         return ApprovalStatus.EXPIRED
     return approval.status
 
@@ -381,6 +485,21 @@ def _to_view(approval: PurchaseApproval, now: datetime) -> ApprovalView:
         responded_at=approval.responded_at,
         parent_note=approval.parent_note,
     )
+
+
+async def _bounded[T](call: Awaitable[T]) -> T:
+    async with timeout(_GATEWAY_TIMEOUT_SECONDS):
+        return await call
+
+
+def _unknown_outcome(approval_id: UUID, cause: Exception) -> DomainError:
+    # Type only: an adapter's message may carry payment or client data.
+    _log.warning(
+        "purchase_outcome_unknown", approval_id=str(approval_id), error=type(cause).__name__
+    )
+    error = DomainError(ErrorCode.NOT_AVAILABLE, "Purchase service did not confirm the payment.")
+    error.__cause__ = cause
+    return error
 
 
 def _not_found() -> DomainError:

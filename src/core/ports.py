@@ -5,6 +5,8 @@ from enum import StrEnum
 from typing import Protocol
 from uuid import UUID
 
+from src.core.errors import DomainError
+
 
 class Clock(Protocol):
     def now(self) -> datetime: ...
@@ -63,11 +65,26 @@ class RsvpGateway(Protocol):
     ) -> bool: ...
 
 
+class PurchaseNotChargedError(DomainError):
+    """The only failure that proves no charge exists for the `approval_id`.
+
+    Raise it only when no earlier or in-flight call can have charged or still can.
+    """
+
+
+class ChargeState(StrEnum):
+    CHARGED = "charged"
+    NOT_CHARGED = "not_charged"
+
+
 class PurchaseGateway(Protocol):
     """Epic-02/05 boundary (P4-D2): executes a purchase the parent approved.
 
     The adapter MUST be idempotent by `approval_id`: the caller's commit can fail after this
-    call succeeded. Raise `DomainError(NOT_AVAILABLE)` on failure.
+    call succeeded. It MUST NOT use the caller's database session.
+
+    Raise `PurchaseNotChargedError` when nothing was charged. Every other exception means the
+    outcome is unknown: the approval cannot be denied or expired until it is settled.
     """
 
     async def complete(
@@ -79,6 +96,15 @@ class PurchaseGateway(Protocol):
         amount_cents: int | None,
         token_amount: int | None,
     ) -> None: ...
+
+    async def cancel(self, *, approval_id: UUID) -> ChargeState:
+        """Stop a purchase that must not be attempted again.
+
+        Used to settle an unknown outcome. It can be repeated for one `approval_id`.
+        `NOT_CHARGED` guarantees that no charge exists and none can happen later: a later
+        `complete` for this `approval_id` MUST raise `PurchaseNotChargedError`.
+        """
+        ...
 
 
 @dataclass(frozen=True)

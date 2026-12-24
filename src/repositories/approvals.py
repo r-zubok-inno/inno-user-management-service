@@ -57,13 +57,14 @@ class ApprovalRepository:
     ) -> list[PurchaseApproval]:
         """One expiry predicate for read and write paths (TASK-002 R-03)."""
         pending = PurchaseApproval.status == ApprovalStatus.PENDING
+        unconfirmed = PurchaseApproval.charge_unconfirmed_at.is_not(None)
         match status:
             case ApprovalStatus.PENDING:
-                condition = and_(pending, PurchaseApproval.expires_at > now)
+                condition = and_(pending, or_(PurchaseApproval.expires_at > now, unconfirmed))
             case ApprovalStatus.EXPIRED:
                 condition = or_(
                     PurchaseApproval.status == ApprovalStatus.EXPIRED,
-                    and_(pending, PurchaseApproval.expires_at <= now),
+                    and_(pending, PurchaseApproval.expires_at <= now, ~unconfirmed),
                 )
             case _:
                 condition = PurchaseApproval.status == status
@@ -86,6 +87,7 @@ class ApprovalRepository:
             .where(
                 PurchaseApproval.status == ApprovalStatus.PENDING,
                 PurchaseApproval.expires_at <= now,
+                PurchaseApproval.charge_unconfirmed_at.is_(None),
             )
             .order_by(PurchaseApproval.expires_at)
             .limit(limit)
