@@ -5,13 +5,23 @@ from pytest import fixture, mark
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.security import PasswordHasher
+from src.models.approvals import PurchaseApproval
 from src.models.enums import OneTimeTokenPurpose, Role
 from src.models.identity import OneTimeToken, RefreshToken
+from src.repositories.approvals import ApprovalRepository
+from src.repositories.idempotency import IdempotencyRepository
 from src.repositories.one_time_tokens import OneTimeTokenRepository
 from src.repositories.refresh_tokens import RefreshTokenRepository
 from src.repositories.users import UserRepository
 from tests.conftest import START
-from tests.helpers import create_user, read
+from tests.fakes.clock import FrozenClock
+from tests.helpers import (
+    create_approval,
+    create_player_profile,
+    create_trainer,
+    create_user,
+    read,
+)
 
 pytestmark = mark.integration
 
@@ -136,3 +146,41 @@ async def test__refresh_repository__revokes_family_and_other_families(
     }
 
     assert revoked == {"h0": None, "h1": START, "h2": START}
+
+
+async def test__approval_repository__expire_due_flips_only_due_pending_rows(
+    db_session: AsyncSession, hasher: PasswordHasher, clock: FrozenClock
+) -> None:
+    due, fresh = await _two_approvals(db_session, hasher, clock)
+
+    async with db_session.begin():
+        flipped = await ApprovalRepository(db_session).expire_due(due.expires_at, limit=10)
+
+    assert flipped == [due.id]  # boundary: expires_at == now is expired; `fresh` stays
+
+
+async def test__idempotency_repository__second_reserve_returns_the_first_row(
+    db_session: AsyncSession, hasher: PasswordHasher, clock: FrozenClock
+) -> None:
+    user = await create_user(db_session, hasher, email="parent@example.com")
+    async with db_session.begin():
+        repository = IdempotencyRepository(db_session)
+        first = await repository.reserve(user.id, "k1", "POST /a", "h1", now=clock.now())
+        second = await repository.reserve(user.id, "k1", "POST /a", "h2", now=clock.now())
+
+    assert first is None
+    assert second is not None and second.request_hash == "h1"
+
+
+async def _two_approvals(
+    session: AsyncSession, hasher: PasswordHasher, clock: FrozenClock
+) -> tuple[PurchaseApproval, PurchaseApproval]:
+    """The second one is requested an hour after the first."""
+    trainer = await create_trainer(session, hasher)
+    parent = await create_user(session, hasher, email="parent@example.com")
+    child = await create_player_profile(session, parent, is_dependent=True)
+    due = await create_approval(session, trainer, child, requested_at=clock.now())
+    fresh = await create_approval(
+        session, trainer, child, requested_at=clock.now() + timedelta(hours=1)
+    )
+    return due, fresh
