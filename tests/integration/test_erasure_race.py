@@ -16,6 +16,7 @@ from src.repositories.users import UserRepository
 from src.services.factory import ServiceBuilder, ServiceDeps
 from tests.fakes.clock import FrozenClock
 from tests.fakes.queue import InMemoryJobQueue
+from tests.fakes.storage import InMemoryObjectStorage
 from tests.helpers import create_admin, create_player_profile, create_trainer, create_user, make_ctx
 
 pytestmark = mark.integration
@@ -207,6 +208,60 @@ async def test__share_link_creation__waits_for_an_in_flight_erasure_and_creates_
     assert create_was_blocked
     assert raised.value.code is ErrorCode.NOT_FOUND
     assert link_count == 0
+
+
+async def test__avatar_confirm__waits_for_an_in_flight_erasure_and_saves_nothing(
+    migrated_engine: AsyncEngine,
+    clean_committed_data: None,
+    hasher: PasswordHasher,
+    service_deps: ServiceDeps,
+    job_queue: InMemoryJobQueue,
+    object_storage: InMemoryObjectStorage,
+    mocker: MockerFixture,
+) -> None:
+    async with AsyncSession(migrated_engine, expire_on_commit=False) as setup:
+        admin = await create_admin(setup, hasher)
+        user = await create_user(setup, hasher)
+    reached, release = Event(), Event()
+    original = ErasureRepository.delete_availability
+
+    # A late step of the erasure transaction: the user is anonymised but not committed.
+    async def _paused(
+        erasure: ErasureRepository, profile_ids: list[UUID], user_ids: list[UUID]
+    ) -> None:
+        reached.set()
+        await release.wait()
+        await original(erasure, profile_ids, user_ids)
+
+    mocker.patch.object(ErasureRepository, "delete_availability", _paused)
+    async with (
+        AsyncSession(migrated_engine, expire_on_commit=False) as uploader,
+        AsyncSession(migrated_engine, expire_on_commit=False) as eraser,
+    ):
+        avatars = ServiceBuilder(session=uploader, queue=job_queue, deps=service_deps).avatars()
+        upload = await avatars.upload_url(user.id, "image/png", 100)
+        object_storage.put(upload.object_key, b"\x89PNG\r\n\x1a\n")
+        erase = create_task(
+            ServiceBuilder(session=eraser, queue=job_queue, deps=service_deps)
+            .admin()
+            .erase(admin_id=admin.id, user_id=user.id, reason=None, ctx=make_ctx())
+        )
+        await wait_for(reached.wait(), _TIMEOUT_SECONDS)
+        confirm = create_task(avatars.confirm(user.id, upload.object_key))
+        await sleep(_BLOCKED_SECONDS)
+        confirm_was_blocked = not confirm.done()
+        release.set()
+        await wait_for(erase, _TIMEOUT_SECONDS)
+        with raises(DomainError) as raised:
+            await wait_for(confirm, _TIMEOUT_SECONDS)
+
+    async with AsyncSession(migrated_engine) as check:
+        profile = await UserRepository(check).get_profile(user.id)
+
+    assert confirm_was_blocked
+    assert raised.value.code is ErrorCode.UNAUTHENTICATED
+    assert profile is not None
+    assert profile.avatar_key is None
 
 
 async def _committed_admin_and_trainer(

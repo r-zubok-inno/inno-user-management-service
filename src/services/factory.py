@@ -25,6 +25,7 @@ from src.services.admin import AdminService
 from src.services.audit import AuditService
 from src.services.auth import AuthService
 from src.services.availability import AvailabilityService
+from src.services.avatars import AvatarService
 from src.services.child_login import ChildLoginService
 from src.services.coaches import CoachService
 from src.services.commitments import CommitmentGuard
@@ -85,7 +86,18 @@ class ServiceBuilder:
         )
 
     def profile(self) -> ProfileService:
-        return ProfileService(uow=self._uow(), users=UserRepository(self._session))
+        return ProfileService(
+            uow=self._uow(),
+            users=UserRepository(self._session),
+            storage=self._deps.storage,
+        )
+
+    def avatars(self) -> AvatarService:
+        return AvatarService(
+            uow=self._uow(),
+            users=UserRepository(self._session),
+            storage=self._deps.storage,
+        )
 
     def email_change(self) -> EmailChangeService:
         deps = self._deps

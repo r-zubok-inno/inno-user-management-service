@@ -451,7 +451,7 @@ class UploadUrlResponse(BaseModel):
     expires_at: datetime
 ```
 
-**Response:** `200 UploadUrlResponse`. **Status codes:** 200, 401, 403 `PASSWORD_CHANGE_REQUIRED`, 422.
+**Response:** `200 UploadUrlResponse`. **Status codes:** 200, 401, 403 `PASSWORD_CHANGE_REQUIRED`, 422, 502 `NOT_AVAILABLE` (object storage failed or timed out).
 
 ### [TASK-001] POST /me/avatar/confirm (2026-12-14)
 
@@ -461,7 +461,7 @@ class ConfirmUploadRequest(StrictRequest):
 ```
 
 **Response:** `200 ProfileResponse`. `ObjectStorage.confirm` checks size, magic bytes vs declared type, runs the virus-scan hook; only then `avatar_key` is saved.
-**Status codes:** 200; 404 `NOT_FOUND` (unknown key or key not issued to this user); 422 `UPLOAD_REJECTED`.
+**Status codes:** 200; 404 `NOT_FOUND` (unknown key or key not issued to this user); 409 `INVALID_STATE_TRANSITION` (the avatar changed during this request); 422 `UPLOAD_REJECTED`; 502 `NOT_AVAILABLE` (object storage failed or timed out).
 
 ### [TASK-001] GET /me/contexts (2026-12-14)
 
