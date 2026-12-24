@@ -34,7 +34,7 @@ Items marked **CONFIRM** are assumptions. The plan proceeds with them unless you
 | P4-D4 | Which decisions notify the child? | Deny only (FR-035 text). Skipped for synthetic mailboxes | **CONFIRM** whether approve also notifies |
 | P4-D5 | Which outcomes are stored for idempotent replay? | Successful `200` only. `404/409/502` release the key | R-03: the retry recomputes the same `409`. A `502` must be retryable with the same key |
 | P4-D6 | How long are idempotency keys kept? | 24 h, purged nightly. Erasure deletes them | The stored response holds `parent_note` (free text). **CONFIRM** |
-| P4-D7 | How often is the parent told about a blocked link? | Once per child per 24 h, and only for a redeemable code | Otherwise a child can flood the parent's mailbox |
+| P4-D7 | How often is the parent told about a blocked link? | Once per child per UTC day (fixed window), only for a redeemable `player_static` code, never for an impersonated attempt | Otherwise a child can flood the parent's mailbox |
 | P4-D8 | How is SVG handled? | `defusedxml` + element/attribute allowlist, DTD rejected, no `style`, only local `#` references. Closes the brainstorm open question | A stripping allowlist is about 80 lines and auditable. General HTML sanitisers do not model SVG references |
 | P4-D9 | Camp conversion | Port + stub only. The route still answers `502 NOT_AVAILABLE` | G-06: no payload, no acceptance criteria. See Task 12 for the security blocker |
 | P4-D10 | Stale public branding | Redis 300 s, deleted on change and erasure. `Cache-Control: max-age=300` as specified | A client can be stale for up to 10 min in the worst case. Deactivating a trainer does not delete the key: stale up to 5 min |
@@ -1205,7 +1205,7 @@ Run -> FAIL (empty `job_queue.sent`).
             )
 ```
 
-A garbage code consumes the daily slot. That is accepted: it only suppresses the child's own notice for a day. If that matters, move the `find_redeemable` check above the limiter.
+Changed after review: the snippet above let a garbage code consume the daily slot. The implementation looks up the link before the limiter, notifies only for `player_static` links, skips impersonated attempts and tolerates database errors (see `RegistrationService`).
 
 Job:
 

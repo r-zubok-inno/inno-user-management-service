@@ -14,6 +14,7 @@ from src.jobs.identity_jobs import (
     expire_purchase_approvals,
     notify_child_decision,
     notify_parent_approval_request,
+    notify_parent_share_link_blocked,
     purge_erasure_ledger,
     purge_idempotency_keys,
     send_email_change,
@@ -53,6 +54,7 @@ class WorkerSettings:
         send_email_change,
         notify_parent_approval_request,
         notify_child_decision,
+        notify_parent_share_link_blocked,
     ]
     cron_jobs = [
         cron(expire_impersonation_sessions, minute=_EVERY_FIVE_MINUTES),

@@ -3,9 +3,14 @@ from dataclasses import dataclass
 from datetime import timedelta
 from uuid import UUID, uuid7
 
+from redis.exceptions import RedisError
+from sqlalchemy.exc import SQLAlchemyError
+from structlog import get_logger
+
 from src.core.context import RequestContext
 from src.core.errors import DomainError, ErrorCode
 from src.core.ports import Clock, JobName, JobQueue
+from src.core.rate_limit import SHARE_BLOCKED_NOTICE_PER_CHILD, RateLimiter
 from src.core.security import PasswordHasher
 from src.db.session import UnitOfWork
 from src.models.enums import (
@@ -36,6 +41,7 @@ from src.services.sessions import SessionService
 from src.services.share_links import is_code_shaped
 from src.services.token_issuer import OneTimeTokenIssuer
 
+_logger = get_logger(__name__)
 _AUDIT_REDEEMED = "share_link.redeemed"
 _REDEEMER_ROLES = frozenset((Role.PLAYER, Role.COACH))
 
@@ -74,6 +80,7 @@ class RegistrationService:
         hasher: PasswordHasher,
         issuer: OneTimeTokenIssuer,
         audit: AuditService,
+        limiter: RateLimiter,
         principal_cache: PrincipalCache,
         clock: Clock,
         verify_ttl: timedelta,
@@ -88,6 +95,7 @@ class RegistrationService:
         self._hasher = hasher
         self._issuer = issuer
         self._audit = audit
+        self._limiter = limiter
         self._cache = principal_cache
         self._clock = clock
         self._verify_ttl = verify_ttl
@@ -120,39 +128,45 @@ class RegistrationService:
         """Existing account. Idempotent: a repeat changes nothing and does not count as a use."""
         _require_code_shape(code)
         affected: list[UUID] = [user_id]
-        async with self._uow.begin():
-            user = await self._users.get_for_update(user_id)
-            if user is None or user.status is not UserStatus.ACTIVE:
-                raise DomainError(ErrorCode.UNAUTHENTICATED, "Authentication required.")
-            # Before the verification check: a child without a mailbox is never verified.
-            if await self._players.is_child_login(user_id):
-                raise DomainError(
-                    ErrorCode.CHILD_CANNOT_REDEEM, "Ask your parent to use this link."
-                )
-            if not user.is_email_verified:
-                raise DomainError(ErrorCode.EMAIL_NOT_VERIFIED, "Verify your email first.")
-            # Before the link lock: a trainer holding their own row would deadlock with another.
-            if user.role not in _REDEEMER_ROLES:
-                raise _wrong_link_kind()
-            link = await self._lock_link(code)
-            match (user.role, link.kind):
-                case (Role.PLAYER, ShareLinkKind.PLAYER_STATIC):
-                    profiles = await self._profiles_to_link(user, player_profile_ids)
-                    linked = [p.id for p in profiles if await self._link_profile(link, p.id)]
-                    affected += [p.login_user_id for p in profiles if p.login_user_id]
-                    changed = bool(linked)
-                case (Role.COACH, ShareLinkKind.COACH_UNIQUE):
-                    if player_profile_ids:
-                        raise DomainError(
-                            ErrorCode.VALIDATION_ERROR, "Coaches cannot link player profiles."
-                        )
-                    _require_target(link, user.email)
-                    linked = []
-                    changed = await self._join_as_coach(link, user.id)
-                case _:
+        try:
+            async with self._uow.begin():
+                user = await self._users.get_for_update(user_id)
+                if user is None or user.status is not UserStatus.ACTIVE:
+                    raise DomainError(ErrorCode.UNAUTHENTICATED, "Authentication required.")
+                # Before the verification check: a child without a mailbox is never verified.
+                if await self._players.is_child_login(user_id):
+                    raise DomainError(
+                        ErrorCode.CHILD_CANNOT_REDEEM, "Ask your parent to use this link."
+                    )
+                if not user.is_email_verified:
+                    raise DomainError(ErrorCode.EMAIL_NOT_VERIFIED, "Verify your email first.")
+                # Before the link lock: a trainer holding their own row would deadlock with another.
+                if user.role not in _REDEEMER_ROLES:
                     raise _wrong_link_kind()
-            if changed:
-                await self._record_redemption(link, user.id, ctx, act_user_id=act_user_id)
+                link = await self._lock_link(code)
+                match (user.role, link.kind):
+                    case (Role.PLAYER, ShareLinkKind.PLAYER_STATIC):
+                        profiles = await self._profiles_to_link(user, player_profile_ids)
+                        linked = [p.id for p in profiles if await self._link_profile(link, p.id)]
+                        affected += [p.login_user_id for p in profiles if p.login_user_id]
+                        changed = bool(linked)
+                    case (Role.COACH, ShareLinkKind.COACH_UNIQUE):
+                        if player_profile_ids:
+                            raise DomainError(
+                                ErrorCode.VALIDATION_ERROR, "Coaches cannot link player profiles."
+                            )
+                        _require_target(link, user.email)
+                        linked = []
+                        changed = await self._join_as_coach(link, user.id)
+                    case _:
+                        raise _wrong_link_kind()
+                if changed:
+                    await self._record_redemption(link, user.id, ctx, act_user_id=act_user_id)
+        except DomainError as exc:
+            # Not under impersonation: the child did not make that attempt.
+            if exc.code is ErrorCode.CHILD_CANNOT_REDEEM and act_user_id is None:
+                await self._notify_parent_of_blocked_link(code, user_id)
+            raise
         if changed:
             for affected_id in affected:
                 await invalidate_after_commit(
@@ -212,6 +226,30 @@ class RegistrationService:
         )
         tokens = await self._sessions.issue_pair(user, trainer_id=link.trainer_id, ctx=ctx)
         return AuthResult(user, tokens)
+
+    async def _notify_parent_of_blocked_link(self, code: str, child_user_id: UUID) -> None:
+        """Best effort and throttled: the child must not be able to flood the parent."""
+        try:
+            # A second transaction: the refusal rolled the first one back, with its queued jobs.
+            async with self._uow.begin():
+                found = await self._links.find_redeemable(code, now=self._clock.now())
+                # A parent can only use a player link for the child.
+                if found is None or found.link.kind is not ShareLinkKind.PLAYER_STATIC:
+                    return
+                # After the lookup: a code that leads to no notice must not use up the slot.
+                await self._limiter.hit(SHARE_BLOCKED_NOTICE_PER_CHILD, str(child_user_id))
+                self._queue.enqueue_after_commit(
+                    JobName.NOTIFY_PARENT_SHARE_LINK_BLOCKED,
+                    job_id=f"{JobName.NOTIFY_PARENT_SHARE_LINK_BLOCKED.value}:{child_user_id}",
+                    child_user_id=str(child_user_id),
+                )
+        except DomainError:  # throttled
+            return
+        except RedisError, SQLAlchemyError, OSError:
+            # The caller must still get the 403. asyncpg connect errors surface as OSError.
+            _logger.warning(
+                "share_link.notice_skipped", child_user_id=str(child_user_id), exc_info=True
+            )
 
     async def _lock_link(self, code: str) -> ShareLink:
         """Trainer row first (TASK-002 R-02), then the link row."""
