@@ -15,6 +15,12 @@ uv run pytest -m "not integration"                   # unit tests, no Docker
 uv run pytest                                        # full suite, needs Docker
 ```
 
+`FRONTEND_BASE_URL` is the base of every link sent by email (default `http://localhost:3000`); set it
+in any deployed environment.
+
+Object storage is not configured: no adapter exists yet, so `POST /me/avatar/upload-url` and
+`POST /me/avatar/confirm` return `502 NOT_AVAILABLE` and stored file URLs are `null`.
+
 Proxy deployment: the client IP used for rate limiting and `ip_hash` is taken from `X-Forwarded-For`
 only when the TCP peer is listed in `FORWARDED_ALLOW_IPS` (comma-separated IPs/CIDRs, default
 `127.0.0.1`; enforced by the app itself, independent of uvicorn flags). Set it to the proxy or

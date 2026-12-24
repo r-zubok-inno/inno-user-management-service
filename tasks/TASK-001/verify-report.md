@@ -687,3 +687,67 @@
 ### Notes (non-blocking)
 - P1 `/admin` routes are excluded from the permission matrix; `test_route_guards.py` requires `require_admin` on them.
 - No mutation probes were run here to show that the new checks fail on a bad route.
+
+---
+
+## Verification Report: Task 26 spec, manifest and README updates for P2
+
+**Tier:** Standard, plus the documentation checks of the Full tier that Task 26 is about
+**Date:** 2026-12-24
+**Branch:** feature/epic-01-p2-part12 (uncommitted changes)
+**Scope:** documentation only (`README.md`, `specs/`, `tasks/TASK-001/`); no change in `src/` or `tests/`
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL | Modified: `README.md`, `specs/MANIFEST.md`, `specs/api-designer-spec.md`, `specs/architect-architecture.md`, `tasks/TASK-001/code-reviewer-findings.md`; this report adds `verify-report.md` |
+| 2 | File naming | PASS | `tasks/` and `specs/` files are skill-prefixed (README, MANIFEST, `.task-counter` exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run pytest --cov=src`: 866 passed, 1 warning |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 210 files already formatted |
+| 7 | Types | PASS | `mypy src tests`: no issues in 206 source files |
+| 8 | Coverage | PASS | 99% total; no new code, so no new tests are needed |
+| 9 | OWASP review | PASS | Documentation diff only; no code, input or auth change; no secret in the diff |
+| 10 | GOLDEN-PRINCIPLES review | N/A | No code change |
+| 11 | Specs match the API | FAIL | The Task 26 review's Major finding is still open (below) |
+| 12 | TODO/FIXME/HACK in `src/` | PASS | None found |
+| 13 | CI checks | N/A | No `.github/workflows` in the repository |
+| 14 | Plan Task 26 steps | PASS | `P2-D` ids now present in both specs and the manifest; `git diff --check` clean. The `alembic` commands were not run separately |
+
+**Result:** FAIL (2 blocking issues; all automated gates pass)
+
+### Blocking Issues
+- `specs/api-designer-spec.md` contradicts its corrected endpoint sections: line 22 (impersonation row omits `POST /me/email-change`), line 84 (`WRONG_LINK_KIND` omits a non-player on `player_static`, named in the Task 26 list), line 103 (`NOT_AVAILABLE` omits object storage and camp registration), line 1014 (`/me/email-change` roles "any").
+- The work is not committed (plan Task 26, step 3). Commit after the fix, with user approval.
+
+### Open items (non-blocking, from the Task 26 review)
+- Line 268: the refresh token must belong to the same session family, not only the same user.
+- The avatar purge rule does not cover uploads that finish after the purge (10 minute upload URL).
+- Line 1036: the error code count is out of date (42 codes).
+
+---
+
+## Verification Report: Task 26 docs, after the spec row fixes
+
+**Tier:** Standard
+**Date:** 2026-12-24
+**Branch:** feature/epic-01-p2-part12 (uncommitted on `5bf1df5`)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | WARN | 6 modified Markdown files (README, 3 specs, review findings, this report); commit pending |
+| 2 | File naming | PASS | `tasks/TASK-001/` and `specs/` files are skill-prefixed (README/MANIFEST exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run pytest --cov=src`: 866 passed, 1 warning |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 210 files already formatted |
+| 7 | mypy | PASS | `mypy .`: no issues in 206 source files |
+| 8 | Coverage | PASS | 99% total; no code changed, so no new tests needed |
+| 9 | OWASP review | N/A | Documentation-only change |
+| 10 | GOLDEN-PRINCIPLES review | N/A | No code changed |
+
+**Result:** PASS (0 blocking issues)
+
+### Recommendations (non-blocking)
+- 5 minor documentation findings remain open in `code-reviewer-findings.md` ("Task 26 re-review").
+- Commit the working tree before creating the PR.
