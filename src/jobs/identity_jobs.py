@@ -1,4 +1,5 @@
 from collections.abc import Mapping
+from datetime import timedelta
 from typing import Any
 from uuid import UUID
 
@@ -15,6 +16,7 @@ from src.models.enums import ApprovalStatus, OneTimeTokenPurpose, UserStatus
 from src.repositories.approvals import ApprovalRepository
 from src.repositories.audit import AuditRepository
 from src.repositories.erasure import ErasureRepository
+from src.repositories.idempotency import IdempotencyRepository
 from src.repositories.impersonation import ImpersonationRepository
 from src.repositories.one_time_tokens import OneTimeTokenRepository
 from src.repositories.players import PlayerRepository
@@ -28,6 +30,7 @@ _MAX_TRIES = 5
 _BACKOFF_BASE_SECONDS = 2
 _SWEEP_BATCH = 500
 _PURGE_BATCH = 500
+_IDEMPOTENCY_RETENTION = timedelta(hours=24)  # P4-D6
 
 
 async def send_password_reset(ctx: Mapping[str, Any], *, ott_id: str) -> None:
@@ -144,6 +147,39 @@ async def purge_erasure_ledger(ctx: Mapping[str, Any]) -> None:
         async with session_factory() as session, session.begin():
             deleted = await ErasureRepository(session).delete_past_retention(
                 clock.now().date(), _PURGE_BATCH
+            )
+        if deleted < _PURGE_BATCH:
+            return
+
+
+async def expire_purchase_approvals(ctx: Mapping[str, Any]) -> None:
+    """Cron every 5 min. Cleanup only: decisions already treat the row as expired (R-03)."""
+    clock: Clock = ctx["clock"]
+    session_factory: SessionFactory = ctx["session_factory"]
+    while True:
+        async with session_factory() as session, session.begin():
+            flipped = await ApprovalRepository(session).expire_due(clock.now(), _SWEEP_BATCH)
+            audit = AuditService(AuditRepository(session), clock)
+            for approval_id in flipped:
+                audit.record(
+                    "approval.expired",
+                    actor_user_id=None,
+                    target_type="purchase_approval",
+                    target_id=approval_id,
+                    metadata={"trigger": "sweeper"},
+                )
+        if len(flipped) < _SWEEP_BATCH:
+            return
+
+
+async def purge_idempotency_keys(ctx: Mapping[str, Any]) -> None:
+    """Nightly cron. Stored responses hold `parent_note`, so they are not kept."""
+    clock: Clock = ctx["clock"]
+    session_factory: SessionFactory = ctx["session_factory"]
+    while True:
+        async with session_factory() as session, session.begin():
+            deleted = await IdempotencyRepository(session).delete_older_than(
+                clock.now() - _IDEMPOTENCY_RETENTION, _PURGE_BATCH
             )
         if deleted < _PURGE_BATCH:
             return

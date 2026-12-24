@@ -13,15 +13,18 @@ from src.core.security import PasswordHasher, encrypt_delivery, hash_token
 from src.db.session import SessionFactory
 from src.jobs.identity_jobs import (
     expire_impersonation_sessions,
+    expire_purchase_approvals,
     notify_child_decision,
     notify_parent_approval_request,
     purge_erasure_ledger,
+    purge_idempotency_keys,
     send_email_change,
     send_password_reset,
     send_trainer_invite,
     send_verification_email,
     send_welcome_email,
 )
+from src.models.approvals import IdempotencyKey, PurchaseApproval
 from src.models.audit import AuditLog
 from src.models.enums import ApprovalStatus, OneTimeTokenPurpose, UserStatus
 from src.models.identity import ImpersonationSession, OneTimeToken, RefreshToken, UserErasure
@@ -428,3 +431,70 @@ async def test__notify_child_decision__mails_only_a_real_child_mailbox(
     )
 
     assert sender.sent == expected
+
+
+async def test__expire_purchase_approvals__flips_due_rows_and_audits_once(
+    db_session: AsyncSession,
+    settings: Settings,
+    clock: FrozenClock,
+    hasher: PasswordHasher,
+    session_factory_for_jobs: object,
+) -> None:
+    trainer = await create_trainer(db_session, hasher)
+    parent = await create_user(db_session, hasher, email="parent@example.com")
+    child = await create_player_profile(db_session, parent, is_dependent=True)
+    due = await create_approval(
+        db_session, trainer, child, requested_at=clock.now() - timedelta(hours=48)
+    )
+    fresh = await create_approval(db_session, trainer, child, requested_at=clock.now())
+    ctx = _ctx(session_factory_for_jobs, RecordingEmailSender(), settings, clock)
+
+    await expire_purchase_approvals(ctx)
+    await expire_purchase_approvals(ctx)
+
+    statuses = await read(
+        db_session,
+        lambda s: s.execute(select(PurchaseApproval.id, PurchaseApproval.status)),
+    )
+    audit = await read(
+        db_session,
+        lambda s: s.execute(
+            select(AuditLog.target_id, AuditLog.metadata_).where(
+                AuditLog.action == "approval.expired"
+            )
+        ),
+    )
+    assert dict(statuses.all()) == {
+        due.id: ApprovalStatus.EXPIRED,
+        fresh.id: ApprovalStatus.PENDING,
+    }
+    assert audit.all() == [(due.id, {"trigger": "sweeper"})]
+
+
+async def test__purge_idempotency_keys__deletes_only_rows_older_than_a_day(
+    db_session: AsyncSession,
+    settings: Settings,
+    clock: FrozenClock,
+    hasher: PasswordHasher,
+    session_factory_for_jobs: object,
+) -> None:
+    user = await create_user(db_session, hasher, email="parent@example.com")
+    ages = {"old": timedelta(hours=24, seconds=1), "new": timedelta(hours=23)}
+    async with db_session.begin():
+        db_session.add_all(
+            IdempotencyKey(
+                principal_id=user.id,
+                key=key,
+                endpoint="POST /a",
+                request_hash="h",
+                created_at=clock.now() - age,
+            )
+            for key, age in ages.items()
+        )
+
+    await purge_idempotency_keys(
+        _ctx(session_factory_for_jobs, RecordingEmailSender(), settings, clock)
+    )
+
+    left = await read(db_session, lambda s: s.scalars(select(IdempotencyKey.key)))
+    assert list(left) == ["new"]

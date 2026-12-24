@@ -10,8 +10,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.core.config import Settings
 from src.core.errors import ErrorCode
 from src.core.security import PasswordHasher, erasure_email_hash
+from src.models.approvals import IdempotencyKey, PurchaseApproval
 from src.models.audit import AuditLog
-from src.models.enums import LinkStatus, ShareLinkKind, UserStatus
+from src.models.enums import ApprovalStatus, LinkStatus, ShareLinkKind, UserStatus
 from src.models.identity import (
     ImpersonationSession,
     Profile,
@@ -31,6 +32,7 @@ from tests.e2e.conftest import bearer, login
 from tests.fakes.clock import FrozenClock
 from tests.helpers import (
     create_admin,
+    create_approval,
     create_coach,
     create_player_profile,
     create_share_link,
@@ -347,3 +349,42 @@ async def test__erase_coach__anonymises_every_coach_profile_and_leaves_no_person
     assert await read(db_session, profiles) == [(None, None, [], False, False)] * 2
     for needle in ("Secretbio", "Secretcredential", "Secretcertificate"):
         assert await text_columns_containing(db_session, needle) == []
+
+
+async def test__erase_parent__expires_approvals_and_drops_notes_and_idempotency_keys(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    clock: FrozenClock,
+) -> None:
+    headers = await _admin(client, db_session, hasher)
+    trainer = await create_trainer(db_session, hasher)
+    parent = await create_user(db_session, hasher, email=_PARENT_EMAIL)
+    kid = await create_player_profile(db_session, parent, is_dependent=True)
+    for status in (ApprovalStatus.PENDING, ApprovalStatus.DENIED):
+        await create_approval(
+            db_session,
+            trainer,
+            kid,
+            requested_at=clock.now(),
+            status=status,
+            parent_note="secret note",
+        )
+    async with db_session.begin():
+        db_session.add(
+            IdempotencyKey(principal_id=parent.id, key="k", endpoint="POST /a", request_hash="h")
+        )
+
+    response = await client.request("DELETE", f"{_USERS}/{parent.id}", json={}, headers=headers)
+
+    assert response.status_code == HTTPStatus.OK, response.text
+    rows = await read(
+        db_session,
+        lambda s: s.execute(select(PurchaseApproval.status, PurchaseApproval.parent_note)),
+    )
+    keys = await read(db_session, lambda s: s.scalars(select(IdempotencyKey.id)))
+    assert sorted(rows.all()) == [
+        (ApprovalStatus.DENIED, None),
+        (ApprovalStatus.EXPIRED, None),
+    ]
+    assert list(keys) == []
