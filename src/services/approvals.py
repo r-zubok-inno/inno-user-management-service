@@ -237,7 +237,7 @@ class ApprovalService:
             raise _not_found()  # rollback also removes the reservation
         if effective_status(approval, now) is not ApprovalStatus.PENDING:
             if approval.status is ApprovalStatus.PENDING:
-                self._expire(approval, actor_user_id=parent_id)
+                self._expire(approval, actor_user_id=parent_id, act_user_id=act_user_id, ctx=ctx)
             await self._idempotency.release(parent_id, key)
             return None
         if decision is ApprovalStatus.APPROVED:
@@ -297,14 +297,23 @@ class ApprovalService:
         link = await self._players.get_link(trainer_id, player_id, for_update=True)
         return link is not None and link.status is LinkStatus.ACTIVE
 
-    def _expire(self, approval: PurchaseApproval, *, actor_user_id: UUID) -> None:
+    def _expire(
+        self,
+        approval: PurchaseApproval,
+        *,
+        actor_user_id: UUID,
+        act_user_id: UUID | None = None,
+        ctx: RequestContext | None = None,
+    ) -> None:
         approval.status = ApprovalStatus.EXPIRED
         self._audit.record(
             "approval.expired",
             actor_user_id=actor_user_id,
+            act_user_id=act_user_id,
             target_type="purchase_approval",
             target_id=approval.id,
             metadata={"trigger": "lazy"},
+            ctx=ctx,
         )
 
 
