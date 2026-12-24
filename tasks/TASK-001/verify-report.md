@@ -751,3 +751,106 @@
 ### Recommendations (non-blocking)
 - 5 minor documentation findings remain open in `code-reviewer-findings.md` ("Task 26 re-review").
 - Commit the working tree before creating the PR.
+
+---
+
+## Verification Report: P4 Tasks 1-6 approval tests
+
+**Tier:** Standard
+**Date:** 2026-12-24
+**Branch:** feature/epic-01-p4-part1 (`b1b43f4` plus uncommitted changes)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL | Modified: `tests/fakes/purchases.py`, `tests/integration/test_approval_races.py`, `tests/integration/test_approval_service.py`, `code-reviewer-findings.md`. Untracked: `writing-plans-plan-p4.md`. This report adds `verify-report.md` |
+| 2 | File naming | PASS | `tasks/` and `specs/` files are skill-prefixed (README/MANIFEST exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run pytest`: 932 passed, 6 xfailed, 1 warning (JWT test key length). `test_approval_races.py` run 10 more times: 5 passed each time |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 222 files formatted |
+| 7 | mypy | PASS | `mypy .`: no issues in 218 source files |
+| 8 | Coverage | PASS | 99% total; `services/approvals.py` 97% (lines 87, 98, 291, 296 not run), `repositories/approvals.py` 95% |
+| 9 | OWASP review | FAIL | Relies on the P4 review of the same `src/` (unchanged since): 3 open major business-logic flaws (A04, insecure design). `src/` was not reviewed again here |
+| 10 | GOLDEN-PRINCIPLES review | PASS | Limited to the test diff: no blocking deviation (test names follow the project's `test__component__behavior` form) |
+
+**Result:** FAIL for merge (open major defects, uncommitted files). Automated gates 4-8 pass.
+
+### Strict xfails
+`pytest --runxfail` on the three tests: all 6 cases fail on their intended assertion.
+- Flag off with an open request: 2 charges possible.
+- Flag off with an ended link, no link or an inactive trainer: no `NOT_FOUND`.
+- Gateway timeout after charge: the row ends as `denied` or `expired`.
+
+### Blocking Issues
+- The three major review findings are open. The review reports that they cannot charge anyone yet (unavailable gateway, no caller of `ApprovalService.request`). The timeout case needs a design decision before the fix.
+- Commit the tests and task docs. `git diff --check` reports nothing.
+
+### Recommendations
+- Fix flag order and link check in `ApprovalService.request`, then remove the matching xfail markers (strict, so they fail once fixed).
+- The 7 minor review findings remain open, except the missing concurrency tests, which this change adds.
+
+---
+
+## Verification Report: P4 unknown-outcome tests
+
+**Tier:** Standard
+**Date:** 2026-12-24
+**Branch:** feature/epic-01-p4-part1 (`b1b43f4` plus uncommitted changes)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL | 14 modified files; untracked migration `0006` and `writing-plans-plan-p4.md` |
+| 2 | File naming | PASS | `tasks/TASK-001/` and `specs/` files are skill-prefixed (README/MANIFEST exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run pytest --cov`: 950 passed, 1 warning; no xfail or skip markers. `test_approval_races.py` run 10 more times: 5 passed each time |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 223 files already formatted |
+| 7 | mypy | PASS | `mypy .`: no issues in 219 source files |
+| 8 | Coverage | PASS | 99% total; `services/approvals.py` 98% (lines 97, 108, 320, 342 not run), `repositories/approvals.py` 95% (lines 69-70), `stub_gateways.py` 85% (lines 35, 38, 53, 56, includes the stub `complete` and `cancel`) |
+| 9 | OWASP review | FAIL | One major design flaw from the second fix review is still in the code (A04): deny on a marked row is refused, and approve calls `complete` even long after 48 h, so it can make a first charge |
+| 10 | GOLDEN-PRINCIPLES review | N/A | Not reviewed separately in this run |
+
+**Result:** FAIL for merge (1 open major defect, uncommitted files). Automated gates 4-8 pass.
+
+### Blocking Issues
+- Open major finding in `code-reviewer-findings.md` (second fix review): after an unknown outcome the parent cannot refuse the purchase. It cannot charge anyone today: the stub gateway always answers `502` and nothing calls `ApprovalService.request`.
+- The fix, migration `0006`, the tests and the task documents are not committed.
+
+### Recommendations
+- Fix the major finding (deny and overdue approve use `PurchaseGateway.cancel`), or record an explicit decision to defer it until an Epic-02/05 adapter is connected.
+- Minor findings in `code-reviewer-findings.md` still apply; the missing tests for a failing `cancel`, erasure, impersonation and a repeated unknown outcome are reported as added by this change.
+- `/verify` was not able to confirm CI (Full tier); run it before merging to `main`.
+
+---
+
+## Verification Report: P4 failed commit after deny's `cancel`
+
+**Tier:** Standard
+**Date:** 2026-12-24
+**Branch:** feature/epic-01-p4-part1 (`b1b43f4` plus uncommitted changes)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL | 14 modified files (this report included); untracked migration `0006` and `writing-plans-plan-p4.md`. `git diff --check` clean before this section |
+| 2 | File naming | PASS | `tasks/TASK-001/` and `specs/` files are skill-prefixed (README/MANIFEST exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run pytest --cov=src`: 961 passed, 1 warning; no xfail or skip markers found. `test_approval_races.py` run 10 more times: 5 passed each time |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 223 files already formatted |
+| 7 | mypy | PASS | `mypy .`: no issues in 219 source files |
+| 8 | Coverage | PASS | 99% total; `services/approvals.py` 99% (lines 97, 108, 372 not run), `repositories/approvals.py` 95% (lines 69-70), `stub_gateways.py` 85% (lines 35, 38, 53, 56) |
+| 9 | OWASP review | PASS | Manual, not exhaustive: the fourth fix review has 0 critical and 0 major; the gateway log carries the approval id and error type only |
+| 10 | GOLDEN-PRINCIPLES review | PASS | Limited to the approval diff: no blocking deviation. `_apply` length and parameter count stay as an open minor finding |
+
+**Result:** FAIL on the DoD Minimum only (uncommitted files); gates 4-8 pass.
+
+### Blocking Issues
+- Commit the fix, migration `0006`, the tests and the task documents (untracked files must be staged).
+
+### Non-blocking, open (fourth fix review, 5 minor)
+- A cancelled approval stays `pending` although it can never be approved; decide before an Epic-02/05 adapter is connected.
+- The port does not say how `cancel` reports "not charged"; same timing.
+- `_apply` mixes deny settlement with the general flow.
+- The charge marker stays set on an `approved` row.
+- Two texts are out of date (`writing-plans-plan-p4.md`, `models/approvals.py` comment).
+- CI and other Full-tier checks were not run.

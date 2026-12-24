@@ -50,6 +50,14 @@ class PlayerRepository:
         )
         return bool(result.scalar_one())
 
+    async def child_profile(self, login_user_id: UUID) -> PlayerProfile | None:
+        result = await self._session.execute(
+            select(PlayerProfile).where(
+                PlayerProfile.login_user_id == login_user_id, PlayerProfile.is_active.is_(True)
+            )
+        )
+        return result.scalar_one_or_none()
+
     async def get_owned_dependent(
         self, owner_id: UUID, player_id: UUID, *, for_update: bool = False
     ) -> PlayerProfile | None:

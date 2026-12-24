@@ -13,20 +13,34 @@ from src.core.security import PasswordHasher, encrypt_delivery, hash_token
 from src.db.session import SessionFactory
 from src.jobs.identity_jobs import (
     expire_impersonation_sessions,
+    expire_purchase_approvals,
+    notify_child_decision,
+    notify_parent_approval_request,
     purge_erasure_ledger,
+    purge_idempotency_keys,
     send_email_change,
     send_password_reset,
     send_trainer_invite,
     send_verification_email,
     send_welcome_email,
 )
+from src.models.approvals import IdempotencyKey, PurchaseApproval
 from src.models.audit import AuditLog
-from src.models.enums import OneTimeTokenPurpose, UserStatus
+from src.models.enums import ApprovalStatus, OneTimeTokenPurpose, UserStatus
 from src.models.identity import ImpersonationSession, OneTimeToken, RefreshToken, UserErasure
 from src.services.factory import ServiceBuilder
 from tests.fakes.clock import FrozenClock
-from tests.fakes.email import RecordingEmailSender
-from tests.helpers import create_admin, create_user, delivery_ciphertext_of, make_ctx, read
+from tests.fakes.email import RecordingEmailSender, SentEmail
+from tests.helpers import (
+    create_admin,
+    create_approval,
+    create_player_profile,
+    create_trainer,
+    create_user,
+    delivery_ciphertext_of,
+    make_ctx,
+    read,
+)
 
 pytestmark = mark.integration
 
@@ -351,3 +365,136 @@ async def test__send_email_change__mails_the_new_address_not_the_current_one(
             f"{settings.frontend_base_url}/confirm-email-change?token=raw-token",
         )
     ]
+
+
+@mark.parametrize(("age_hours", "mails"), [(0, 1), (48, 0)])
+async def test__notify_parent_approval_request__mails_only_while_pending(
+    db_session: AsyncSession,
+    settings: Settings,
+    clock: FrozenClock,
+    hasher: PasswordHasher,
+    session_factory_for_jobs: object,
+    age_hours: int,
+    mails: int,
+) -> None:
+    trainer = await create_trainer(db_session, hasher)
+    parent = await create_user(db_session, hasher, email="parent@example.com")
+    child = await create_player_profile(db_session, parent, is_dependent=True)
+    approval = await create_approval(
+        db_session, trainer, child, requested_at=clock.now() - timedelta(hours=age_hours)
+    )
+    sender = RecordingEmailSender()
+    expected = [
+        SentEmail(
+            parent.email, EmailTemplate.APPROVAL_REQUEST, f"{settings.frontend_base_url}/approvals"
+        )
+    ][:mails]
+
+    await notify_parent_approval_request(
+        _ctx(session_factory_for_jobs, sender, settings, clock), approval_id=str(approval.id)
+    )
+
+    assert sender.sent == expected
+
+
+@mark.parametrize(
+    ("child_email", "mails"),
+    [("kid@example.com", 1), ("child+1@users.invalid", 0)],
+)
+async def test__notify_child_decision__mails_only_a_real_child_mailbox(
+    db_session: AsyncSession,
+    settings: Settings,
+    clock: FrozenClock,
+    hasher: PasswordHasher,
+    session_factory_for_jobs: object,
+    child_email: str,
+    mails: int,
+) -> None:
+    trainer = await create_trainer(db_session, hasher)
+    parent = await create_user(db_session, hasher, email="parent@example.com")
+    child_user = await create_user(db_session, hasher, email=child_email)
+    child = await create_player_profile(
+        db_session, parent, is_dependent=True, login_user=child_user
+    )
+    approval = await create_approval(
+        db_session, trainer, child, requested_at=clock.now(), status=ApprovalStatus.DENIED
+    )
+    sender = RecordingEmailSender()
+    expected = [
+        SentEmail(
+            child_email, EmailTemplate.CHILD_DECISION, f"{settings.frontend_base_url}/approvals"
+        )
+    ][:mails]
+
+    await notify_child_decision(
+        _ctx(session_factory_for_jobs, sender, settings, clock), approval_id=str(approval.id)
+    )
+
+    assert sender.sent == expected
+
+
+async def test__expire_purchase_approvals__flips_due_rows_and_audits_once(
+    db_session: AsyncSession,
+    settings: Settings,
+    clock: FrozenClock,
+    hasher: PasswordHasher,
+    session_factory_for_jobs: object,
+) -> None:
+    trainer = await create_trainer(db_session, hasher)
+    parent = await create_user(db_session, hasher, email="parent@example.com")
+    child = await create_player_profile(db_session, parent, is_dependent=True)
+    due = await create_approval(
+        db_session, trainer, child, requested_at=clock.now() - timedelta(hours=48)
+    )
+    fresh = await create_approval(db_session, trainer, child, requested_at=clock.now())
+    ctx = _ctx(session_factory_for_jobs, RecordingEmailSender(), settings, clock)
+
+    await expire_purchase_approvals(ctx)
+    await expire_purchase_approvals(ctx)
+
+    statuses = await read(
+        db_session,
+        lambda s: s.execute(select(PurchaseApproval.id, PurchaseApproval.status)),
+    )
+    audit = await read(
+        db_session,
+        lambda s: s.execute(
+            select(AuditLog.target_id, AuditLog.metadata_).where(
+                AuditLog.action == "approval.expired"
+            )
+        ),
+    )
+    assert dict(statuses.all()) == {
+        due.id: ApprovalStatus.EXPIRED,
+        fresh.id: ApprovalStatus.PENDING,
+    }
+    assert audit.all() == [(due.id, {"trigger": "sweeper"})]
+
+
+async def test__purge_idempotency_keys__deletes_only_rows_older_than_a_day(
+    db_session: AsyncSession,
+    settings: Settings,
+    clock: FrozenClock,
+    hasher: PasswordHasher,
+    session_factory_for_jobs: object,
+) -> None:
+    user = await create_user(db_session, hasher, email="parent@example.com")
+    ages = {"old": timedelta(hours=24, seconds=1), "new": timedelta(hours=23)}
+    async with db_session.begin():
+        db_session.add_all(
+            IdempotencyKey(
+                principal_id=user.id,
+                key=key,
+                endpoint="POST /a",
+                request_hash="h",
+                created_at=clock.now() - age,
+            )
+            for key, age in ages.items()
+        )
+
+    await purge_idempotency_keys(
+        _ctx(session_factory_for_jobs, RecordingEmailSender(), settings, clock)
+    )
+
+    left = await read(db_session, lambda s: s.scalars(select(IdempotencyKey.key)))
+    assert list(left) == ["new"]

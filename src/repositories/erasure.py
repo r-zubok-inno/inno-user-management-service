@@ -5,7 +5,8 @@ from uuid import UUID
 from sqlalchemy import CursorResult, and_, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.models.enums import AvailabilitySubject, LinkStatus
+from src.models.approvals import IdempotencyKey, PurchaseApproval
+from src.models.enums import ApprovalStatus, AvailabilitySubject, LinkStatus
 from src.models.identity import ImpersonationSession, OneTimeToken, UserErasure, UserStatusChange
 from src.models.profiles import (
     AvailabilityWindow,
@@ -103,6 +104,27 @@ class ErasureRepository:
             update(ImpersonationSession)
             .where(ImpersonationSession.target_user_id.in_(user_ids))
             .values(reason=None)
+            .execution_options(synchronize_session=False)
+        )
+
+    async def scrub_approvals(self, user_ids: list[UUID]) -> None:
+        """Nothing stays open, no parent free text, and no stored response survives."""
+        theirs = PurchaseApproval.parent_user_id.in_(user_ids)
+        await self._session.execute(
+            update(PurchaseApproval)
+            .where(theirs, PurchaseApproval.status == ApprovalStatus.PENDING)
+            .values(status=ApprovalStatus.EXPIRED)
+            .execution_options(synchronize_session=False)
+        )
+        await self._session.execute(
+            update(PurchaseApproval)
+            .where(theirs)
+            .values(parent_note=None)
+            .execution_options(synchronize_session=False)
+        )
+        await self._session.execute(
+            delete(IdempotencyKey)
+            .where(IdempotencyKey.principal_id.in_(user_ids))
             .execution_options(synchronize_session=False)
         )
 

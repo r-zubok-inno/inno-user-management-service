@@ -687,8 +687,8 @@ class DenyApprovalRequest(StrictRequest):
     parent_note: str | None = Field(default=None, max_length=500)
 ```
 
-`GET`: query `status` (default `pending`), `cursor`, `limit`; `CursorPage[ApprovalResponse]`. `approve` has no body; calls the owning service (Epic-02/05 Protocol) in the same transaction; 10 parallel calls yield one effect.
-**Status codes:** GET 200. POST 200 `ApprovalResponse`; 400/422 missing `Idempotency-Key`; 403 `FORBIDDEN` (direct super_admin token, TASK-002 R-01); 404 (other parent's row); 409 `APPROVAL_NOT_PENDING` (also past `expires_at`, TASK-002 R-03); 502 `NOT_AVAILABLE`.
+`GET`: query `status` (default `pending`), `cursor`, `limit`; `CursorPage[ApprovalResponse]`. `approve` has no body; calls the owning service (Epic-02/05 Protocol, which does not share the caller's database session); 10 parallel calls yield one effect.
+**Status codes:** GET 200. POST 200 `ApprovalResponse`; 400/422 missing `Idempotency-Key`; 403 `FORBIDDEN` (direct super_admin token, TASK-002 R-01); 404 (other parent's row); 409 `APPROVAL_NOT_PENDING` (also past `expires_at`, TASK-002 R-03); 409 `INVALID_STATE_TRANSITION` (approve: player no longer with the trainer; deny: an earlier approve did not confirm and the charge turns out to exist, so the row is now `approved`); 502 `NOT_AVAILABLE`.
 `GET` with `status=pending` excludes rows past `expires_at`; `status=expired` includes them (TASK-002 R-03, see `architect-architecture.md`).
 
 ---

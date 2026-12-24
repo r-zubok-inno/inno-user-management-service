@@ -6,7 +6,7 @@ child on an endpoint open to players, which is CHILD_FORBIDDEN. Every route of t
 a row or listed in `_OUTSIDE_MATRIX`.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from http import HTTPMethod, HTTPStatus
 from re import escape, fullmatch, split
@@ -55,6 +55,7 @@ class Row:
     child: int
     super_admin: int
     body: dict[str, object] | None = None
+    headers: dict[str, str] = field(default_factory=dict)
 
 
 _MISSING = UUID("00000000-0000-7000-8000-000000000000")
@@ -65,6 +66,8 @@ _GONE = HTTPStatus.NOT_FOUND
 _BAD = HTTPStatus.UNPROCESSABLE_ENTITY
 
 _PLAYER = f"/me/players/{_MISSING}"
+_APPROVAL = f"/me/approvals/{_MISSING}"
+_KEY = {"Idempotency-Key": "matrix"}
 _DEPENDENT: dict[str, object] = {
     "display_name": "Sam Doe",
     "birth_date": "2018-05-01",
@@ -108,6 +111,9 @@ _MATRIX = [
     ),
     Row(HTTPMethod.DELETE, f"{_PLAYER}/trainers/{_MISSING}", _NO, _NO, _GONE, _NO, _NO),
     Row(HTTPMethod.POST, f"{_PLAYER}/login", _NO, _NO, _GONE, _NO, _NO, _LOGIN),
+    Row(HTTPMethod.GET, "/me/approvals", _NO, _NO, _OK, _NO, _NO),
+    Row(HTTPMethod.POST, f"{_APPROVAL}/approve", _NO, _NO, _GONE, _NO, _NO, headers=_KEY),
+    Row(HTTPMethod.POST, f"{_APPROVAL}/deny", _NO, _NO, _GONE, _NO, _NO, {}, headers=_KEY),
     Row(HTTPMethod.GET, "/me/availability", _NO, _OK, _OK, _OK, _NO),
     Row(HTTPMethod.PUT, "/me/availability", _NO, _BAD, _BAD, _BAD, _NO, {}),
     Row(HTTPMethod.GET, f"{_PLAYER}/availability", _NO, _NO, _GONE, _GONE, _NO),
@@ -188,7 +194,7 @@ async def test__permission_matrix__status_per_role(
     expected = HTTPStatus.UNAUTHORIZED if caller is Caller.ANONYMOUS else getattr(row, caller)
 
     response = await client.request(
-        row.method, f"/api/v1{row.path}", headers=headers, json=row.body
+        row.method, f"/api/v1{row.path}", headers=headers | row.headers, json=row.body
     )
 
     assert response.status_code == expected, response.text

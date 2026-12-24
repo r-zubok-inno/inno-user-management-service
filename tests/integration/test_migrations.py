@@ -1,5 +1,5 @@
-from datetime import UTC, datetime, time
-from uuid import UUID, uuid4
+from datetime import UTC, datetime, time, timedelta
+from uuid import UUID, uuid4, uuid7
 
 from alembic.autogenerate import compare_metadata
 from alembic.command import downgrade, upgrade
@@ -8,11 +8,21 @@ from alembic.migration import MigrationContext
 from pytest import MonkeyPatch, mark, raises
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError, IntegrityError
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
+from src.core.security import PasswordHasher
 from src.db.base import Base
-from src.models import audit, identity, profiles  # noqa: F401  (register tables on Base.metadata)
+from src.models import (  # noqa: F401  (register tables on Base.metadata)
+    approvals,
+    audit,
+    identity,
+    profiles,
+)
+from src.models.approvals import PurchaseApproval
+from src.models.enums import ApprovalStatus
 from tests.conftest import APP_ROLE
+from tests.fakes.clock import FrozenClock
+from tests.helpers import create_player_profile, create_trainer, create_user
 
 pytestmark = mark.integration
 
@@ -32,6 +42,8 @@ _EXPECTED_TABLES = {
     "impersonation_sessions",
     "user_erasures",
     "user_status_changes",
+    "purchase_approvals",
+    "idempotency_keys",
 }
 _INSERT_USER = text(
     "INSERT INTO users (id, email, password_hash, role, status) "
@@ -410,6 +422,49 @@ async def test__migration_0004__reason_columns_are_scrubbable(
         nullable = {table: is_nullable for table, is_nullable in rows}
 
     assert nullable == {"impersonation_sessions": "YES", "user_status_changes": "YES"}
+
+
+@mark.parametrize(("amount_cents", "token_amount"), [(None, None), (100, 1), (0, None), (None, 0)])
+async def test__purchase_approvals__requires_exactly_one_positive_amount(
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    clock: FrozenClock,
+    amount_cents: int | None,
+    token_amount: int | None,
+) -> None:
+    trainer = await create_trainer(db_session, hasher)
+    parent = await create_user(db_session, hasher, email="parent@example.com")
+    child = await create_player_profile(db_session, parent, is_dependent=True)
+
+    with raises(IntegrityError, match="ck_purchase_approvals_amount"):
+        async with db_session.begin():
+            db_session.add(
+                PurchaseApproval(
+                    player_profile_id=child.id,
+                    parent_user_id=parent.id,
+                    trainer_id=trainer.id,
+                    subject_type="event",
+                    subject_id=uuid7(),
+                    amount_cents=amount_cents,
+                    token_amount=token_amount,
+                    status=ApprovalStatus.PENDING,
+                    requested_at=clock.now(),
+                    expires_at=clock.now() + timedelta(hours=48),
+                )
+            )
+
+
+async def test__trainer_profiles__rejects_malformed_colour(
+    db_session: AsyncSession, hasher: PasswordHasher
+) -> None:
+    trainer = await create_trainer(db_session, hasher)
+
+    with raises(IntegrityError, match="ck_trainer_profiles_primary_colour"):
+        async with db_session.begin():
+            await db_session.execute(
+                text("UPDATE trainer_profiles SET primary_colour = 'red' WHERE user_id = :id"),
+                {"id": trainer.id},
+            )
 
 
 def _ignore_trigram_indexes(

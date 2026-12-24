@@ -51,3 +51,10 @@ class Gender(StrEnum):
 class AvailabilitySubject(StrEnum):
     PLAYER = "player"  # subject_id = player_profiles.id
     COACH = "coach"  # subject_id = coach user id (decision P2-D2)
+
+
+class ApprovalStatus(StrEnum):
+    PENDING = "pending"
+    APPROVED = "approved"
+    DENIED = "denied"
+    EXPIRED = "expired"

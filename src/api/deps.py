@@ -20,6 +20,7 @@ from src.core.rate_limit import (
 from src.core.security import AccessClaims, hmac_hash
 from src.models.enums import Role, UserStatus
 from src.repositories.impersonation import ImpersonationRepository
+from src.repositories.players import PlayerRepository
 from src.repositories.tenancy import TenancyRepository
 from src.repositories.users import UserRepository
 from src.services.auth import AuthService
@@ -173,6 +174,23 @@ def require_role(*roles: Role) -> Callable[[Principal], Awaitable[Principal]]:
         return principal
 
     return dependency
+
+
+_require_player = require_role(Role.PLAYER)
+
+
+async def require_parent(
+    principal: Annotated[Principal, Depends(_require_player)], session: SessionDep
+) -> Principal:
+    """Purchases and payment methods are closed to child logins (FR-036).
+
+    Epic-05 routes must use this dependency too.
+    """
+    async with session.begin():
+        is_child = await PlayerRepository(session).is_child_login(principal.user_id)
+    if is_child:
+        raise DomainError(ErrorCode.CHILD_FORBIDDEN, "Child accounts cannot do this.")
+    return principal
 
 
 async def require_tenant_scope(

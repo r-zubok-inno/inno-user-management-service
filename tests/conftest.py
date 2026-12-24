@@ -14,6 +14,7 @@ from src.core.security import AccessTokenCodec, PasswordHasher
 from src.db.session import SessionFactory
 from src.services.factory import ServiceBuilder, ServiceDeps
 from tests.fakes.clock import FrozenClock
+from tests.fakes.purchases import FakePurchaseGateway
 from tests.fakes.queue import InMemoryJobQueue
 from tests.fakes.rsvp import FakeRsvpGateway
 from tests.fakes.session import borrow
@@ -87,6 +88,11 @@ def rsvp() -> FakeRsvpGateway:
 
 
 @fixture
+def purchases() -> FakePurchaseGateway:
+    return FakePurchaseGateway()
+
+
+@fixture
 def service_deps(
     settings: Settings,
     clock: FrozenClock,
@@ -95,6 +101,7 @@ def service_deps(
     redis: FakeAsyncRedis,
     object_storage: InMemoryObjectStorage,
     rsvp: FakeRsvpGateway,
+    purchases: FakePurchaseGateway,
 ) -> ServiceDeps:
     return ServiceDeps(
         clock=clock,
@@ -104,6 +111,7 @@ def service_deps(
         redis=redis,
         storage=object_storage,
         rsvp=rsvp,
+        purchases=purchases,
     )
 
 
@@ -173,7 +181,8 @@ async def clean_committed_data(migrated_engine: AsyncEngine) -> AsyncIterator[No
 async def _truncate(connection: AsyncConnection) -> None:
     await connection.execute(
         text(
-            "TRUNCATE audit_log, user_erasures, impersonation_sessions, user_status_changes, "
+            "TRUNCATE idempotency_keys, purchase_approvals, audit_log, user_erasures, "
+            "impersonation_sessions, user_status_changes, "
             "availability_windows, share_link_events, trainer_player_links, "
             "share_links, player_profiles, coach_profiles, trainer_profiles, one_time_tokens, "
             "refresh_tokens, profiles, users CASCADE"

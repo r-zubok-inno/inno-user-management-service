@@ -2,6 +2,7 @@ from datetime import date, datetime, time
 from uuid import UUID, uuid7
 
 from sqlalchemy import (
+    CHAR,
     Boolean,
     CheckConstraint,
     Date,
@@ -45,11 +46,20 @@ class TrainerProfile(TimestampMixin, Base):
     """The tenant root. Created by admin provisioning in P3; tests create it directly."""
 
     __tablename__ = "trainer_profiles"
+    __table_args__ = (
+        CheckConstraint(r"primary_colour ~ '^#[0-9A-Fa-f]{6}$'", name="primary_colour"),
+        CheckConstraint(r"secondary_colour ~ '^#[0-9A-Fa-f]{6}$'", name="secondary_colour"),
+    )
 
     user_id: Mapped[UUID] = mapped_column(_user_fk(), primary_key=True)
     business_name: Mapped[str] = mapped_column(String(200))
     slug: Mapped[str] = mapped_column(String(80), unique=True)
     logo_key: Mapped[str | None] = mapped_column(String(255))
+    primary_colour: Mapped[str | None] = mapped_column(CHAR(7))
+    secondary_colour: Mapped[str | None] = mapped_column(CHAR(7))
+    address: Mapped[str | None] = mapped_column(String(255))
+    website: Mapped[str | None] = mapped_column(String(255))
+    description: Mapped[str | None] = mapped_column(Text)
 
 
 class CoachProfile(TimestampMixin, Base):

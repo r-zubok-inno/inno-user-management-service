@@ -5,15 +5,17 @@ from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.config import Settings
-from src.core.ports import Clock, JobQueue, ObjectStorage, RsvpGateway
+from src.core.ports import Clock, JobQueue, ObjectStorage, PurchaseGateway, RsvpGateway
 from src.core.rate_limit import RateLimiter
 from src.core.security import AccessTokenCodec, PasswordHasher
 from src.db.session import UnitOfWork
 from src.repositories.admin import AdminRepository
+from src.repositories.approvals import ApprovalRepository
 from src.repositories.audit import AuditRepository
 from src.repositories.availability import AvailabilityRepository
 from src.repositories.coaches import CoachRepository
 from src.repositories.erasure import ErasureRepository
+from src.repositories.idempotency import IdempotencyRepository
 from src.repositories.impersonation import ImpersonationRepository
 from src.repositories.one_time_tokens import OneTimeTokenRepository
 from src.repositories.players import PlayerRepository
@@ -22,6 +24,7 @@ from src.repositories.share_links import ShareLinkRepository
 from src.repositories.tenancy import TenancyRepository
 from src.repositories.users import UserRepository
 from src.services.admin import AdminService
+from src.services.approvals import ApprovalService
 from src.services.audit import AuditService
 from src.services.auth import AuthService
 from src.services.availability import AvailabilityService
@@ -53,6 +56,7 @@ class ServiceDeps:
     redis: Redis
     storage: ObjectStorage
     rsvp: RsvpGateway
+    purchases: PurchaseGateway
 
 
 class ServiceBuilder:
@@ -83,6 +87,19 @@ class ServiceBuilder:
             principal_cache=self._cache(),
             clock=deps.clock,
             settings=deps.settings,
+        )
+
+    def approvals(self) -> ApprovalService:
+        return ApprovalService(
+            uow=self._uow(),
+            queue=self._queue,
+            approvals=ApprovalRepository(self._session),
+            idempotency=IdempotencyRepository(self._session),
+            users=UserRepository(self._session),
+            players=PlayerRepository(self._session),
+            purchases=self._deps.purchases,
+            audit=self._audit(),
+            clock=self._deps.clock,
         )
 
     def profile(self) -> ProfileService:

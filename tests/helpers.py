@@ -15,7 +15,15 @@ from src.core.config import Settings
 from src.core.context import RequestContext
 from src.core.ports import JobName
 from src.core.security import PasswordHasher, decrypt_delivery
-from src.models.enums import LinkSource, LinkStatus, Role, ShareLinkKind, UserStatus
+from src.models.approvals import PurchaseApproval
+from src.models.enums import (
+    ApprovalStatus,
+    LinkSource,
+    LinkStatus,
+    Role,
+    ShareLinkKind,
+    UserStatus,
+)
 from src.models.identity import OneTimeToken, Profile, User
 from src.models.profiles import (
     CoachProfile,
@@ -210,6 +218,33 @@ async def link_player(
     async with session.begin():
         session.add(link)
     return link
+
+
+async def create_approval(
+    session: AsyncSession,
+    trainer: User,
+    profile: PlayerProfile,
+    *,
+    requested_at: datetime,
+    status: ApprovalStatus = ApprovalStatus.PENDING,
+    parent_note: str | None = None,
+) -> PurchaseApproval:
+    approval = PurchaseApproval(
+        id=uuid7(),
+        player_profile_id=profile.id,
+        parent_user_id=profile.owner_user_id,
+        trainer_id=trainer.id,
+        subject_type="event",
+        subject_id=uuid7(),
+        amount_cents=100,
+        status=status,
+        requested_at=requested_at,
+        expires_at=requested_at + timedelta(hours=48),
+        parent_note=parent_note,
+    )
+    async with session.begin():
+        session.add(approval)
+    return approval
 
 
 async def create_share_link(

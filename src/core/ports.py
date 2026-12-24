@@ -5,6 +5,8 @@ from enum import StrEnum
 from typing import Protocol
 from uuid import UUID
 
+from src.core.errors import DomainError
+
 
 class Clock(Protocol):
     def now(self) -> datetime: ...
@@ -17,6 +19,9 @@ class JobName(StrEnum):
     SEND_EMAIL_CHANGE = "send_email_change"
     SEND_TRAINER_INVITE = "send_trainer_invite"
     PURGE_ERASURE_LEDGER = "purge_erasure_ledger"
+    NOTIFY_PARENT_APPROVAL_REQUEST = "notify_parent_approval_request"
+    NOTIFY_CHILD_DECISION = "notify_child_decision"
+    NOTIFY_PARENT_SHARE_LINK_BLOCKED = "notify_parent_share_link_blocked"
 
 
 class JobQueue(Protocol):
@@ -35,6 +40,9 @@ class EmailTemplate(StrEnum):
     WELCOME = "welcome"
     EMAIL_CHANGE = "email_change"
     TRAINER_INVITE = "trainer_invite"
+    APPROVAL_REQUEST = "approval_request"
+    CHILD_DECISION = "child_decision"
+    SHARE_LINK_BLOCKED = "share_link_blocked"
 
 
 class EmailDeliveryError(Exception):
@@ -55,6 +63,48 @@ class RsvpGateway(Protocol):
     async def has_future_paid_commitments(
         self, *, player_profile_id: UUID, trainer_ids: Sequence[UUID]
     ) -> bool: ...
+
+
+class PurchaseNotChargedError(DomainError):
+    """The only failure that proves no charge exists for the `approval_id`.
+
+    Raise it only when no earlier or in-flight call can have charged or still can.
+    """
+
+
+class ChargeState(StrEnum):
+    CHARGED = "charged"
+    NOT_CHARGED = "not_charged"
+
+
+class PurchaseGateway(Protocol):
+    """Epic-02/05 boundary (P4-D2): executes a purchase the parent approved.
+
+    The adapter MUST be idempotent by `approval_id`: the caller's commit can fail after this
+    call succeeded. It MUST NOT use the caller's database session.
+
+    Raise `PurchaseNotChargedError` when nothing was charged. Every other exception means the
+    outcome is unknown: the approval cannot be denied or expired until it is settled.
+    """
+
+    async def complete(
+        self,
+        *,
+        approval_id: UUID,
+        subject_type: str,
+        subject_id: UUID,
+        amount_cents: int | None,
+        token_amount: int | None,
+    ) -> None: ...
+
+    async def cancel(self, *, approval_id: UUID) -> ChargeState:
+        """Stop a purchase that must not be attempted again.
+
+        Used to settle an unknown outcome. It can be repeated for one `approval_id`.
+        `NOT_CHARGED` guarantees that no charge exists and none can happen later: a later
+        `complete` for this `approval_id` MUST raise `PurchaseNotChargedError`.
+        """
+        ...
 
 
 @dataclass(frozen=True)

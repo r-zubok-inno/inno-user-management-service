@@ -3,7 +3,12 @@ from datetime import timedelta
 from uuid import UUID
 
 from src.core.errors import DomainError, ErrorCode
-from src.core.ports import PresignedUpload, StoredObject
+from src.core.ports import (
+    ChargeState,
+    PresignedUpload,
+    PurchaseNotChargedError,
+    StoredObject,
+)
 
 
 class NoCommitmentsRsvpGateway:
@@ -13,6 +18,24 @@ class NoCommitmentsRsvpGateway:
         self, *, player_profile_id: UUID, trainer_ids: Sequence[UUID]
     ) -> bool:
         return False
+
+
+class UnavailablePurchaseGateway:
+    """Until Epic-02/05 exist nothing can be charged, so nothing can be approved."""
+
+    async def complete(
+        self,
+        *,
+        approval_id: UUID,
+        subject_type: str,
+        subject_id: UUID,
+        amount_cents: int | None,
+        token_amount: int | None,
+    ) -> None:
+        raise PurchaseNotChargedError(ErrorCode.NOT_AVAILABLE, "Purchases are not available yet.")
+
+    async def cancel(self, *, approval_id: UUID) -> ChargeState:
+        return ChargeState.NOT_CHARGED
 
 
 class UnconfiguredObjectStorage:

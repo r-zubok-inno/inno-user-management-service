@@ -231,6 +231,14 @@ catalogue in `specs/api-designer-spec.md` and are not repeated here.
 
 #### R-03. Approval expiry is enforced by time, the sweeper only cleans up
 
+- **Unconfirmed charge:** any gateway failure on approve other than `PurchaseNotChargedError` (timeout included) commits `charge_unconfirmed_at` and answers `502`. While it is set, the row is
+  never effectively expired (predicate, list, sweeper), and approve may be retried until `expires_at`
+  (the gateway is idempotent by `approval_id`). A retry answered with `PurchaseNotChargedError` clears the marker.
+  Deny, approve after `expires_at` and approve after the trainer link ended never charge: they call `PurchaseGateway.cancel`.
+  `charged` records the row as approved (approve answers `200`, deny answers `409`). `not_charged` clears the marker: deny then
+  denies, an overdue approve expires the row (`409 APPROVAL_NOT_PENDING`), an ended link answers `409`. An unknown answer keeps
+  the marker and answers `502`. A marked row nobody retries stays `pending`; Epic-05 reconciliation must resolve it. A commit that fails after a successful call, or a cancelled request, still leaves
+  no marker; Epic-05 reconciliation must cover it. Erasure still expires the row and keeps the marker for reconciliation.
 - **Single predicate:** an approval is *effectively expired* when `status = 'pending' AND expires_at <= :now`. The boundary
   `expires_at == now` counts as expired. `:now` comes from `Clock` and is bound as a parameter. SQL `now()` is never used, so
   tests with the `Clock` fake are deterministic.

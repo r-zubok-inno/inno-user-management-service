@@ -1,8 +1,10 @@
 from collections.abc import Mapping
+from datetime import timedelta
 from typing import Any
 from uuid import UUID
 
 from arq import Retry
+from sqlalchemy.ext.asyncio import AsyncSession
 from structlog import get_logger
 
 from src.core.config import Settings
@@ -10,13 +12,17 @@ from src.core.ports import Clock, EmailDeliveryError, EmailSender, EmailTemplate
 from src.core.security import decrypt_delivery
 from src.core.synthetic_email import is_synthetic_email
 from src.db.session import SessionFactory
-from src.models.enums import OneTimeTokenPurpose, UserStatus
+from src.models.enums import ApprovalStatus, OneTimeTokenPurpose, UserStatus
+from src.repositories.approvals import ApprovalRepository
 from src.repositories.audit import AuditRepository
 from src.repositories.erasure import ErasureRepository
+from src.repositories.idempotency import IdempotencyRepository
 from src.repositories.impersonation import ImpersonationRepository
 from src.repositories.one_time_tokens import OneTimeTokenRepository
+from src.repositories.players import PlayerRepository
 from src.repositories.refresh_tokens import RefreshTokenRepository
 from src.repositories.users import UserRepository
+from src.services.approvals import effective_status
 from src.services.audit import AuditService
 
 _logger = get_logger(__name__)
@@ -24,6 +30,7 @@ _MAX_TRIES = 5
 _BACKOFF_BASE_SECONDS = 2
 _SWEEP_BATCH = 500
 _PURGE_BATCH = 500
+_IDEMPOTENCY_RETENTION = timedelta(hours=24)  # P4-D6
 
 
 async def send_password_reset(ctx: Mapping[str, Any], *, ott_id: str) -> None:
@@ -85,6 +92,29 @@ async def send_welcome_email(ctx: Mapping[str, Any], *, user_id: str) -> None:
         _retry_or_give_up(ctx, exc, user_id=user_id)
 
 
+async def notify_parent_approval_request(ctx: Mapping[str, Any], *, approval_id: str) -> None:
+    clock: Clock = ctx["clock"]
+    session_factory: SessionFactory = ctx["session_factory"]
+    async with session_factory() as session, session.begin():
+        approval = await ApprovalRepository(session).get(UUID(approval_id))
+        recipient = None
+        if approval and effective_status(approval, clock.now()) is ApprovalStatus.PENDING:
+            recipient = await _active_email(session, approval.parent_user_id)
+    await _send_notice(ctx, recipient, EmailTemplate.APPROVAL_REQUEST, "approvals", approval_id)
+
+
+async def notify_child_decision(ctx: Mapping[str, Any], *, approval_id: str) -> None:
+    session_factory: SessionFactory = ctx["session_factory"]
+    async with session_factory() as session, session.begin():
+        approval = await ApprovalRepository(session).get(UUID(approval_id))
+        recipient = None
+        if approval is not None:
+            profile = await PlayerRepository(session).get_profile(approval.player_profile_id)
+            if profile is not None and profile.login_user_id is not None:
+                recipient = await _active_email(session, profile.login_user_id)
+    await _send_notice(ctx, recipient, EmailTemplate.CHILD_DECISION, "approvals", approval_id)
+
+
 async def expire_impersonation_sessions(ctx: Mapping[str, Any]) -> None:
     """Cron every 5 min. Cleanup only: `get_principal` already rejects an expired session."""
     clock: Clock = ctx["clock"]
@@ -117,6 +147,39 @@ async def purge_erasure_ledger(ctx: Mapping[str, Any]) -> None:
         async with session_factory() as session, session.begin():
             deleted = await ErasureRepository(session).delete_past_retention(
                 clock.now().date(), _PURGE_BATCH
+            )
+        if deleted < _PURGE_BATCH:
+            return
+
+
+async def expire_purchase_approvals(ctx: Mapping[str, Any]) -> None:
+    """Cron every 5 min. Cleanup only: decisions already treat the row as expired (R-03)."""
+    clock: Clock = ctx["clock"]
+    session_factory: SessionFactory = ctx["session_factory"]
+    while True:
+        async with session_factory() as session, session.begin():
+            flipped = await ApprovalRepository(session).expire_due(clock.now(), _SWEEP_BATCH)
+            audit = AuditService(AuditRepository(session), clock)
+            for approval_id in flipped:
+                audit.record(
+                    "approval.expired",
+                    actor_user_id=None,
+                    target_type="purchase_approval",
+                    target_id=approval_id,
+                    metadata={"trigger": "sweeper"},
+                )
+        if len(flipped) < _SWEEP_BATCH:
+            return
+
+
+async def purge_idempotency_keys(ctx: Mapping[str, Any]) -> None:
+    """Nightly cron. Stored responses hold `parent_note`, so they are not kept."""
+    clock: Clock = ctx["clock"]
+    session_factory: SessionFactory = ctx["session_factory"]
+    while True:
+        async with session_factory() as session, session.begin():
+            deleted = await IdempotencyRepository(session).delete_older_than(
+                clock.now() - _IDEMPOTENCY_RETENTION, _PURGE_BATCH
             )
         if deleted < _PURGE_BATCH:
             return
@@ -166,6 +229,33 @@ async def _send(
         _retry_or_give_up(ctx, exc, ott_id=ott_id)
         return
     await _forget_token(session_factory, token_id)
+
+
+async def _active_email(session: AsyncSession, user_id: UUID) -> str | None:
+    user = await UserRepository(session).get_by_id(user_id)
+    if user is None or user.status is not UserStatus.ACTIVE or is_synthetic_email(user.email):
+        return None
+    return user.email
+
+
+async def _send_notice(
+    ctx: Mapping[str, Any],
+    recipient: str | None,
+    template: EmailTemplate,
+    path: str,
+    subject_id: str,
+) -> None:
+    """Notices carry no secret: the link points at a signed-in page."""
+    settings: Settings = ctx["settings"]
+    sender: EmailSender = ctx["email_sender"]
+    if recipient is None:
+        _logger.info("job.skipped", subject_id=subject_id)
+        return
+    link = f"{settings.frontend_base_url}/{path}"
+    try:
+        await sender.send(to=recipient, template=template, link=link)
+    except EmailDeliveryError as exc:
+        _retry_or_give_up(ctx, exc, subject_id=subject_id)
 
 
 def _retry_or_give_up(ctx: Mapping[str, Any], exc: EmailDeliveryError, **log_fields: str) -> None:
