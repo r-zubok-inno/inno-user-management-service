@@ -13,6 +13,7 @@ from src.core.security import PasswordHasher, encrypt_delivery, hash_token
 from src.db.session import SessionFactory
 from src.jobs.identity_jobs import (
     expire_impersonation_sessions,
+    notify_child_decision,
     notify_parent_approval_request,
     purge_erasure_ledger,
     send_email_change,
@@ -22,7 +23,7 @@ from src.jobs.identity_jobs import (
     send_welcome_email,
 )
 from src.models.audit import AuditLog
-from src.models.enums import OneTimeTokenPurpose, UserStatus
+from src.models.enums import ApprovalStatus, OneTimeTokenPurpose, UserStatus
 from src.models.identity import ImpersonationSession, OneTimeToken, RefreshToken, UserErasure
 from src.services.factory import ServiceBuilder
 from tests.fakes.clock import FrozenClock
@@ -387,6 +388,42 @@ async def test__notify_parent_approval_request__mails_only_while_pending(
     ][:mails]
 
     await notify_parent_approval_request(
+        _ctx(session_factory_for_jobs, sender, settings, clock), approval_id=str(approval.id)
+    )
+
+    assert sender.sent == expected
+
+
+@mark.parametrize(
+    ("child_email", "mails"),
+    [("kid@example.com", 1), ("child+1@users.invalid", 0)],
+)
+async def test__notify_child_decision__mails_only_a_real_child_mailbox(
+    db_session: AsyncSession,
+    settings: Settings,
+    clock: FrozenClock,
+    hasher: PasswordHasher,
+    session_factory_for_jobs: object,
+    child_email: str,
+    mails: int,
+) -> None:
+    trainer = await create_trainer(db_session, hasher)
+    parent = await create_user(db_session, hasher, email="parent@example.com")
+    child_user = await create_user(db_session, hasher, email=child_email)
+    child = await create_player_profile(
+        db_session, parent, is_dependent=True, login_user=child_user
+    )
+    approval = await create_approval(
+        db_session, trainer, child, requested_at=clock.now(), status=ApprovalStatus.DENIED
+    )
+    sender = RecordingEmailSender()
+    expected = [
+        SentEmail(
+            child_email, EmailTemplate.CHILD_DECISION, f"{settings.frontend_base_url}/approvals"
+        )
+    ][:mails]
+
+    await notify_child_decision(
         _ctx(session_factory_for_jobs, sender, settings, clock), approval_id=str(approval.id)
     )
 

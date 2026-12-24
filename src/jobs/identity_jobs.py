@@ -17,6 +17,7 @@ from src.repositories.audit import AuditRepository
 from src.repositories.erasure import ErasureRepository
 from src.repositories.impersonation import ImpersonationRepository
 from src.repositories.one_time_tokens import OneTimeTokenRepository
+from src.repositories.players import PlayerRepository
 from src.repositories.refresh_tokens import RefreshTokenRepository
 from src.repositories.users import UserRepository
 from src.services.approvals import effective_status
@@ -97,6 +98,18 @@ async def notify_parent_approval_request(ctx: Mapping[str, Any], *, approval_id:
         if approval and effective_status(approval, clock.now()) is ApprovalStatus.PENDING:
             recipient = await _active_email(session, approval.parent_user_id)
     await _send_notice(ctx, recipient, EmailTemplate.APPROVAL_REQUEST, "approvals", approval_id)
+
+
+async def notify_child_decision(ctx: Mapping[str, Any], *, approval_id: str) -> None:
+    session_factory: SessionFactory = ctx["session_factory"]
+    async with session_factory() as session, session.begin():
+        approval = await ApprovalRepository(session).get(UUID(approval_id))
+        recipient = None
+        if approval is not None:
+            profile = await PlayerRepository(session).get_profile(approval.player_profile_id)
+            if profile is not None and profile.login_user_id is not None:
+                recipient = await _active_email(session, profile.login_user_id)
+    await _send_notice(ctx, recipient, EmailTemplate.CHILD_DECISION, "approvals", approval_id)
 
 
 async def expire_impersonation_sessions(ctx: Mapping[str, Any]) -> None:
