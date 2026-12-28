@@ -8,6 +8,7 @@ from src.core.security import PasswordHasher
 from tests.e2e.conftest import bearer, login
 from tests.fakes.clock import FrozenClock
 from tests.helpers import (
+    create_admin,
     create_coach,
     create_player_profile,
     create_trainer,
@@ -161,3 +162,49 @@ async def test__me_availability__offset_times_are_422(
 
     assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
     assert response.json()["error_code"] == "VALIDATION_ERROR"
+
+
+async def test__availability__admin_reads_a_coach_week_and_nothing_else(
+    client: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher
+) -> None:
+    trainer = await create_trainer(db_session, hasher)
+    coach, _ = await create_coach(db_session, hasher, trainer)
+    former, _ = await create_coach(
+        db_session, hasher, trainer, email="former@example.com", is_active=False
+    )
+    player = await create_user(db_session, hasher, email="p@example.com")
+    await create_player_profile(db_session, player)
+    admin = await create_admin(db_session, hasher)
+    # Read before any request: a 404 rolls the shared session back and expires the objects.
+    coach_id, admin_email = coach.id, admin.email
+    hidden_ids = [former.id, player.id, trainer.id]
+    await client.put(_ME, json={"windows": [_WINDOW]}, headers=await _headers(client, coach.email))
+    admin_headers = await _headers(client, admin_email)
+
+    seen = await client.get(f"/api/v1/admin/users/{coach_id}/availability", headers=admin_headers)
+    hidden = [
+        await client.get(f"/api/v1/admin/users/{user_id}/availability", headers=admin_headers)
+        for user_id in hidden_ids
+    ]
+
+    assert seen.status_code == HTTPStatus.OK
+    assert len(seen.json()["windows"]) == 1
+    assert [response.status_code for response in hidden] == [HTTPStatus.NOT_FOUND] * 3
+
+
+async def test__availability__admin_reads_a_suspended_coach_week(
+    client: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher
+) -> None:
+    trainer = await create_trainer(db_session, hasher)
+    coach, _ = await create_coach(db_session, hasher, trainer)
+    admin = await create_admin(db_session, hasher)
+    coach_id = coach.id
+    admin_headers = await _headers(client, admin.email)
+    deactivated = await client.post(
+        f"/api/v1/admin/users/{coach_id}/deactivate", json={}, headers=admin_headers
+    )
+
+    seen = await client.get(f"/api/v1/admin/users/{coach_id}/availability", headers=admin_headers)
+
+    assert deactivated.status_code == HTTPStatus.OK
+    assert seen.status_code == HTTPStatus.OK

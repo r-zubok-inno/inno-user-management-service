@@ -83,6 +83,14 @@ class AvailabilityService:
             )
             return await self._read(subject)
 
+    async def get_coach_week(self, user_id: UUID) -> Week:
+        """Cross-tenant on purpose (FR-041): the calling route must require a super_admin."""
+        async with self._uow.begin():
+            if await self._coaches.get_active_by_user(user_id) is None:
+                raise _not_found()
+            subject = Subject(AvailabilitySubject.COACH, user_id, await self._timezone(user_id))
+            return await self._read(subject)
+
     async def _own_subject(self, user_id: UUID, role: Role) -> Subject:
         if role is Role.COACH:  # decision P2-D2
             return Subject(AvailabilitySubject.COACH, user_id, await self._timezone(user_id))

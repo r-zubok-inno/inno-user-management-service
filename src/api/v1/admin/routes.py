@@ -5,7 +5,11 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query
 
 from src.api.deps import Principal, RequestContextDep, require_admin
-from src.api.providers import get_admin_service, get_impersonation_service
+from src.api.providers import (
+    get_admin_service,
+    get_availability_service,
+    get_impersonation_service,
+)
 from src.api.v1.admin.schemas import (
     AdminUpdateUser,
     AdminUserDetail,
@@ -22,12 +26,14 @@ from src.api.v1.admin.schemas import (
     to_summary,
 )
 from src.api.v1.auth.schemas import AcceptedResponse
+from src.api.v1.common.availability import AvailabilityResponse, to_availability_response
 from src.api.v1.common.pagination import PageDep
 from src.api.v1.common.responses import error_responses
 from src.api.v1.common.schemas import CursorPage, NoNulStr, Role, UserStatus
 from src.core.errors import ErrorCode
 from src.repositories.admin import UserFilter
 from src.services.admin import AdminService, NewTrainer
+from src.services.availability import AvailabilityService
 from src.services.impersonation import ImpersonationService
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -100,6 +106,21 @@ async def list_users(
 )
 async def get_user(user_id: UUID, _: _AdminDep, service: _AdminServiceDep) -> AdminUserDetail:
     return to_detail(await service.get_user(user_id))
+
+
+@router.get(
+    "/users/{user_id}/availability",
+    response_model=AvailabilityResponse,
+    summary="Availability of a coach",
+    operation_id="admin_coach_availability",
+    responses=error_responses(*_COMMON_ERRORS, ErrorCode.NOT_FOUND),
+)
+async def coach_availability(
+    user_id: UUID,
+    _: _AdminDep,
+    service: Annotated[AvailabilityService, Depends(get_availability_service)],
+) -> AvailabilityResponse:
+    return to_availability_response(await service.get_coach_week(user_id))
 
 
 @router.patch(
