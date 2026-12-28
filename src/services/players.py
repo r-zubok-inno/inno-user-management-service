@@ -116,7 +116,8 @@ class PlayerService:
             for trainer_id in dict.fromkeys(data.trainer_ids):
                 if not await self._users.lock_active_trainer_for_share(trainer_id):
                     raise _not_found()
-                self._players.add_link(_new_link(trainer_id, profile.id, now))
+                share_link_id = await self._players.own_share_link_id(owner_id, trainer_id)
+                self._players.add_link(_new_link(trainer_id, profile.id, now, share_link_id))
             return await self._view(profile)
 
     async def list_dependents(
@@ -212,11 +213,16 @@ class PlayerService:
                 raise _not_found()
             link = await self._players.get_link(trainer_id, profile.id, for_update=True)
             is_new = link is None or link.status is LinkStatus.INACTIVE
-            if link is None:
-                self._players.add_link(_new_link(trainer_id, profile.id, self._clock.now()))
-            elif link.status is LinkStatus.INACTIVE:
-                link.status = LinkStatus.ACTIVE
-                link.linked_at = self._clock.now()
+            if is_new:
+                share_link_id = await self._players.own_share_link_id(owner_id, trainer_id)
+                now = self._clock.now()
+                if link is None:
+                    self._players.add_link(_new_link(trainer_id, profile.id, now, share_link_id))
+                else:
+                    link.status = LinkStatus.ACTIVE
+                    link.linked_at = now
+                    link.share_link_id = share_link_id
+                    link.source = _inherited_source(share_link_id)
             links = await self._players.links_for([profile.id])
             added = next(row for row in links[profile.id] if row.trainer_id == trainer_id)
             login_user_id = profile.login_user_id
@@ -297,12 +303,20 @@ class PlayerService:
             raise DomainError(ErrorCode.INVALID_AGE, "Dependents must be 1 to 18 years old.")
 
 
-def _new_link(trainer_id: UUID, player_id: UUID, now: datetime) -> TrainerPlayerLink:
+def _inherited_source(share_link_id: UUID | None) -> LinkSource:
+    """A dependent's link records where the parent's own link came from (GAP-D6)."""
+    return LinkSource.SHARE_LINK if share_link_id else LinkSource.PARENT
+
+
+def _new_link(
+    trainer_id: UUID, player_id: UUID, now: datetime, share_link_id: UUID | None
+) -> TrainerPlayerLink:
     return TrainerPlayerLink(
         id=uuid7(),
         trainer_id=trainer_id,
         player_profile_id=player_id,
-        source=LinkSource.PARENT,
+        source=_inherited_source(share_link_id),
+        share_link_id=share_link_id,
         linked_at=now,
         status=LinkStatus.ACTIVE,
     )

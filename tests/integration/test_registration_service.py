@@ -545,12 +545,16 @@ async def test__redeem__coach_under_another_trainer_is_already_assigned(
     other = await create_trainer(db_session, hasher, email="o@example.com", slug="o")
     coach, _ = await create_coach(db_session, hasher, other, email=_EMAIL)
 
-    link_id = coach_link.id
+    link_id, other_id = coach_link.id, other.id
 
     with raises(DomainError) as raised:
         await _redeem(builder.registration(), coach_link, coach)
 
     assert raised.value.code is ErrorCode.COACH_ALREADY_ASSIGNED
+    assert raised.value.details == {
+        "trainer_id": str(other_id),
+        "trainer_business_name": "Acme Tennis",
+    }
     assert await _use_count(db_session, link_id) == 0
 
 

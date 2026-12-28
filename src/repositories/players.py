@@ -7,7 +7,7 @@ from sqlalchemy import exists, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.pagination import PageRequest
-from src.models.enums import LinkStatus
+from src.models.enums import LinkSource, LinkStatus
 from src.models.profiles import PlayerProfile, TrainerPlayerLink, TrainerProfile
 from src.repositories.keyset import keyset_after
 from src.repositories.tenancy import own_profile_clause
@@ -20,6 +20,7 @@ class LinkRow:
     business_name: str
     status: LinkStatus
     linked_at: datetime
+    source: LinkSource
 
 
 class PlayerRepository:
@@ -88,6 +89,21 @@ class PlayerRepository:
         )
         return result.scalar_one_or_none()
 
+    async def own_share_link_id(self, owner_id: UUID, trainer_id: UUID) -> UUID | None:
+        """The ShareLink behind the adult's own active link with this trainer, if any."""
+        result = await self._session.execute(
+            select(TrainerPlayerLink.share_link_id)
+            .join(PlayerProfile, PlayerProfile.id == TrainerPlayerLink.player_profile_id)
+            .where(
+                own_profile_clause(owner_id),
+                TrainerPlayerLink.trainer_id == trainer_id,
+                TrainerPlayerLink.status == LinkStatus.ACTIVE,
+                TrainerPlayerLink.source == LinkSource.SHARE_LINK,
+            )
+            .limit(1)
+        )
+        return result.scalar_one_or_none()
+
     async def has_duplicate(
         self,
         owner_id: UUID,
@@ -139,6 +155,7 @@ class PlayerRepository:
                     business_name,
                     link.status,
                     link.linked_at,
+                    link.source,
                 )
             )
         return grouped

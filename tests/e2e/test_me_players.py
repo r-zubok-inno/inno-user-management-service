@@ -3,15 +3,24 @@ from uuid import UUID, uuid4
 
 from httpx import AsyncClient
 from pytest import fixture, mark, param
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.security import PasswordHasher
+from src.models.enums import LinkSource
 from src.models.identity import User
+from src.models.profiles import TrainerPlayerLink
 from tests.conftest import STRONG_PASSWORD
 from tests.e2e.conftest import bearer, login
 from tests.fakes.clock import FrozenClock
 from tests.fakes.rsvp import FakeRsvpGateway
-from tests.helpers import create_player_profile, create_trainer, create_user, link_player
+from tests.helpers import (
+    create_player_profile,
+    create_share_link,
+    create_trainer,
+    create_user,
+    link_player,
+)
 
 pytestmark = mark.integration
 
@@ -366,6 +375,7 @@ async def test__me_players__delete_with_paid_commitment_is_409_and_keeps_depende
 
     assert response.status_code == HTTPStatus.CONFLICT
     assert response.json()["error_code"] == "ACTIVE_COMMITMENTS"
+    assert response.json()["details"] == {"count": "1"}
     assert unchanged.json() == created.json()
 
 
@@ -549,3 +559,45 @@ async def test__me_players__child_login_rejects_an_unusable_username(
     )
 
     assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+
+
+@mark.parametrize("source", [LinkSource.SHARE_LINK, LinkSource.PARENT])
+async def test__me_players__link_source_follows_the_parents_own_link(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    clock: FrozenClock,
+    source: LinkSource,
+) -> None:
+    trainer = await create_trainer(db_session, hasher)
+    parent = await create_user(db_session, hasher, email="parent@example.com")
+    own = await create_player_profile(db_session, parent)
+    link = await link_player(db_session, trainer, own, linked_at=clock.now())
+    if source is LinkSource.SHARE_LINK:
+        share_link = await create_share_link(db_session, trainer)
+        async with db_session.begin():
+            link.source, link.share_link_id = source, share_link.id
+            db_session.add(link)
+    headers = bearer((await login(client, "parent@example.com"))["access_token"])
+    body = {
+        "display_name": "Sam",
+        "birth_date": "2018-05-01",
+        "gender": "female",
+        "trainer_ids": [str(trainer.id)],
+    }
+
+    response = await client.post("/api/v1/me/players", json=body, headers=headers)
+    dependent_url = f"{_PLAYERS}/{response.json()['id']}/trainers"
+    await client.delete(f"{dependent_url}/{trainer.id}", headers=headers)
+    async with db_session.begin():
+        statement = select(TrainerPlayerLink).where(
+            TrainerPlayerLink.player_profile_id == UUID(response.json()["id"])
+        )
+        ended = (await db_session.execute(statement)).scalar_one()
+        ended.source = next(other for other in LinkSource if other is not source)  # stale
+    reactivated = await client.post(
+        dependent_url, json={"trainer_id": str(trainer.id)}, headers=headers
+    )
+
+    assert [item["source"] for item in response.json()["links"]] == [source.value]
+    assert reactivated.json()["source"] == source.value

@@ -1,37 +1,45 @@
-from datetime import date, timedelta
-from uuid import UUID, uuid7
+from datetime import date, datetime, timedelta
+from uuid import UUID, uuid4, uuid7
 
 from arq import Retry
 from pytest import mark, raises
 from pytest_mock import MockerFixture
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from structlog.testing import capture_logs
 
 from src.core.config import Settings
-from src.core.ports import EmailTemplate
+from src.core.errors import DomainError, ErrorCode
+from src.core.ports import EmailTemplate, ObjectStorageError
 from src.core.security import PasswordHasher, encrypt_delivery, hash_token
 from src.db.session import SessionFactory
+from src.integrations.stub_gateways import UnconfiguredObjectStorage
 from src.jobs.identity_jobs import (
     expire_impersonation_sessions,
     expire_purchase_approvals,
     notify_child_decision,
     notify_parent_approval_request,
     notify_parent_share_link_blocked,
+    purge_erased_objects,
     purge_erasure_ledger,
+    purge_expired_tokens,
     purge_idempotency_keys,
     send_email_change,
     send_password_reset,
     send_trainer_invite,
     send_verification_email,
     send_welcome_email,
+    sweep_erased_objects,
 )
 from src.models.approvals import IdempotencyKey, PurchaseApproval
 from src.models.audit import AuditLog
 from src.models.enums import ApprovalStatus, OneTimeTokenPurpose, UserStatus
 from src.models.identity import ImpersonationSession, OneTimeToken, RefreshToken, UserErasure
+from src.repositories.refresh_tokens import RefreshTokenRepository
 from src.services.factory import ServiceBuilder
 from tests.fakes.clock import FrozenClock
 from tests.fakes.email import RecordingEmailSender, SentEmail
+from tests.fakes.storage import InMemoryObjectStorage
 from tests.helpers import (
     create_admin,
     create_approval,
@@ -250,6 +258,7 @@ async def test__purge_erasure_ledger__deletes_only_rows_strictly_past_retention(
                     reason=None,
                     erased_at=clock.now(),
                     legal_retention_until=retention_until,
+                    objects_purged_at=clock.now(),
                 )
             )
 
@@ -284,6 +293,7 @@ async def test__purge_erasure_ledger__processes_more_rows_than_one_batch(
                     reason=None,
                     erased_at=clock.now(),
                     legal_retention_until=past,
+                    objects_purged_at=clock.now(),
                 )
             )
 
@@ -531,3 +541,375 @@ async def test__purge_idempotency_keys__deletes_only_rows_older_than_a_day(
 
     left = await read(db_session, lambda s: s.scalars(select(IdempotencyKey.key)))
     assert list(left) == ["new"]
+
+
+async def test__purge_erased_objects__deletes_only_that_users_prefixes(
+    db_session: AsyncSession,
+    session_factory_for_jobs: SessionFactory,
+    object_storage: InMemoryObjectStorage,
+    clock: FrozenClock,
+) -> None:
+    user_id, other_id = uuid7(), uuid7()
+    async with db_session.begin():
+        db_session.add(_erasure_row(user_id, erased_at=clock.now()))
+    for key in (
+        f"avatars/{user_id}/a.png",
+        f"logos/{user_id}/b.svg",
+        f"uploads/logos/{user_id}/c.png",
+        f"avatars/{other_id}/d.png",
+    ):
+        object_storage.put(key, b"x")
+    ctx = {"object_storage": object_storage, "session_factory": session_factory_for_jobs}
+
+    await purge_erased_objects(ctx, user_id=str(user_id))
+    await purge_erased_objects(ctx, user_id=str(other_id))  # not erased: the guard skips it
+
+    assert list(object_storage.objects) == [f"avatars/{other_id}/d.png"]
+
+
+@mark.parametrize(("age_minutes", "is_marked"), [(59, False), (60, True)])
+async def test__sweep_erased_objects__marks_only_after_late_uploads_are_impossible(
+    db_session: AsyncSession,
+    session_factory_for_jobs: SessionFactory,
+    object_storage: InMemoryObjectStorage,
+    clock: FrozenClock,
+    age_minutes: int,
+    is_marked: bool,
+) -> None:
+    user_id = uuid7()
+    async with db_session.begin():
+        erased_at = clock.now() - timedelta(minutes=age_minutes)
+        db_session.add(_erasure_row(user_id, erased_at=erased_at))
+    object_storage.put(f"avatars/{user_id}/a.png", b"x")
+
+    await sweep_erased_objects(
+        {
+            "object_storage": object_storage,
+            "session_factory": session_factory_for_jobs,
+            "clock": clock,
+        }
+    )
+
+    assert object_storage.objects == {}
+    assert (await _purged_at(db_session, user_id) is not None) is is_marked
+
+
+async def test__sweep_erased_objects__retries_a_failed_user_and_stops_in_an_outage(
+    db_session: AsyncSession,
+    session_factory_for_jobs: SessionFactory,
+    object_storage: InMemoryObjectStorage,
+    clock: FrozenClock,
+    mocker: MockerFixture,
+) -> None:
+    user_ids = [uuid7() for _ in range(5)]
+    async with db_session.begin():
+        for user_id in user_ids:
+            db_session.add(_erasure_row(user_id, erased_at=clock.now() - timedelta(days=30)))
+    delete_prefix = mocker.patch.object(
+        object_storage, "delete_prefix", side_effect=ObjectStorageError("down")
+    )
+    ctx = {
+        "object_storage": object_storage,
+        "session_factory": session_factory_for_jobs,
+        "clock": clock,
+    }
+
+    await sweep_erased_objects(ctx)
+    attempts = delete_prefix.await_count
+    mocker.stopall()
+    clock.advance(timedelta(days=1))  # the next nightly run
+    await sweep_erased_objects(ctx)
+
+    assert attempts == 3
+    assert [await _purged_at(db_session, user_id) for user_id in user_ids] == [clock.now()] * 5
+
+
+async def test__sweep_erased_objects__rows_that_always_fail_do_not_starve_newer_ones(
+    db_session: AsyncSession,
+    session_factory_for_jobs: SessionFactory,
+    object_storage: InMemoryObjectStorage,
+    clock: FrozenClock,
+    mocker: MockerFixture,
+) -> None:
+    mocker.patch("src.jobs.identity_jobs._PURGE_BATCH", 2)
+    locked_ids = [uuid7() for _ in range(3)]
+    healthy_id = uuid7()
+    async with db_session.begin():
+        for age_days, user_id in zip((40, 39, 38, 30), (*locked_ids, healthy_id), strict=True):
+            erased_at = clock.now() - timedelta(days=age_days)
+            db_session.add(_erasure_row(user_id, erased_at=erased_at))
+    delete_prefix = object_storage.delete_prefix
+
+    async def refuse_locked(prefix: str) -> None:
+        if any(str(user_id) in prefix for user_id in locked_ids):
+            raise ObjectStorageError("retention lock")
+        await delete_prefix(prefix)
+
+    mocker.patch.object(object_storage, "delete_prefix", side_effect=refuse_locked)
+    ctx = {
+        "object_storage": object_storage,
+        "session_factory": session_factory_for_jobs,
+        "clock": clock,
+    }
+
+    await sweep_erased_objects(ctx)
+    clock.advance(timedelta(days=1))
+    await sweep_erased_objects(ctx)
+
+    assert await _purged_at(db_session, healthy_id) == clock.now()
+    assert [await _purged_at(db_session, user_id) for user_id in locked_ids] == [None] * 3
+
+
+async def test__purge_erasure_ledger__keeps_a_row_whose_objects_were_never_purged(
+    db_session: AsyncSession,
+    clock: FrozenClock,
+    settings: Settings,
+    session_factory_for_jobs: SessionFactory,
+) -> None:
+    user_id = uuid7()
+    row = _erasure_row(user_id, erased_at=clock.now())
+    row.legal_retention_until = clock.now().date() - timedelta(days=1)
+    async with db_session.begin():
+        db_session.add(row)
+
+    with capture_logs() as logs:
+        await purge_erasure_ledger(
+            _ctx(session_factory_for_jobs, RecordingEmailSender(), settings, clock)
+        )
+
+    assert await _purged_at(db_session, user_id) is None  # the row is still there
+    assert logs == [{"event": "erasure_ledger.kept_unpurged", "count": 1, "log_level": "warning"}]
+
+
+async def test__purge_erased_objects__dead_letter_names_the_job_and_the_error(
+    db_session: AsyncSession,
+    session_factory_for_jobs: SessionFactory,
+    object_storage: InMemoryObjectStorage,
+    clock: FrozenClock,
+    mocker: MockerFixture,
+) -> None:
+    user_id = uuid7()
+    async with db_session.begin():
+        db_session.add(_erasure_row(user_id, erased_at=clock.now()))
+    mocker.patch.object(object_storage, "delete_prefix", side_effect=ObjectStorageError("down"))
+    ctx = {
+        "object_storage": object_storage,
+        "session_factory": session_factory_for_jobs,
+        "job_try": 5,
+    }
+
+    with capture_logs() as logs:
+        await purge_erased_objects(ctx, user_id=str(user_id))
+
+    assert logs == [
+        {
+            "event": "job.dead_letter",
+            "job": "purge_erased_objects",
+            "error": "ObjectStorageError",
+            "attempts": 5,
+            "user_id": str(user_id),
+            "log_level": "error",
+        }
+    ]
+
+
+async def test__purge_erased_objects__unconfigured_store_is_not_retried(
+    db_session: AsyncSession,
+    session_factory_for_jobs: SessionFactory,
+    clock: FrozenClock,
+) -> None:
+    user_id = uuid7()
+    async with db_session.begin():
+        db_session.add(_erasure_row(user_id, erased_at=clock.now() - timedelta(days=1)))
+    ctx = {
+        "object_storage": UnconfiguredObjectStorage(),
+        "session_factory": session_factory_for_jobs,
+        "clock": clock,
+    }
+
+    await purge_erased_objects(ctx, user_id=str(user_id))
+    await sweep_erased_objects(ctx)
+
+    assert await _purged_at(db_session, user_id) is None
+
+
+async def test__object_purge_jobs__unexpected_storage_error_is_not_swallowed(
+    db_session: AsyncSession,
+    session_factory_for_jobs: SessionFactory,
+    object_storage: InMemoryObjectStorage,
+    clock: FrozenClock,
+    mocker: MockerFixture,
+) -> None:
+    user_id = uuid7()
+    async with db_session.begin():
+        db_session.add(_erasure_row(user_id, erased_at=clock.now() - timedelta(days=1)))
+    failure = DomainError(ErrorCode.RATE_LIMITED, "slow down")
+    mocker.patch.object(object_storage, "delete_prefix", side_effect=failure)
+    ctx = {
+        "object_storage": object_storage,
+        "session_factory": session_factory_for_jobs,
+        "clock": clock,
+    }
+
+    with raises(DomainError) as from_purge:
+        await purge_erased_objects(ctx, user_id=str(user_id))
+    with raises(DomainError) as from_sweep:
+        await sweep_erased_objects(ctx)
+
+    assert (from_purge.value, from_sweep.value) == (failure, failure)
+    assert await _purged_at(db_session, user_id) is None
+
+
+async def test__purge_expired_tokens__drops_rows_past_retention_and_stale_grace(
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    session_factory_for_jobs: SessionFactory,
+    clock: FrozenClock,
+    settings: Settings,
+) -> None:
+    user = await create_user(db_session, hasher)
+    now = clock.now()
+    successor = _refresh_row(user.id, "new", expires_at=now - timedelta(days=8))
+    old = _refresh_row(user.id, "old", expires_at=now - timedelta(days=9))
+    kept = _refresh_row(user.id, "kept", expires_at=now + timedelta(days=1))
+    kept.consumed_at = now - timedelta(minutes=1)
+    kept.grace_ciphertext = b"blob"
+    async with db_session.begin():
+        db_session.add_all([successor, kept])
+        await db_session.flush()
+        old.successor_id = successor.id
+        db_session.add(old)
+        for name, age_days in (("gone", 8), ("open", 6)):
+            db_session.add(
+                OneTimeToken(
+                    id=uuid7(),
+                    user_id=user.id,
+                    purpose=OneTimeTokenPurpose.EMAIL_VERIFY,
+                    token_hash=hash_token(name),
+                    expires_at=now - timedelta(days=age_days),
+                )
+            )
+
+    await purge_expired_tokens(
+        {"session_factory": session_factory_for_jobs, "clock": clock, "settings": settings}
+    )
+
+    refresh = await read(
+        db_session,
+        lambda s: s.execute(select(RefreshToken.token_hash, RefreshToken.grace_ciphertext)),
+    )
+    one_time = await read(db_session, lambda s: s.execute(select(OneTimeToken.token_hash)))
+    assert refresh.all() == [(hash_token("kept"), None)]
+    assert one_time.scalars().all() == [hash_token("open")]
+
+
+async def test__purge_expired_tokens__clears_stale_grace_beyond_one_batch(
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    session_factory_for_jobs: SessionFactory,
+    clock: FrozenClock,
+    settings: Settings,
+    mocker: MockerFixture,
+) -> None:
+    mocker.patch("src.jobs.identity_jobs._PURGE_BATCH", 2)
+    user = await create_user(db_session, hasher)
+    rows = [
+        _refresh_row(user.id, f"live{number}", expires_at=clock.now() + timedelta(days=1))
+        for number in range(5)
+    ]
+    for row in rows:
+        row.consumed_at = clock.now() - timedelta(minutes=1)
+        row.grace_ciphertext = b"blob"
+    async with db_session.begin():
+        db_session.add_all(rows)
+
+    await purge_expired_tokens(
+        {"session_factory": session_factory_for_jobs, "clock": clock, "settings": settings}
+    )
+
+    grace = await read(db_session, lambda s: s.execute(select(RefreshToken.grace_ciphertext)))
+    assert grace.scalars().all() == [None] * 5
+
+
+async def test__purge_expired_tokens__removes_one_time_tokens_beyond_one_batch(
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    session_factory_for_jobs: SessionFactory,
+    clock: FrozenClock,
+    settings: Settings,
+    mocker: MockerFixture,
+) -> None:
+    mocker.patch("src.jobs.identity_jobs._PURGE_BATCH", 2)
+    user = await create_user(db_session, hasher)
+    async with db_session.begin():
+        db_session.add_all(
+            OneTimeToken(
+                id=uuid7(),
+                user_id=user.id,
+                purpose=OneTimeTokenPurpose.EMAIL_VERIFY,
+                token_hash=hash_token(f"gone{number}"),
+                expires_at=clock.now() - timedelta(days=8),
+            )
+            for number in range(5)
+        )
+
+    await purge_expired_tokens(
+        {"session_factory": session_factory_for_jobs, "clock": clock, "settings": settings}
+    )
+
+    one_time = await read(db_session, lambda s: s.execute(select(OneTimeToken.token_hash)))
+    assert one_time.scalars().all() == []
+
+
+async def test__purge_expired_tokens__removes_a_successor_whose_predecessor_is_kept(
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    clock: FrozenClock,
+) -> None:
+    user = await create_user(db_session, hasher)
+    successor = _refresh_row(user.id, "new", expires_at=clock.now() - timedelta(days=9))
+    predecessor = _refresh_row(user.id, "old", expires_at=clock.now() - timedelta(days=8))
+    async with db_session.begin():
+        db_session.add(successor)
+        await db_session.flush()
+        predecessor.successor_id = successor.id
+        db_session.add(predecessor)
+
+    # The batch limit separates the pair, as two batches of the job can.
+    async with db_session.begin():
+        batch = await RefreshTokenRepository(db_session).purge_expired(
+            clock.now() - timedelta(days=8, hours=12), 1
+        )
+
+    rows = await read(
+        db_session,
+        lambda s: s.execute(select(RefreshToken.token_hash, RefreshToken.successor_id)),
+    )
+    assert batch.deleted == 1
+    assert rows.all() == [(hash_token("old"), None)]
+
+
+def _erasure_row(user_id: UUID, *, erased_at: datetime) -> UserErasure:
+    return UserErasure(
+        id=uuid7(),
+        original_user_id=user_id,
+        original_email_hash="0" * 64,
+        erased_by=uuid7(),
+        erased_at=erased_at,
+        legal_retention_until=date(2033, 1, 1),
+    )
+
+
+def _refresh_row(user_id: UUID, name: str, *, expires_at: datetime) -> RefreshToken:
+    return RefreshToken(
+        id=uuid7(),
+        user_id=user_id,
+        family_id=uuid4(),
+        token_hash=hash_token(name),
+        expires_at=expires_at,
+    )
+
+
+async def _purged_at(session: AsyncSession, user_id: UUID) -> datetime | None:
+    statement = select(UserErasure.objects_purged_at).where(UserErasure.original_user_id == user_id)
+    return (await read(session, lambda s: s.execute(statement))).scalar_one()

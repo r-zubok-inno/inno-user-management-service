@@ -2622,3 +2622,242 @@ All four Minor findings of the second review are fixed. No Critical or Major iss
 - Not run: coverage and `pip-audit` (plan Task 12, Step 2).
 - No source or test file was changed by this review.
 - DoD "no uncommitted changes" is not met: the change is uncommitted.
+
+---
+
+# Epic-01 audit gap fixes review (uncommitted on `69c1fde`, worktree `epic-01-gaps`) — 2026-12-28
+
+## Summary
+The code follows the G-1..G-5 decisions in `specs/architect-architecture.md`, and all automated gates pass. No Critical issue. Two Major findings: three erasures that always fail block the nightly object sweep for everyone else, and the NFR-001/NFR-004 misses are recorded without figures or a cause. Seven Minor findings.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- [ ] **Three erasures that always fail stop the sweep for every later user** - `src/jobs/identity_jobs.py:231-264` (`sweep_erased_objects`). Each run starts from the oldest unpurged row and stops after 3 failures in a row. If the 3 oldest users always fail (for example, objects under a retention lock), no newer user is ever reached. Their late uploads, and objects whose immediate job was lost, stay in the store. Confirmed with a probe: 5 users, the 3 oldest failing, 5 runs, 0 users marked. It has no effect until an `ObjectStorage` adapter ships, but it defeats the GDPR guarantee of G-1. **Fix:** do not let the same rows lead every run, for example store `last_purge_attempt_at` and order by it (`NULLS FIRST`). Test with 3 permanently failing users followed by a healthy one.
+- [ ] **The NFR-001 and NFR-004 misses have no figures and no cause** - `specs/architect-architecture.md:594`. The spec only says "not met". `tests/load/README.md` and plan Task 10 ask for p95, hardware and worker count; none of them is in the repository. Two facts to start from:
+  - NFR-001: one argon2 verify with the production parameters took 43 ms wall and 50 ms CPU here (14 logical CPUs, sequential calls). 50 RPS then needs about 2.5 cores, so hash cost alone does not explain the miss. Check worker count, contention between parallel hashes and k6 running on the same host.
+  - NFR-004: `register.js` sends every request to one share link. `_create_account` locks that link row `FOR UPDATE` first (`src/services/registration.py:188`, `src/repositories/share_links.py:72`) and holds it until commit, so these registrations run one at a time. With 100 constant users, a mean latency of 400 ms already needs 250 registrations/s, which is at most 4 ms per locked transaction. More CPU cannot fix that. This comes from the code and arithmetic; the lock wait was not measured.
+
+  **Fix:** record the figures, measure lock wait in `pg_stat_activity` during the run, then either shorten the locked section (lock the link after the user and profile inserts, keeping the trainer-then-link order) or have the product owner accept a different target.
+
+### Minor (Consider)
+- [ ] **The token purge can still deadlock with a revocation** - `src/repositories/refresh_tokens.py:69-90`. `SKIP LOCKED` covers the `SELECT`, but the following `UPDATE ... WHERE successor_id IN (...)` waits for locked predecessor rows. A password change or erasure that has locked an expired predecessor and then needs its successor closes the cycle. Reproduced on PostgreSQL 16 with the revocation split into two statements: `deadlock detected`, with the purge as the victim. PostgreSQL may also pick the user's request, which G-3 says is avoided. The window is very small. **Fix:** lock the predecessors with `SKIP LOCKED` too, and leave out any row whose predecessor could not be locked.
+- [ ] **The comment on `successor_id` is wrong and the `UPDATE` is not tested** - `src/repositories/refresh_tokens.py:80`. It says `RESTRICT` is checked per row "even inside one DELETE". With the `UPDATE` made a no-op, the purge test still passes, because both rows go in one statement. The `UPDATE` is needed when a batch limit or a skipped lock separates the two rows. **Fix:** correct the comment and add a test with `limit=1`.
+- [ ] **Two new behaviours have no test that fails without them** - removing `link.source = _inherited_source(...)` in the reactivation branch (`src/services/players.py:225`) and removing `skip_locked=True` from `refresh_tokens.py` both left the tests green. **Fix:** add a reactivation case to the link source test, and a purge test on two connections.
+- [ ] **The ledger purge can delete a row whose objects were never purged** - `src/repositories/erasure.py` (`delete_past_retention`). It does not look at `objects_purged_at`, so after retention ends the only record of leftover files is gone. **Fix:** skip and log rows where `objects_purged_at IS NULL`, or have the DPO accept it.
+- [ ] **A dead-lettered storage job does not say what failed** - `src/jobs/identity_jobs.py:373`. `_retry_or_give_up` now takes any exception but logs only the attempt count and id. **Fix:** log `error=type(exc).__name__` and the job name.
+- [ ] **Two load scripts can pass below their target rate** - `tests/load/me.js:10`, `tests/load/admin_users.js:7`. Only `login.js` has a `dropped_iterations` threshold. Without it, k6 can drop iterations and still report success. **Fix:** add `dropped_iterations: ['count==0']` to both.
+- [ ] **Documents disagree with the code** - `specs/MANIFEST.md:9` still says "designed" for the gap fixes, and its `api-designer-spec.md` row does not mention this change. `writing-plans-plan-gaps.md` still shows the replaced design (7-day window, one-off sweep, exemption for unconfirmed charges); only the architecture spec says that it wins. **Fix:** update the manifest and put a note at the top of the plan that points to G-1..G-5.
+
+### Decisions still to confirm (not defects)
+- Product / DPO: a child may edit only `school` and `timezone` (GAP-D2).
+- Product: scope of the verification gate (GAP-D3).
+
+### Positive Notes
+- The purge job checks the erasure ledger before it deletes anything, and no transaction is open during storage I/O.
+- The verification gate reads the locked parent row, not the 30 s principal cache, and covers retries of unconfirmed charges.
+- Audit rows for expired impersonation tokens are limited in time, so an old token cannot grow the audit log forever.
+- `COACH_ALREADY_ASSIGNED` names the trainer only to the coach, not to the inviting trainer.
+- The tenant isolation test now fails when a new trainer route with an id is added without a case.
+
+## Verification Evidence
+- `uv run pytest --cov=src`: 1247 passed, 1 warning (JWT test key length), total coverage 99%.
+- `ruff check .` passed; `ruff format --check .` 240 files formatted; `mypy .` no issues in 236 files; `git diff --check` clean before this section was added.
+- Mutations in a scratch copy: removing the direct-charge gate and removing the expired-session check each failed a test; the three mutations named above survived.
+- Not run: the k6 scripts, `EXPLAIN` for NFR-003, `pip-audit`.
+- No source or test file is changed by this review. The sweep probe was a temporary test file in the worktree, since removed; the other probes ran in the scratch copy.
+- DoD "no uncommitted changes" is not met: the change is uncommitted, including `src/core/object_keys.py`, migration 0007 and `tests/load/`.
+
+---
+
+# Second review of the Epic-01 gap fixes (uncommitted on `69c1fde`, worktree `epic-01-gaps`) — 2026-12-28
+
+## Summary
+Both Major and all seven Minor findings of the previous review are fixed. No Critical or Major issue remains in the code. Five new Minor findings. NFR-001 and NFR-004 are still missed; the product owner has to decide on them (see below).
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **One locked predecessor ends the nightly token purge early** - `src/repositories/refresh_tokens.py:109`, `src/jobs/identity_jobs.py:315`. `purge_expired` leaves out successors whose predecessor is locked and returns the smaller count. The job reads a count below `_PURGE_BATCH` as "nothing left" and stops, also after a full batch. Confirmed with a probe: batch size 4, 22 expired rows, one predecessor locked, 19 rows left; without the lock, 0 left. The next night continues, so the effect is a delay, most visible on the first run with a backlog. **Fix:** return the number of rows selected separately from the number deleted, and stop on the first. Also stop when a batch deletes nothing, otherwise a blocked batch repeats forever.
+- [ ] **NFR-002 and NFR-003 have no recorded figures** - `specs/architect-architecture.md:727`. The checklist says NFR-001..004 are measured, but "Load results" covers only NFR-001 and NFR-004. `tests/load/README.md` asks for p95 values for each run. **Fix:** add the p95 of `me.js` and `admin_users.js` and the `EXPLAIN` result, or limit the checklist line to what was measured.
+- [ ] **The NFR-004 before/after rows use different worker counts** - `specs/architect-architecture.md`, "Load results". With the production hash, the early lock ran on 14 workers (13.68 s) and G-6 on 8 (5.99 s), so that pair does not show the gain of G-6 alone. The cheap-hash pair (5.74 s to 2.03 s, both on 8 workers) does. **Fix:** repeat the first row on 8 workers, or say in the text that only the second pair is comparable.
+- [ ] **Longer ledger retention is not on the list for the DPO** - `specs/architect-architecture.md:751`, `README.md` (`purge_erasure_ledger` row). A ledger row now stays past `legal_retention_until` while its objects are not purged. Without a storage adapter that is every row, and each holds an email hash. G-1 records this as a change to D-06, but the CONFIRM item omits it and the README still says rows past retention are deleted. **Fix:** add it to CONFIRM and correct the README row.
+- [ ] **The weaker link lock has no test** - `src/repositories/share_links.py:75`. Changing `FOR NO KEY UPDATE` back to `FOR UPDATE` leaves `test_registration_races.py` green. **Fix:** hold a `FOR KEY SHARE` lock on the link row in one connection and assert that a redeem does not wait.
+
+### Decisions still open (not defects)
+- Product owner: NFR-001 and NFR-004. Accept other targets, or name the production hardware and repeat the runs there. On this host the hash rate alone rules out both targets.
+- Product / DPO: child-editable fields (GAP-D2), verification gate scope (GAP-D3).
+
+### Previous findings
+| Finding | Status |
+|:---|:---|
+| Sweep starvation | Fixed: ordered by `last_purge_attempt_at`, one attempt per row per run |
+| NFR-001/004 without figures or cause | Fixed: figures, host and causes recorded; link row locked last |
+| Token purge deadlock | Fixed: predecessors locked with `SKIP LOCKED` |
+| `successor_id` comment and test | Fixed |
+| Untested reactivation source and `skip_locked` | Fixed |
+| Ledger purge of unpurged rows | Fixed: kept and logged |
+| Dead-letter log | Fixed: job name and error type |
+| `dropped_iterations` thresholds | Fixed in `me.js` and `admin_users.js` |
+| Manifest and plan out of date | Fixed |
+
+### Positive Notes
+- `claim_use` re-checks the link in the same statement that counts the use, so reading the link unlocked cannot admit a signup on a deactivated link. The whole signup rolls back.
+- The single-use coach invite keeps its early lock, and a test covers it.
+- The sweep stamps each attempt in its own transaction before the storage call, so a hanging user also moves to the back.
+- The lock test checks which statement waits in `pg_stat_activity`, not only that something waits.
+
+## Verification Evidence
+- `uv run pytest --cov=src`: 1254 passed, 1 warning, total coverage 99%.
+- `ruff check .` passed; `ruff format --check .` 241 files formatted; `mypy .` no issues in 237 files; `git diff --check` clean before this section was added.
+- Ten mutations in a scratch copy: nine failed a test (reactivation source, `successor_id` update, predecessor skip, `SKIP LOCKED` on the selection, sweep order, ledger filter, late lock for signups, ignored `claim_use` result, early lock for coach invites). The `FOR NO KEY UPDATE` one survived.
+- Argon2 verify with the production parameters, measured again here: 23, 41, 45 and 43 per second at 1, 4, 8 and 14 threads. This matches the spec.
+- Not run: the k6 scripts, so the latency tables are the implementer's figures; `EXPLAIN` for NFR-003; `pip-audit`; the migration downgrade.
+- No source or test file in the worktree is changed by this review; the probe and mutations ran in the scratch copy.
+- DoD "no uncommitted changes" is not met: the change is uncommitted, including `src/core/object_keys.py`, migration 0007, `tests/integration/test_token_purge_races.py` and `tests/load/`.
+
+---
+
+# Third review of the Epic-01 gap fixes (uncommitted on `69c1fde`, worktree `epic-01-gaps`) — 2026-12-28
+
+## Summary
+All five Minor findings of the second review are fixed, and the two code fixes have tests that fail without them. No Critical or Major issue. Three new Minor findings: one missing test and two documentation points. NFR-001 and NFR-004 are still missed on the development host and need a product owner decision.
+
+Scope: the fixes for the second review, and the code and documents around them. The rest of the gap-fix change was covered by the two reviews above and was not reviewed again line by line.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **No test covers more than one batch of one-time tokens** - `src/jobs/identity_jobs.py:318`. Replacing `if refresh_done and one_time < _PURGE_BATCH` with `if refresh_done` leaves the three related test files green (45 passed). The code is correct today, but a later change could leave most expired one-time tokens behind unnoticed. **Fix:** with `_PURGE_BATCH` patched to 2, add 5 expired one-time tokens and no expired refresh tokens, and assert that none is left.
+- [ ] **D-06 still describes the old ledger purge** - `specs/architect-architecture.md:365` and `:448`. The text gives a `DELETE` on `legal_retention_until < :today` alone, and the checked GDPR item says the ledger is purged at that date. G-1 says it changes D-06, but D-06 does not point to G-1, and without a storage adapter no row is purged. **Fix:** add "changed by G-1" at both places.
+- [ ] **The NFR-003 index check uses a narrower query than the endpoint** - `tests/load/README.md:30`, `specs/architect-architecture.md:698`. The `EXPLAIN` statement selects only `u.id`, so it reports an index-only scan. `AdminRepository.list_users` selects all user and profile columns. The requirement is still met: with all columns, on 10 000 rows, the plan here was a plain index scan on `ix_users_created_at_id` (0.06 ms execution). **Fix:** use `SELECT u.*, p.*` in the README and write "index scan" in the spec.
+
+### Decisions still open (not defects)
+- Product owner: NFR-001 and NFR-004 targets, or the production hardware on which to repeat the runs. NFR-005 belongs to the same decision: it wants one verification to take at least 100 ms, and the recorded 23 per second on one thread is about 43 ms.
+- DPO: ledger rows kept past `legal_retention_until` (G-1).
+- Product / DPO: child-editable fields (GAP-D2), verification gate scope (GAP-D3).
+
+### Previous findings
+| Finding | Status |
+|:---|:---|
+| Token purge stops early | Fixed: `PurgeBatch` separates selected from deleted rows; a batch that deletes nothing ends the refresh token part |
+| NFR-002/003 without figures | Fixed: p95, load, worker count and index check recorded |
+| NFR-004 rows with different worker counts | Fixed: all four rows on 8 workers, two runs each |
+| Ledger retention missing for the DPO | Fixed in the CONFIRM list and the README; D-06 itself is still old (see above) |
+| Weaker link lock without a test | Fixed: the new test times out with `FOR UPDATE` |
+
+### Positive Notes
+- The purge test covers both risks of the new stop condition: ending too early (batch size 2) and never ending (batch size 1).
+- The link lock test uses a coach invite, the signup path that still takes the early lock, and says why.
+- The load results state their limits: single host, noise level, which rows are diagnostic, and which cause was not measured.
+
+## Verification Evidence
+- `uv run pytest --cov=src`: 1257 passed, 1 warning, total coverage 99%.
+- `ruff check .` passed; `ruff format --check .` 241 files formatted; `mypy .` no issues in 237 files; `git diff --check` clean before this section was added.
+- Six mutations in a scratch copy, run against `test_token_purge_races.py`, `test_registration_races.py` and `test_identity_jobs.py`. Five failed a test: stop on the deleted count, no stop on an empty batch, refresh result ignored, selected count taken after filtering, `FOR UPDATE` on the link. The one-time token mutation survived.
+- `EXPLAIN ANALYZE` on 10 000 users in a test container, with the README query and with all columns.
+- Not run: the k6 scripts, so the latency tables are the implementer's figures; `pip-audit`; the migration downgrade.
+- No source or test file in the worktree is changed by this review.
+- DoD "no uncommitted changes" is not met: the change is uncommitted, including `src/core/object_keys.py`, migration 0007, `tests/integration/test_token_purge_races.py` and `tests/load/`.
+
+---
+
+# Fourth review of the Epic-01 gap fixes (uncommitted on `69c1fde`, worktree `epic-01-gaps`) — 2026-12-28
+
+## Summary
+All three Minor findings of the third review are fixed. No Critical or Major issue. One new Minor finding: a line in the manifest that still describes the old ledger purge. NFR-001 and NFR-004 are still missed on the development host and need a product owner decision.
+
+Scope: the three fixes and the code and documents around them. The rest of the gap-fix change was covered by the three reviews above and was not reviewed again line by line.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **The manifest still gives the old ledger rule** - `specs/MANIFEST.md:23`. It says `user_erasures` "is purged nightly at `legal_retention_until`". Since G-1, a row whose stored objects are not purged is kept, and without a storage adapter that is every row. Line 29 describes G-1 but does not mention this. **Fix:** add "except rows whose objects are not purged (G-1)" to line 23.
+
+### Decisions still open (not defects)
+- Product owner: NFR-001, NFR-004 and NFR-005 targets, or the production hardware on which to repeat the runs.
+- DPO: ledger rows kept past `legal_retention_until` (G-1).
+- Product / DPO: child-editable fields (GAP-D2), verification gate scope (GAP-D3).
+
+### Previous findings
+| Finding | Status |
+|:---|:---|
+| No test for more than one batch of one-time tokens | Fixed: 5 expired tokens with batch size 2; the mutation that survived before now fails this test |
+| D-06 describes the old ledger purge | Fixed: D-06 and the GDPR checklist item both point to G-1 |
+| NFR-003 index check narrower than the endpoint | Fixed: the README selects all columns and the spec says "index scan" |
+
+### Positive Notes
+- The new test adds no refresh tokens, so only the one-time token count can keep the loop running. It isolates the condition it covers.
+- The D-06 note says what G-1 means today (no row is purged without an adapter), not only that the rule changed.
+
+## Verification Evidence
+- `uv run pytest --cov=src`: 1258 passed, 1 warning, total coverage 99%.
+- `ruff check .` passed; `ruff format --check .` 241 files formatted; `mypy .` no issues in 237 files; `git diff --check` clean before this section was added.
+- Three mutations of the stop condition in `purge_expired_tokens`, in a scratch copy, run against `test_identity_jobs.py` and `test_token_purge_races.py`: only `refresh_done`, only the one-time count, and `or` instead of `and`. Each failed a test.
+- The README `EXPLAIN` statement on 10 000 users in a test container: index scan on `ix_users_created_at_id`, 0.09 to 0.14 ms execution, which matches the spec. The SQL that `AdminRepository.list_users` sends for an unfiltered first page has the same columns, join, order and limit.
+- Not run: the k6 scripts, so the latency tables are the implementer's figures; `pip-audit`; the migration downgrade.
+- No source or test file in the worktree is changed by this review.
+- DoD "no uncommitted changes" is not met: the change is uncommitted, including `src/core/object_keys.py`, migration 0007, `tests/integration/test_token_purge_races.py` and `tests/load/`.
+
+---
+
+# Fifth review of the Epic-01 gap fixes (uncommitted on `69c1fde`, worktree `epic-01-gaps`) — 2026-12-28
+
+## Summary
+The Minor finding of the fourth review is fixed. No new findings. NFR-001 and NFR-004 are still missed on the development host and need a product owner decision.
+
+Scope: the changed line in `specs/MANIFEST.md`, checked against the purge code, its test and the other documents that state the rule. By modification time, the manifest is the only file of the change edited after the fourth review. The rest of the gap-fix change was covered by the four reviews above and was not reviewed again.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- None.
+
+### Decisions still open (not defects)
+- Product owner: NFR-001, NFR-004 and NFR-005 targets, or the production hardware on which to repeat the runs.
+- DPO: ledger rows kept past `legal_retention_until` (G-1).
+- Product / DPO: child-editable fields (GAP-D2), verification gate scope (GAP-D3).
+
+### Previous findings
+| Finding | Status |
+|:---|:---|
+| The manifest still gives the old ledger rule | Fixed: `specs/MANIFEST.md:23` now says "except rows whose objects are not purged (G-1)" |
+
+### Positive Notes
+- The manifest, D-06, G-1, the GDPR checklist item, the README and `ErasureRepository.delete_past_retention` now state the same rule.
+- The manifest names G-1 instead of repeating its reasoning, as `AGENTS.md` asks.
+
+## Verification Evidence
+- `uv run pytest`: 1258 passed, 1 warning. Coverage was not measured again.
+- `ruff check .` passed; `ruff format --check .` 241 files formatted; `mypy .` no issues; `git diff --check` clean before this section was added.
+- `test__purge_erasure_ledger__keeps_a_row_whose_objects_were_never_purged` covers the exception that the manifest describes.
+- Not run: the k6 scripts, `pip-audit`, the migration downgrade.
+- No source or test file in the worktree is changed by this review.
+- DoD "no uncommitted changes" is not met: the change is uncommitted, including `src/core/object_keys.py`, migration 0007, `tests/integration/test_token_purge_races.py` and `tests/load/`.

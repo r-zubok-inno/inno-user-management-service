@@ -1,8 +1,8 @@
 from enum import StrEnum
 
-from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from src.api.v1.common.schemas import HexColour, StrictRequest
+from src.api.v1.common.schemas import HexColour, StrictRequest, Website
 from src.services.branding import MAX_LOGO_BYTES
 
 
@@ -30,7 +30,7 @@ class UpdateBranding(StrictRequest):
     primary_colour: HexColour | None = None
     secondary_colour: HexColour | None = None
     address: str | None = Field(default=None, max_length=255)
-    website: AnyHttpUrl | None = None
+    website: Website | None = None
     description: str | None = Field(default=None, max_length=2000)
 
     @field_validator("business_name")
@@ -39,13 +39,6 @@ class UpdateBranding(StrictRequest):
         if name is None:
             raise ValueError("must not be null")
         return name
-
-    @field_validator("website")
-    @classmethod
-    def _website_fits_column(cls, url: AnyHttpUrl | None) -> AnyHttpUrl | None:
-        if url is not None and len(str(url)) > 255:
-            raise ValueError("must be at most 255 characters")
-        return url
 
 
 class LogoUploadRequest(StrictRequest):

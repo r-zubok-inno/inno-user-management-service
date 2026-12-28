@@ -221,3 +221,34 @@ async def test__erase_pending_trainer__invite_token_is_purged_and_cannot_complet
         HTTPStatus.BAD_REQUEST,
         ErrorCode.TOKEN_INVALID,
     )
+
+
+async def test__provision_trainer__accepts_the_spec_request_and_optional_business_fields(
+    client: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher
+) -> None:
+    await create_admin(db_session, hasher)
+    headers = bearer((await login(client, "admin@example.com"))["access_token"])
+    body = {
+        "email": "bob@hoops.io",
+        "first_name": "Bob",
+        "last_name": "Ray",
+        "phone": "+15551234567",
+        "business_name": "Hoops Academy",
+        "slug": "hoops-academy",
+        "address": "1 Court St",
+        "website": "https://hoops.io",
+        "description": "Basketball school",
+    }
+
+    created = await client.post("/api/v1/admin/users/trainers", json=body, headers=headers)
+    detail = await client.get(f"/api/v1/admin/users/{created.json()['id']}", headers=headers)
+
+    assert created.status_code == HTTPStatus.CREATED, created.text
+    assert (detail.json()["phone"], detail.json()["timezone"]) == ("+15551234567", "UTC")
+    assert detail.json()["trainer_profile"] == {
+        "business_name": "Hoops Academy",
+        "slug": "hoops-academy",
+        "address": "1 Court St",
+        "website": "https://hoops.io/",
+        "description": "Basketball school",
+    }

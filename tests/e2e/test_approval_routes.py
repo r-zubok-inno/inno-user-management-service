@@ -46,7 +46,7 @@ async def pending(
     clock: FrozenClock,
 ) -> Pending:
     trainer = await create_trainer(db_session, hasher)
-    parent = await create_user(db_session, hasher, email="parent@example.com")
+    parent = await create_user(db_session, hasher, email="parent@example.com", email_verified=True)
     child = await create_user(db_session, hasher, email="child@example.com")
     profile = await create_player_profile(db_session, parent, is_dependent=True, login_user=child)
     await link_player(db_session, trainer, profile, linked_at=clock.now())

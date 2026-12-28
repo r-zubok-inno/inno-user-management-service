@@ -364,6 +364,8 @@ changes the plan and code must take.
   `hash_salt` can confirm a guessed email). Nightly `purge_erasure_ledger` runs
   `DELETE FROM user_erasures WHERE legal_retention_until < :today` (`:today` from `Clock`), in batches of 500. Erasure is
   rare, so no index is needed.
+  **Changed by G-1:** a row past retention is kept while `objects_purged_at IS NULL`. Without an `ObjectStorage`
+  adapter that is every row, so none is purged.
 - **Lower bound for the DPO decision:** retention must be at least as long as the database backup retention. After a
   backup restore, the ledger (`original_user_id`) is the only list of users who must be erased again. Add this as a
   runbook step: "after restore, re-run erasure for every `user_erasures.original_user_id`".
@@ -445,7 +447,7 @@ changes the plan and code must take.
 
 - [x] AuthZ: super_admin and self cannot be deactivated or reactivated through the API (D-05).
 - [x] GDPR: no free text in append-only storage. Reasons are scrubbed on erasure of the target (D-10).
-- [x] GDPR storage limitation: the erasure ledger is purged at `legal_retention_until` (D-06).
+- [x] GDPR storage limitation: the erasure ledger is purged at `legal_retention_until` (D-06). Changed by G-1: rows whose stored objects are not purged are kept.
 - [x] Key separation: the erasure email hash does not share a key with the IP/UA HMAC (D-06).
 
 **Scalability checklist (delta)**
@@ -588,3 +590,179 @@ on deactivation (P4-D10). Misses are not cached; a Redis failure falls back to t
 **Before camp conversion can be built** (Epic-08 and product owner): payload; proof of ownership (a bare
 `camp_submission_id` on a public route is a non-expiring bearer credential to personal data, including minors';
 a single-use expiring token mailed to the submitter is required); acceptance criteria; consent and retention.
+
+### [TASK-001] Epic-01 audit gap fixes (2026-12-28)
+
+**Status:** implemented (NFR-001 and NFR-004 load targets not met on the development host). Approve now notifies the child
+(supersedes P4-D4). **Sources:** decisions `GAP-D1..D7` and Tasks 1-11 in
+`tasks/TASK-001/writing-plans-plan-gaps.md` (not repeated here). The plan is accepted except for the changes below. Where
+the two differ, this section wins; "Plan deltas" lists the exact edits.
+
+**Module placement (additions)**
+
+| Concern | Location |
+|:---|:---|
+| Object key prefixes per user | `src/core/object_keys.py`; the only place that builds `avatars/`, `logos/`, `uploads/logos/` prefixes |
+| Delete by prefix | `ObjectStorage.delete_prefix` in `src/core/ports.py` |
+| Object purge job, nightly sweep, token purge | `src/jobs/identity_jobs.py`, crons in `src/jobs/worker.py` |
+| Expired-token signal | `ExpiredTokenError` in `src/core/security.py`; read only by `get_principal` and the impersonation middleware |
+| Verification gate for purchases | `ApprovalService` (service rule, not a route dependency) |
+
+#### G-1. Object purge is tracked per erasure (changes GAP-D1)
+
+- **Problem with a 7-day window:** the sweep forgets a user after 7 days. A store outage longer than that leaves personal
+  data behind, and only an old log line shows it.
+- **Decision:** `user_erasures.objects_purged_at TIMESTAMPTZ NULL` (migration 0007). The sweep selects rows where it is
+  `NULL`, in batches. Existing rows start as `NULL`, so earlier erasures are covered without a one-off script.
+- **Order:** `last_purge_attempt_at ASC NULLS FIRST, erased_at` (0007). The sweep stamps a row before it calls the store, and
+  one run takes each row once. Rows that always fail go behind the others and cannot starve them.
+- **Ledger retention:** `purge_erasure_ledger` keeps a row past `legal_retention_until` while `objects_purged_at IS NULL` and
+  logs `erasure_ledger.kept_unpurged` with the count, because the row is the only record of the leftover files (changes D-06).
+- **Who sets it:** only the sweep, after all three prefixes are deleted, and only when `erased_at <= now - 1 h`. A URL
+  presigned just before erasure works for 10 min, so the immediate job can finish before a late upload. It deletes but never marks.
+- **Guard:** `purge_erased_objects` first checks that a `user_erasures` row exists for the id and skips otherwise. A
+  destructive job must not trust a Redis argument alone (section 4: every job checks a guard in state).
+- **Storage I/O runs with no transaction open**, 30 s per prefix. The sweep continues past one failed user and stops after
+  3 consecutive failures, so an outage does not use up the 300 s ARQ job timeout.
+- **Store not configured** (`NOT_AVAILABLE`): log one warning and stop, with no retry and no dead letter. Nothing can have
+  been uploaded through this service without an adapter. The rows stay `NULL` and are swept once the adapter ships.
+- **Monitoring:** alert on rows with `objects_purged_at IS NULL` older than 48 h once an adapter exists.
+
+#### G-2. Expired impersonation tokens (Task 2 accepted, with a bound)
+
+- `ExpiredTokenError` is raised only after the signature, `kid` and claims are verified. It is a `DomainError` with the
+  same code and message as any other `401`, so other callers do not change.
+- **Bound on audit writes:** the middleware audits an expired `act` token only while
+  `now < claims.expires_at + impersonation_ttl`. Later it writes nothing and the route answers `401`. Without the bound,
+  one leaked old token could add rows to the append-only `audit_log` forever, before any rate limit applies.
+  NFR-007 still holds: an expired token never reaches a handler as an authenticated caller.
+- **Precedence:** for an expired token the session state decides the code, also when the target was deactivated. An
+  unexpired token keeps the R-04 behaviour (`401 UNAUTHENTICATED`).
+
+#### G-3. Token purge must not disturb live refreshes (changes Task 4)
+
+- **Reuse detection is unaffected:** a row is deleted 7 days after `expires_at`, and an expired token is already a plain `401`.
+- **Row selection uses `FOR UPDATE SKIP LOCKED`**, as the R-03 sweeper does. Otherwise the purge can wait on, or deadlock
+  with, a refresh or family revocation, and PostgreSQL may abort the user's request.
+- **Predecessors too:** the purge nulls `successor_id` on rows that point at a deleted one. It locks them with `SKIP LOCKED`
+  as well, and leaves a successor for the next run when its predecessor is locked.
+- **`clear_stale_grace` runs in batches of 500**, one transaction each. The first run touches every row consumed so far, and
+  one large `UPDATE` would hold those locks until it ends.
+- **Indexes on `refresh_tokens` (0007):** `successor_id` (self-FK check), `expires_at`, and partial `(consumed_at) WHERE
+  grace_ciphertext IS NOT NULL`. The partial index stays at about one day of rotations. Cost: extra index writes per rotation.
+  `one_time_tokens` gets none: the purge keeps that table small.
+
+#### G-4. Verification gate (GAP-D3, narrowed)
+
+- The gate reads `is_email_verified` from the parent row already locked by the service, not from the principal cache (30 s stale).
+- **No exemption for a row with `charge_unconfirmed_at`.** The plan says such a row "only settles an earlier charge", but
+  approve before `expires_at` calls `complete` again, which can make the first charge. An unverified parent can still
+  settle the row with deny, which only calls `cancel`.
+- On the direct-charge path the caller is the child, who cannot verify the parent's email. The error keeps
+  `EMAIL_NOT_VERIFIED`, but its message names the parent.
+- **Rule for Epic-02/05:** `ApprovalService` covers child purchases only. Their own purchase endpoints must gate adult
+  callers with the same code (BR-012).
+
+#### G-6. A signup locks the shared link row last (NFR-004)
+
+- Every new player of a trainer uses one static link row. `register` locks the trainer (`FOR SHARE`, R-02 order), reads the
+  link unlocked, writes the account, then runs `claim_use` as its last statement. That `UPDATE` re-checks that the link is
+  redeemable, so a failure rolls the whole signup back. The row stays locked from that update to the commit.
+- A coach invite is single use with one invitee. It keeps the early lock, so a duplicate still gets `SHARE_LINK_INVALID`.
+- `lock_redeemable` uses `FOR NO KEY UPDATE`: the foreign key locks of running signups cannot starve a redeem.
+
+#### Load results (2026-12-28): NFR-002 and NFR-003 are met, NFR-001 and NFR-004 are not
+
+**Host:** Intel Core Ultra 5 225H, 14 logical CPUs, 24 GB, WSL2. PostgreSQL 16 and Redis 7 in containers, k6 and Uvicorn on the
+same host, other containers running. Production argon2 parameters (64 MiB, t=3, p=4) unless stated. Single runs, so
+treat differences below about 20 % as noise.
+
+**Argon2 alone** (verify, threads in one process): 23, 36, 44, 43, 43 per second at 1, 2, 4, 8, 14 threads. CPU time per hash
+grows from 56 ms to 212 ms. The likely cause is memory bandwidth (not measured).
+
+| NFR-001, login (target p95 < 300 ms at 50 RPS) | Workers / `hashing_concurrency` | p95 | Achieved |
+|:---|:---|:---|:---|
+| 10 RPS | 8 / 4 | 76 ms | 10 RPS |
+| 25 RPS | 8 / 4 | 95 ms | 25 RPS |
+| 40 RPS | 8 / 4 | 3.44 s | 38.6 RPS |
+| 50 RPS | 14 / 4 | 3.87 s and 4.36 s | 37.5 and 35.1 RPS |
+| 50 RPS | 14 / 1 | 10.62 s | 36.8 RPS |
+| 50 RPS | 8 / 1 | 7.77 s | 36.2 RPS |
+
+Cause: 50 RPS is above the hash rate of this host. More workers or a lower `hashing_concurrency` do not raise it.
+
+| NFR-002 and NFR-003 (8 workers, one run, 10 000 users) | Load | Target p95 | p95 |
+|:---|:---|:---|:---|
+| NFR-002, `GET /me` | 50 RPS | < 100 ms | 13.6 ms |
+| NFR-002, `GET /me/players` | 50 RPS | < 200 ms | 11.0 ms |
+| NFR-003, `GET /admin/users?limit=50` (first page) | 4 RPS | < 500 ms | 13.8 ms |
+
+The NFR-003 index check reads `ix_users_created_at_id` with an index scan (0.1 ms execution).
+
+| NFR-004, registration (target p95 < 400 ms, 100 concurrent, 1000 signups) | Workers | p95, two runs | Signups/s, two runs |
+|:---|:---|:---|:---|
+| Early link lock | 8 | 6.97 s and 11.02 s | 29 and 29 |
+| Early link lock, cheap hash (8 KiB, t=1, diagnostic) | 8 | 10.47 s and 11.19 s | 67 and 64 |
+| G-6 | 8 | 5.67 s and 6.52 s | 36 and 32 |
+| G-6, cheap hash (diagnostic) | 8 | 1.57 s and 1.50 s | 145 and 151 |
+
+All four rows come from one session on the same worker count. "Early link lock" is `registration.py` and
+`share_links.py` as of `69c1fde`, the rest of the code being equal.
+
+Two causes. (1) The link row lock: with the early lock, nearly every sampled wait in `pg_stat_activity` was on `share_links`.
+G-6 shortens it, but updates of one counter row still run one at a time, and waits on that update remain. (2) Hashing: 100
+concurrent signups at 43 hashes/s take about 2.3 s each, so 400 ms is out of reach on this host whatever the lock does. It
+needs at least 250 hashes/s.
+
+**Open (product owner):** accept other targets, or name the production hardware and repeat both runs there. If the counter
+row is still the limit then, the next step is to derive `use_count` from `share_link_events` for links without `max_uses`.
+
+#### G-5. Boundaries that expose less
+
+- `RsvpGateway` returns a **count** (`count_future_paid_commitments(...) -> int`), not RSVP ids. Only the count is
+  published (GAP-D5), so ids would cross the Epic-02 boundary unused.
+- `COACH_ALREADY_ASSIGNED` names the trainer only to the coach concerned (redemption), never to the inviting trainer.
+- A dependent's inherited `share_link_id` (GAP-D6) records origin, not a redemption. Conversion figures come from
+  `share_link_events` and `use_count`, never from counting `trainer_player_links`.
+- The website rule (URL type, 255 characters) is one shared type in `src/api/v1/common/schemas.py`, used by provisioning and branding.
+
+**Security checklist (delta)**
+
+- [x] GDPR erasure covers stored files, with proof per user (G-1)
+- [x] Destructive job validates its target in the database (G-1)
+- [x] Audit log cannot be grown without limit by an expired token (G-2)
+- [x] No charge for an unverified parent, retries included (G-4)
+
+**Scalability checklist (delta)**
+
+- [x] All purges are batched, one short transaction per batch (G-3)
+- [x] No object store call holds a database lock or connection (G-1)
+- [x] NFR-001..004 are measured with k6 against a disposable database, not in CI (Task 10)
+
+**Deployment:** migration 0007, then the worker, then the API. An old worker drops the unknown job, and the sweep recovers it.
+Rollback: 0007 downgrades cleanly but loses `objects_purged_at` and `last_purge_attempt_at`; the next upgrade sweeps every erased user again, which is safe.
+0007 uses plain `CREATE INDEX`, which blocks writes to `refresh_tokens`; build concurrently if the table is already large.
+
+**Plan deltas (for `tasks/TASK-001/writing-plans-plan-gaps.md`)**
+
+1. Task 1: replace `_OBJECT_SWEEP_WINDOW` and `erased_user_ids_since` with the `objects_purged_at` query and mark (G-1); add
+   the ledger guard, so its unit test must seed a `UserErasure`; handle `NOT_AVAILABLE` separately from `ObjectStorageError`
+   and `TimeoutError`. Replace the "recent erasures" test with: marked after 1 h, not marked before, retried after a failure.
+2. Task 2: add the audit bound and a test that a token past it is `401` with no audit row.
+3. Task 4: `SKIP LOCKED`, batched `clear_stale_grace`, the partial index; 0007 also adds the column. Task 1 needs that
+   column, so create 0007 in Task 1 or run Task 4 first.
+4. Task 5: reuse the shared website type instead of a second validator.
+5. Task 6: drop the `charge_unconfirmed_at` condition; name the parent in the direct-charge message; test that an unverified
+   parent cannot retry a marked row.
+6. Task 8c: port returns `int`.
+7. Task 10: use a dedicated Redis database, so the flush between runs cannot touch other data. Dockerised k6 needs
+   `--network host`, otherwise `X-Forwarded-For` is not trusted.
+8. Release notes: remove the one-off sweep, no longer needed (G-1).
+
+**Open items handed forward**
+
+- **CONFIRM (product / DPO):** child-editable fields (GAP-D2); verification gate scope (GAP-D3).
+- **CONFIRM (DPO):** a `user_erasures` row, with its email hash, stays past `legal_retention_until` until the user's files
+  are purged (G-1). Without an `ObjectStorage` adapter this is every row.
+- **API spec deltas (`/api-designer`):** listed in plan Task 11.
+- OI-03.1 is closed when Task 1 ships; a real `ObjectStorage` adapter is still missing.

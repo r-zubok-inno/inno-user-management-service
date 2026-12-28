@@ -4,7 +4,7 @@ from uuid import UUID
 from pydantic import BaseModel, EmailStr, Field, ValidationInfo, field_validator
 
 from src.api.v1.common.schemas import Password, StrictRequest
-from src.models.enums import Gender, LinkStatus
+from src.models.enums import Gender, LinkSource, LinkStatus
 from src.repositories.players import LinkRow
 from src.services.players import PlayerView
 
@@ -74,6 +74,7 @@ class TrainerLinkOut(BaseModel):
     business_name: str
     status: LinkStatus
     linked_at: datetime
+    source: LinkSource
 
 
 class PlayerProfileResponse(BaseModel):
@@ -97,6 +98,7 @@ def to_link_out(link: LinkRow) -> TrainerLinkOut:
         business_name=link.business_name,
         status=link.status,
         linked_at=link.linked_at,
+        source=link.source,
     )
 
 

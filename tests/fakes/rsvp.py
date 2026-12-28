@@ -11,12 +11,12 @@ class FakeRsvpGateway:
     delay_seconds: float = 0.0
     on_call: Callable[[], None] | None = None
 
-    async def has_future_paid_commitments(
+    async def count_future_paid_commitments(
         self, *, player_profile_id: UUID, trainer_ids: Sequence[UUID]
-    ) -> bool:
+    ) -> int:
         self.calls.append((player_profile_id, tuple(trainer_ids)))
         if self.on_call is not None:
             self.on_call()
         if self.delay_seconds:
             await sleep(self.delay_seconds)
-        return any((player_profile_id, trainer_id) in self.blocked for trainer_id in trainer_ids)
+        return sum((player_profile_id, trainer_id) in self.blocked for trainer_id in trainer_ids)

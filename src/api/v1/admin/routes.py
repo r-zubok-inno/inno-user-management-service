@@ -142,7 +142,7 @@ async def provision_trainer(
 ) -> ProvisionTrainerResponse:
     user, trainer = await service.provision_trainer(
         admin_id=admin.user_id,
-        data=NewTrainer(**body.model_dump()),
+        data=NewTrainer(**body.model_dump(mode="json")),  # JSON mode: website as str
         ctx=ctx,
     )
     return ProvisionTrainerResponse(

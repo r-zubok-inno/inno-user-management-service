@@ -65,11 +65,14 @@ class ShareLinkRepository:
         return result.scalar_one_or_none()
 
     async def lock_redeemable(self, code: str, *, now: datetime) -> ShareLink | None:
-        """`FOR UPDATE`. PostgreSQL re-checks the predicate after waiting for a competing lock."""
+        """`FOR NO KEY UPDATE`: signups that hold the foreign key lock cannot starve a redeem.
+
+        PostgreSQL re-checks the predicate after waiting for a competing lock.
+        """
         result = await self._session.execute(
             select(ShareLink)
             .where(ShareLink.code == code, redeemable_share_link_clause(now))
-            .with_for_update()
+            .with_for_update(key_share=True)
             .execution_options(populate_existing=True)
         )
         return result.scalar_one_or_none()

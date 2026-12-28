@@ -66,7 +66,10 @@ async def get_me(
     summary="Update own profile",
     operation_id="me_update",
     responses=error_responses(
-        ErrorCode.UNAUTHENTICATED, ErrorCode.PASSWORD_CHANGE_REQUIRED, ErrorCode.VALIDATION_ERROR
+        ErrorCode.CHILD_FORBIDDEN,
+        ErrorCode.UNAUTHENTICATED,
+        ErrorCode.PASSWORD_CHANGE_REQUIRED,
+        ErrorCode.VALIDATION_ERROR,
     ),
 )
 async def update_me(

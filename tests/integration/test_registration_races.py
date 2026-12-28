@@ -6,7 +6,7 @@ from datetime import timedelta
 from uuid import UUID
 
 from pytest import mark, raises
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from src.core.errors import DomainError, ErrorCode
@@ -59,6 +59,49 @@ async def test__registration_race__static_link_loses_no_writes_over_200_signups(
     assert Counter(outcomes) == {None: 200}
     assert await _count(migrated_engine, TrainerPlayerLink) == 200
     assert await _use_count(migrated_engine, link.id) == 200
+
+
+async def test__registration_race__signup_locks_the_link_row_only_to_count_the_use(
+    migrated_engine: AsyncEngine,
+    clean_committed_data: None,
+    hasher: PasswordHasher,
+    service_deps: ServiceDeps,
+) -> None:
+    _, link = await _committed_link(migrated_engine, hasher, ShareLinkKind.PLAYER_STATIC)
+    waiting = text(
+        "SELECT query FROM pg_stat_activity "
+        "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+    )
+    async with AsyncSession(migrated_engine) as holder, AsyncSession(migrated_engine) as observer:
+        async with holder.begin():
+            # The lock another signup holds between its use count update and its commit.
+            held = select(ShareLink.id).where(ShareLink.id == link.id)
+            await holder.execute(held.with_for_update(key_share=True))
+            register = create_task(_register(migrated_engine, service_deps, link.code, _EMAIL))
+            await sleep(_BLOCKED_SECONDS)
+            blocked = (await observer.execute(waiting)).scalars().all()
+        outcome = await wait_for(register, _TIMEOUT_SECONDS)
+
+    assert [query.split()[:2] for query in blocked] == [["UPDATE", "share_links"]]
+    assert outcome is None
+
+
+async def test__registration_race__redemption_does_not_wait_for_foreign_key_locks(
+    migrated_engine: AsyncEngine,
+    clean_committed_data: None,
+    hasher: PasswordHasher,
+    service_deps: ServiceDeps,
+) -> None:
+    # A coach invite takes the early link lock, which `FOR UPDATE` would make wait here.
+    _, link = await _committed_link(migrated_engine, hasher, ShareLinkKind.COACH_UNIQUE)
+    async with AsyncSession(migrated_engine) as holder, holder.begin():
+        # The lock a row referencing the link takes until its transaction ends.
+        held = select(ShareLink.id).where(ShareLink.id == link.id)
+        await holder.execute(held.with_for_update(read=True, key_share=True))
+        register = _register(migrated_engine, service_deps, link.code, _EMAIL)
+        outcome = await wait_for(register, _TIMEOUT_SECONDS)
+
+    assert outcome is None
 
 
 async def test__registration_race__same_email_yields_one_account(
