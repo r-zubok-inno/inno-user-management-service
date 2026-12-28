@@ -131,6 +131,7 @@ _MATRIX = [
     Row(HTTPMethod.POST, "/me/avatar/confirm", _BAD, _BAD, _BAD, _BAD, _BAD, {}),
     Row(HTTPMethod.GET, "/admin/users", _NO, _NO, _NO, _NO, _OK),
     Row(HTTPMethod.GET, _ADMIN, _NO, _NO, _NO, _NO, _GONE),
+    Row(HTTPMethod.GET, f"{_ADMIN}/availability", _NO, _NO, _NO, _NO, _GONE),
     Row(HTTPMethod.PATCH, _ADMIN, _NO, _NO, _NO, _NO, _GONE, {}),
     Row(HTTPMethod.DELETE, _ADMIN, _NO, _NO, _NO, _NO, _GONE, {}),
     Row(HTTPMethod.POST, "/admin/users/trainers", _NO, _NO, _NO, _NO, _BAD, {}),

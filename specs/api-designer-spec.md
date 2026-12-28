@@ -55,6 +55,10 @@ Example:
 ```
 
 `responses=` metadata on each route is generated from the catalogue so every code appears in OpenAPI.
+Codes raised by guards are added from each route's dependency tree (`src/api/openapi.py`, A-2); codes raised by
+services stay in the route's `error_responses(...)`, and the e2e client fails on an undocumented one. Exception:
+`INTERNAL_ERROR` can occur anywhere and is not listed per route. Request and success examples come from
+`src/api/openapi_examples.py`, one per body model, validated by a unit test.
 Token failures (`401`) never say which check failed, except the specified codes.
 
 ### Error code catalogue
@@ -614,7 +618,7 @@ class PlayerProfileResponse(BaseModel):
     has_login: bool                      # login_user_id is set
     token_spend_requires_approval: bool
     emergency_contact: EmergencyContactOut | None
-    links: list[TrainerLinkOut]
+    links: list[TrainerLinkOut]          # links to non-active trainers are omitted, not deleted
 ```
 
 | Endpoint | Query | Response | Status codes |
@@ -748,6 +752,8 @@ class CoachSummary(BaseModel):
 
 `GET /trainer/coaches`: query `is_active`, `cursor`, `limit`; `CursorPage[CoachSummary]`. `GET …/availability`: `AvailabilityResponse`. `POST …/deactivate`: sets `coach_profiles.is_active=false`, writes audit `coach.deactivated` in the same transaction, deletes the coach's `principal:{user_id}` cache hash after commit (it holds one field per tenant context) (stale tenant access bounded to 30 s even without invalidation); returns `200 CoachSummary`.
 **Status codes:** 200; 404 (coach of another tenant); 409 `INVALID_STATE_TRANSITION` (already inactive).
+
+A super_admin reads a coach's week through `GET /admin/users/{user_id}/availability` (module Admin), not this route.
 
 ### [TASK-002] DELETE /trainer/players/{player_id} (2026-12-15)
 
@@ -997,6 +1003,11 @@ Deactivate: `status=inactive`, all refresh families revoked, principal cache ent
 **Reason storage (TASK-003, D-10):** the free-text `reason` is stored in `user_status_changes.reason`, never in `audit_log` (append-only, cannot be scrubbed). The `audit_log` row holds only `{"status_change_id": "<uuid>", "reason_provided": "true"|"false"}`. The reason is scrubbed (set to `NULL`) when the target user is erased.
 **Status codes:** 200; 401; 403 `FORBIDDEN` (caller is not `super_admin`), `IMPERSONATION_FORBIDDEN` (token carries `act`), `PASSWORD_CHANGE_REQUIRED`; 404; 409 `USER_ERASED` (reactivate a deleted user), `INVALID_STATE_TRANSITION`; 422.
 
+### [TASK-001] GET /admin/users/{user_id}/availability (2026-12-28)
+
+**FR:** FR-041. `user_id` is `users.id`. **Response:** `200 AvailabilityResponse`.
+**Status codes:** 200; 401; 403 `FORBIDDEN` (wrong role, FR-013), `IMPERSONATION_FORBIDDEN`, `PASSWORD_CHANGE_REQUIRED`; 404 (not an active coach: `coach_profiles.is_active`, so a suspended user's week stays readable); 422; 429; 503.
+
 ### [TASK-001] DELETE /admin/users/{user_id} (2026-12-14)
 
 **FR:** FR-024, BR-011. GDPR erasure by in-place anonymisation.
@@ -1070,6 +1081,7 @@ Access token claims: `sub=target`, `act=admin`, `exp <= 60 min`, `jti`. The refr
 | P4 | GET, POST | `/me/approvals`, `/me/approvals/{approval_id}/approve`, `/deny` (delivered) | player (parent) |
 | P4 | GET, PATCH, POST | `/trainer/branding`, `/trainer/branding/logo/upload-url`, `/trainer/branding/logo/confirm` (delivered) | trainer |
 | P4 | GET | `/public/trainers/{slug}/branding` (delivered) | public |
+| P3 | GET | `/admin/users/{user_id}/availability` (delivered) | super_admin |
 
 ## Open Items
 

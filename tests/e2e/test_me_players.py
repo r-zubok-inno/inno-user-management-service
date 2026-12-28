@@ -15,6 +15,7 @@ from tests.e2e.conftest import bearer, login
 from tests.fakes.clock import FrozenClock
 from tests.fakes.rsvp import FakeRsvpGateway
 from tests.helpers import (
+    create_admin,
     create_player_profile,
     create_share_link,
     create_trainer,
@@ -601,3 +602,29 @@ async def test__me_players__link_source_follows_the_parents_own_link(
 
     assert [item["source"] for item in response.json()["links"]] == [source.value]
     assert reactivated.json()["source"] == source.value
+
+
+async def test__me_players__deactivated_trainer_is_hidden_until_reactivated(
+    client: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher, clock: FrozenClock
+) -> None:
+    admin = await create_admin(db_session, hasher)
+    hidden = await create_trainer(db_session, hasher)
+    visible = await create_trainer(db_session, hasher, email="o@example.com", slug="o")
+    parent = await create_user(db_session, hasher, email="parent@example.com")
+    kid = await create_player_profile(db_session, parent, display_name="Kid", is_dependent=True)
+    for trainer in (hidden, visible):
+        await link_player(db_session, trainer, kid, linked_at=clock.now())
+    hidden_id, visible_id = str(hidden.id), str(visible.id)
+    admin_headers = bearer((await login(client, admin.email))["access_token"])
+    parent_headers = bearer((await login(client, parent.email))["access_token"])
+    status_url = f"/api/v1/admin/users/{hidden_id}"
+
+    await client.post(f"{status_url}/deactivate", json={}, headers=admin_headers)
+    listed = await client.get("/api/v1/me/players", headers=parent_headers)
+    single = await client.get(f"/api/v1/me/players/{kid.id}", headers=parent_headers)
+    await client.post(f"{status_url}/reactivate", json={}, headers=admin_headers)
+    restored = await client.get(f"/api/v1/me/players/{kid.id}", headers=parent_headers)
+
+    assert [link["trainer_id"] for link in listed.json()["items"][0]["links"]] == [visible_id]
+    assert [link["trainer_id"] for link in single.json()["links"]] == [visible_id]
+    assert {link["trainer_id"] for link in restored.json()["links"]} == {hidden_id, visible_id}

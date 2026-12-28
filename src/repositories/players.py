@@ -7,7 +7,8 @@ from sqlalchemy import exists, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.pagination import PageRequest
-from src.models.enums import LinkSource, LinkStatus
+from src.models.enums import LinkSource, LinkStatus, UserStatus
+from src.models.identity import User
 from src.models.profiles import PlayerProfile, TrainerPlayerLink, TrainerProfile
 from src.repositories.keyset import keyset_after
 from src.repositories.tenancy import own_profile_clause
@@ -140,10 +141,15 @@ class PlayerRepository:
         return list(result.scalars())
 
     async def links_for(self, profile_ids: Sequence[UUID]) -> dict[UUID, list[LinkRow]]:
+        """Links shown to the owner. A trainer who is not active is hidden, not deleted."""
         result = await self._session.execute(
             select(TrainerPlayerLink, TrainerProfile.business_name)
             .join(TrainerProfile, TrainerProfile.user_id == TrainerPlayerLink.trainer_id)
-            .where(TrainerPlayerLink.player_profile_id.in_(profile_ids))
+            .join(User, User.id == TrainerPlayerLink.trainer_id)
+            .where(
+                TrainerPlayerLink.player_profile_id.in_(profile_ids),
+                User.status == UserStatus.ACTIVE,
+            )
             .order_by(TrainerPlayerLink.linked_at, TrainerPlayerLink.id)
         )
         grouped: dict[UUID, list[LinkRow]] = {}

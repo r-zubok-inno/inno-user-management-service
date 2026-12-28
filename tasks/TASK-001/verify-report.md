@@ -1069,3 +1069,33 @@ The test gap from the eleventh review is closed: in a scratch copy, removing the
 - NFR-001 and NFR-004 load targets are not met on the development host; product owner decision needed. The k6 scripts were not rerun here.
 - DPO: ledger rows kept past `legal_retention_until` (G-1). Product/DPO: child-editable fields (GAP-D2), verification gate scope (GAP-D3).
 - Commit, including the untracked files, before merge or PR.
+
+---
+
+## Verification Report: fixes for the OpenAPI error-code review findings
+
+**Tier:** Standard
+**Date:** 2026-12-28
+**Branch:** feature/epic-01-remaining (`e9dfa5b` plus uncommitted changes)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL | Modified: `specs/architect-architecture.md`, `src/api/v1/me/availability.py`, `src/api/v1/me/routes.py`, `tasks/TASK-001/code-reviewer-findings.md`, `tests/e2e/test_me_routes.py`, `tests/unit/test_openapi_schema.py`; this report modifies `verify-report.md` |
+| 2 | File naming | PASS | `tasks/TASK-*` and `specs/` files are skill-prefixed (README/MANIFEST exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run pytest -q --cov=src`: 1354 passed, 1 warning |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 245 files already formatted |
+| 7 | mypy | PASS | `mypy .`: no issues in 241 source files |
+| 8 | Coverage | PASS | 99% total; new e2e and schema tests cover the changed route metadata |
+| 9 | OWASP review | PASS | Source diff changes only documented error codes; no runtime, input or auth change. Manual review |
+| 10 | GOLDEN-PRINCIPLES review | PASS | No blocking deviations seen in the diff |
+
+**Result:** FAIL on the DoD Minimum only (uncommitted files); all automated gates pass
+
+### Blocking Issues
+- Commit the changes (not requested in this run).
+
+### Non-blocking, open
+- The five findings of the 2026-12-28 review are addressed in the diff but still unchecked in `code-reviewer-findings.md`.
+- Older unchecked findings in that file were not re-probed.

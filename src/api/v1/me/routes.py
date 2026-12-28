@@ -51,7 +51,7 @@ _ProfileServiceDep = Annotated[ProfileService, Depends(get_profile_service)]
     response_model=MeResponse,
     summary="Current user",
     operation_id="me_get",
-    responses=error_responses(ErrorCode.UNAUTHENTICATED),
+    responses=error_responses(ErrorCode.UNAUTHENTICATED, ErrorCode.NOT_FOUND),
 )
 async def get_me(
     principal: Annotated[Principal, Depends(get_principal)], service: _ProfileServiceDep
@@ -69,6 +69,7 @@ async def get_me(
         ErrorCode.CHILD_FORBIDDEN,
         ErrorCode.UNAUTHENTICATED,
         ErrorCode.PASSWORD_CHANGE_REQUIRED,
+        ErrorCode.NOT_FOUND,
         ErrorCode.VALIDATION_ERROR,
     ),
 )

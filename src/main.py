@@ -5,6 +5,7 @@ from src.api.errors import register_exception_handlers
 from src.api.impersonation import impersonation_audit_middleware
 from src.api.lifespan import lifespan
 from src.api.middleware import request_id_middleware
+from src.api.openapi import install_openapi
 from src.api.state import AppState
 from src.api.v1.router import api_router
 from src.core.config import Settings, get_settings
@@ -29,4 +30,5 @@ def create_app(state: AppState | None = None) -> FastAPI:
     app.add_middleware(ProxyHeadersMiddleware, trusted_hosts=settings.forwarded_allow_ips)
     register_exception_handlers(app)
     app.include_router(api_router, prefix="/api/v1")
+    install_openapi(app)
     return app
