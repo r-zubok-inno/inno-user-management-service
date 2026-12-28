@@ -43,5 +43,9 @@ class InMemoryObjectStorage:
         self.objects.pop(key, None)
         self.deleted.append(key)
 
+    async def delete_prefix(self, prefix: str) -> None:
+        for key in [key for key in self.objects if key.startswith(prefix)]:
+            await self.delete(key)
+
     def url_for(self, key: str) -> str | None:
         return f"https://cdn.test/{key}"

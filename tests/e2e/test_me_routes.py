@@ -8,7 +8,7 @@ from src.core.security import PasswordHasher
 from src.models.enums import Role
 from tests.conftest import STRONG_PASSWORD
 from tests.e2e.conftest import bearer
-from tests.helpers import create_user
+from tests.helpers import create_player_profile, create_user
 
 pytestmark = mark.integration
 
@@ -258,3 +258,28 @@ async def test__me_password__successful_changes_do_not_count_toward_the_limit(
         statuses.append(response.status_code)
 
     assert statuses == [HTTPStatus.NO_CONTENT] * 6
+
+
+@mark.parametrize(
+    ("body", "status"),
+    [
+        ({"school": "Hill High", "timezone": "Europe/Warsaw"}, HTTPStatus.OK),
+        ({"phone": "+15550000000"}, HTTPStatus.FORBIDDEN),
+        ({"first_name": "New", "school": "Hill High"}, HTTPStatus.FORBIDDEN),
+    ],
+)
+async def test__update_me__child_may_edit_limited_fields_only(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    body: dict[str, str],
+    status: HTTPStatus,
+) -> None:
+    parent = await create_user(db_session, hasher, email="parent@example.com")
+    child = await create_user(db_session, hasher, email="child@example.com")
+    await create_player_profile(db_session, parent, is_dependent=True, login_user=child)
+    headers = bearer((await _login(client, "child@example.com"))["access_token"])
+
+    response = await client.patch("/api/v1/me", json=body, headers=headers)
+
+    assert response.status_code == status, response.text

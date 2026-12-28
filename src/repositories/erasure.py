@@ -2,7 +2,16 @@ from datetime import date, datetime
 from typing import Any, cast
 from uuid import UUID
 
-from sqlalchemy import CursorResult, and_, delete, func, or_, select, update
+from sqlalchemy import (
+    CursorResult,
+    and_,
+    delete,
+    exists,
+    func,
+    or_,
+    select,
+    update,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.models.approvals import IdempotencyKey, PurchaseApproval
@@ -24,6 +33,53 @@ class ErasureRepository:
 
     def add_ledger_row(self, row: UserErasure) -> None:
         self._session.add(row)
+
+    async def is_erased(self, user_id: UUID) -> bool:
+        result = await self._session.execute(
+            select(exists().where(UserErasure.original_user_id == user_id))
+        )
+        return bool(result.scalar_one())
+
+    async def unpurged_objects(
+        self, attempted_before: datetime, limit: int
+    ) -> list[tuple[datetime, UUID]]:
+        """`(erased_at, original_user_id)` of erasures with stored objects left.
+
+        Never attempted rows come first, then the longest waiting ones.
+        """
+        result = await self._session.execute(
+            select(UserErasure.erased_at, UserErasure.original_user_id)
+            .where(
+                UserErasure.objects_purged_at.is_(None),
+                or_(
+                    UserErasure.last_purge_attempt_at.is_(None),
+                    UserErasure.last_purge_attempt_at < attempted_before,
+                ),
+            )
+            .order_by(
+                UserErasure.last_purge_attempt_at.asc().nulls_first(),
+                UserErasure.erased_at,
+                UserErasure.original_user_id,
+            )
+            .limit(limit)
+        )
+        return [(row.erased_at, row.original_user_id) for row in result]
+
+    async def record_purge_attempt(self, user_id: UUID, now: datetime) -> None:
+        await self._session.execute(
+            update(UserErasure)
+            .where(UserErasure.original_user_id == user_id)
+            .values(last_purge_attempt_at=now)
+            .execution_options(synchronize_session=False)
+        )
+
+    async def mark_objects_purged(self, user_id: UUID, now: datetime) -> None:
+        await self._session.execute(
+            update(UserErasure)
+            .where(UserErasure.original_user_id == user_id)
+            .values(objects_purged_at=now)
+            .execution_options(synchronize_session=False)
+        )
 
     async def owned_profiles(self, owner_id: UUID) -> list[PlayerProfile]:
         result = await self._session.execute(
@@ -141,9 +197,17 @@ class ErasureRepository:
         )
 
     async def delete_past_retention(self, today: date, limit: int) -> int:
-        """Delete up to `limit` rows with `legal_retention_until < today`; returns the count."""
+        """Delete up to `limit` rows with `legal_retention_until < today`; returns the count.
+
+        A row whose objects were never purged stays: it is the only record of those files.
+        """
         due_ids = (
-            select(UserErasure.id).where(UserErasure.legal_retention_until < today).limit(limit)
+            select(UserErasure.id)
+            .where(
+                UserErasure.legal_retention_until < today,
+                UserErasure.objects_purged_at.is_not(None),
+            )
+            .limit(limit)
         )
         result = await self._session.execute(
             delete(UserErasure)
@@ -151,3 +215,14 @@ class ErasureRepository:
             .execution_options(synchronize_session=False)
         )
         return cast("CursorResult[Any]", result).rowcount
+
+    async def count_unpurged_past_retention(self, today: date) -> int:
+        result = await self._session.execute(
+            select(func.count())
+            .select_from(UserErasure)
+            .where(
+                UserErasure.legal_retention_until < today,
+                UserErasure.objects_purged_at.is_(None),
+            )
+        )
+        return result.scalar_one()

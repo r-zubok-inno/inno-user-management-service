@@ -16,11 +16,11 @@ from src.integrations.stub_gateways import (
 async def test__rsvp_stub__reports_no_commitments() -> None:
     gateway = NoCommitmentsRsvpGateway()
 
-    has_commitments = await gateway.has_future_paid_commitments(
+    commitments = await gateway.count_future_paid_commitments(
         player_profile_id=uuid4(), trainer_ids=[uuid4()]
     )
 
-    assert has_commitments is False
+    assert commitments == 0
 
 
 async def test__camp_stub__refuses_every_submission() -> None:

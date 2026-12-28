@@ -169,7 +169,13 @@ async def test__admin_user_detail__returns_trainer_profile_and_404_for_unknown(
     found = await client.get(f"{_USERS}/{trainer.id}", headers=headers)
     missing = await client.get(f"{_USERS}/{uuid4()}", headers=headers)
 
-    assert found.json()["trainer_profile"] == {"business_name": "Acme Tennis", "slug": "acme"}
+    assert found.json()["trainer_profile"] == {
+        "business_name": "Acme Tennis",
+        "slug": "acme",
+        "address": None,
+        "website": None,
+        "description": None,
+    }
     assert found.json()["coach_profile"] is None
     assert missing.status_code == HTTPStatus.NOT_FOUND
 

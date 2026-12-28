@@ -453,6 +453,7 @@ async def test__deny__after_a_charge_records_the_row_as_approved(
     pending: ApprovalView,
     purchases: FakePurchaseGateway,
     failure: Exception,
+    job_queue: InMemoryJobQueue,
 ) -> None:
     parent_id = family.parent.id
     purchases.error_after_call = failure
@@ -466,6 +467,7 @@ async def test__deny__after_a_charge_records_the_row_as_approved(
     assert failed.value.code is ErrorCode.NOT_AVAILABLE
     assert denied.value.code is ErrorCode.INVALID_STATE_TRANSITION
     assert await _status_of(db_session, pending.id) is ApprovalStatus.APPROVED
+    assert job_queue.sent[-1].job is JobName.NOTIFY_CHILD_DECISION
     assert "approval.approved" in await _audit_actions(db_session, pending.id)
     assert purchases.calls == [pending.id]
 
@@ -868,3 +870,71 @@ def _purchase(
         amount_cents=amount_cents,
         token_amount=token_amount,
     )
+
+
+async def test__approve__mails_child(
+    builder: ServiceBuilder, family: Family, pending: ApprovalView, job_queue: InMemoryJobQueue
+) -> None:
+    await builder.approvals().approve(family.parent.id, pending.id, idempotency_key="k1")
+
+    decisions = [item for item in job_queue.sent if item.job is JobName.NOTIFY_CHILD_DECISION]
+    assert [item.job_id for item in decisions] == [f"notify_child_decision:{pending.id}:approved"]
+
+
+async def test__approve__unverified_parent_is_refused_but_may_deny(
+    builder: ServiceBuilder,
+    db_session: AsyncSession,
+    family: Family,
+    pending: ApprovalView,
+    purchases: FakePurchaseGateway,
+) -> None:
+    await _unverify(db_session, family.parent.id)
+    parent_id = family.parent.id
+
+    with raises(DomainError) as refused:
+        await builder.approvals().approve(parent_id, pending.id, idempotency_key="k1")
+    denied = await builder.approvals().deny(
+        parent_id, pending.id, parent_note=None, idempotency_key="k2"
+    )
+
+    assert (refused.value.code, purchases.calls) == (ErrorCode.EMAIL_NOT_VERIFIED, [])
+    assert denied.status is ApprovalStatus.DENIED
+
+
+async def test__approve__unverified_parent_cannot_retry_an_unconfirmed_charge(
+    builder: ServiceBuilder,
+    db_session: AsyncSession,
+    family: Family,
+    pending: ApprovalView,
+    purchases: FakePurchaseGateway,
+) -> None:
+    parent_id = family.parent.id
+    purchases.error_after_call = ConnectionError("dropped")
+    with raises(DomainError):
+        await builder.approvals().approve(parent_id, pending.id, idempotency_key="k1")
+    await _unverify(db_session, parent_id)
+
+    with raises(DomainError) as refused:
+        await builder.approvals().approve(parent_id, pending.id, idempotency_key="k1")
+
+    assert refused.value.code is ErrorCode.EMAIL_NOT_VERIFIED
+    assert purchases.calls == [pending.id]
+
+
+async def test__request__direct_charge_needs_a_verified_parent(
+    builder: ServiceBuilder, db_session: AsyncSession, family: Family
+) -> None:
+    await _unverify(db_session, family.parent.id)
+    async with db_session.begin():
+        family.profile.token_spend_requires_approval = False
+        db_session.add(family.profile)
+
+    with raises(DomainError) as refused:
+        await builder.approvals().request(family.child.id, _purchase(family, token_amount=5))
+
+    assert refused.value.code is ErrorCode.EMAIL_NOT_VERIFIED
+
+
+async def _unverify(session: AsyncSession, user_id: UUID) -> None:
+    async with session.begin():
+        (await session.get_one(User, user_id)).is_email_verified = False

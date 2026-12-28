@@ -22,10 +22,14 @@ class CommitmentGuard:
             return
         try:
             async with timeout(_RSVP_TIMEOUT_SECONDS):
-                blocked = await self._rsvp.has_future_paid_commitments(
+                blocking = await self._rsvp.count_future_paid_commitments(
                     player_profile_id=player_profile_id, trainer_ids=trainer_ids
                 )
         except TimeoutError as exc:
             raise DomainError(ErrorCode.NOT_AVAILABLE, "Booking service did not respond.") from exc
-        if blocked:
-            raise DomainError(ErrorCode.ACTIVE_COMMITMENTS, "A paid booking blocks this change.")
+        if blocking:
+            raise DomainError(
+                ErrorCode.ACTIVE_COMMITMENTS,
+                "A paid booking blocks this change.",
+                details={"count": str(blocking)},
+            )

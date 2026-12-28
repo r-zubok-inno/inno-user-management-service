@@ -6,8 +6,8 @@ Identity, authentication, RBAC and trainer-tenancy service (Epic-01). It issues 
 
 | File | Purpose | Depends On | Last Updated |
 |------|---------|------------|--------------|
-| architect-architecture.md | System design, components, data flow | - | 2026-12-28 (TASK-001, P4 approvals, branding, adapter rules) |
-| api-designer-spec.md | Endpoints, schemas, authentication | architect-architecture | 2026-12-28 (TASK-001, P4 contract, logo limits, SVG rules) |
+| architect-architecture.md | System design, components, data flow | - | 2026-12-28 (TASK-001, Epic-01 audit gap fixes G-1..G-6, load results; NFR-001/004 not met) |
+| api-designer-spec.md | Endpoints, schemas, authentication | architect-architecture | 2026-12-28 (TASK-001, P4 contract, logo limits, SVG rules; gap fixes, register locking) |
 | docs-generator-implementation.md | Build process, deployment, tooling | - | - |
 
 ## Key Decisions
@@ -20,12 +20,13 @@ Identity, authentication, RBAC and trainer-tenancy service (Epic-01). It issues 
 - Refresh grace (5 s): encrypted successor kept on the consumed row in Postgres (not Redis)
 - Access JWT carries `fid` (refresh family id); principal cache is one Redis hash per user; email jobs get only the one-time-token row id, the raw token is AES-GCM encrypted on the row until sent (decision A2)
 - P3/P4 rules (TASK-002): no super_admin bypass in `require_role`; trainer erasure needs an empty tenant (`TENANT_NOT_EMPTY`, trainer row `FOR UPDATE` vs `FOR SHARE` on occupancy-creating paths); approval expiry is by time with a committed lazy flip, and the sweeper only cleans up; impersonation target must be `active` (`TARGET_NOT_ACTIVE`); trainer ends player links through `DELETE /trainer/players/{player_id}` (OI-02.1)
-- P3 admin rules (TASK-003): lifecycle checks are 404 -> 403 -> 409; pending users are stopped by erasure, not deactivation; trainer deactivation invalidates the cache of active tenant users by id in batched pipelines, best-effort after commit (30 s TTL is the bound); admin free-text reasons never go into append-only `audit_log` (`user_status_changes.reason`, scrubbed on erasure); `user_erasures` is purged nightly at `legal_retention_until`
+- P3 admin rules (TASK-003): lifecycle checks are 404 -> 403 -> 409; pending users are stopped by erasure, not deactivation; trainer deactivation invalidates the cache of active tenant users by id in batched pipelines, best-effort after commit (30 s TTL is the bound); admin free-text reasons never go into append-only `audit_log` (`user_status_changes.reason`, scrubbed on erasure); `user_erasures` is purged nightly at `legal_retention_until`, except rows whose objects are not purged (G-1)
 - Impersonation (TASK-003): session row keyed by the refresh family id, checked on every `act` request; fail-closed audit middleware; erasure is in-place anonymisation with a retention ledger purged nightly
 - API: `/api/v1`, tenant only via JWT claim, refresh token in JSON body, one error envelope with `error_code` catalogue; `switch-context` returns a token pair; `POST /admin/users/{id}/resend-invite` closes the lost-job gap
 - P2 rules (TASK-001, `P2-D1..D25` in `tasks/TASK-001/writing-plans-plan-p2.md`): availability and coach assignment (D1-D3); deferred to P4: `Idempotency-Key`, parent notification (D4, D8; P4 delivered the key on approve/deny only, not on `POST /me/players`); object store and RSVP are stubs (D5, D6); profile schema and tenant validity (D9-D11); child login in P2 (D7); registration and redemption (D12-D19); email change is refused under impersonation and for child logins, 3/hour, revokes sessions (D20-D23); avatar validation (D24, D25)
 - P4 rules (TASK-001, `P4-D1..D10` in `tasks/TASK-001/writing-plans-plan-p4.md`): child purchases need parent approval, expiring after 48 h; an unknown charge outcome blocks expiry until settled; only validated logo bytes are published; camp conversion is a port and stub only
 - Avatar objects of erased users are purged by the prefix `avatars/{user_id}/`, not by the stored key (OI-03.1)
+- Epic-01 gap fixes (TASK-001, G-1..G-6 in `architect-architecture.md`; implemented): object purge tracked by `user_erasures.objects_purged_at`; bounded audit of expired impersonation tokens; token purge with `SKIP LOCKED`; verified parent required for every approve; a signup locks the static share link last
 
 ## Tech Stack
 

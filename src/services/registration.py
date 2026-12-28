@@ -185,7 +185,7 @@ class RegistrationService:
     async def _create_account(
         self, code: str, account: NewAccount, password_hash: str, ctx: RequestContext
     ) -> AuthResult:
-        link = await self._lock_link(code)
+        link = await self._read_link(code)
         coach = link.kind is ShareLinkKind.COACH_UNIQUE
         if coach:
             _require_target(link, account.email)  # before the lookup: no account oracle
@@ -220,7 +220,6 @@ class RegistrationService:
         else:
             own = await self._new_own_profile(user.id, f"{account.first_name} {account.last_name}")
             await self._link_profile(link, own.id)
-        await self._record_redemption(link, user.id, ctx)
         await self._issuer.issue(
             user.id,
             OneTimeTokenPurpose.EMAIL_VERIFY,
@@ -233,6 +232,7 @@ class RegistrationService:
             user_id=str(user.id),
         )
         tokens = await self._sessions.issue_pair(user, trainer_id=link.trainer_id, ctx=ctx)
+        await self._record_redemption(link, user.id, ctx)
         return AuthResult(user, tokens)
 
     async def _notify_parent_of_blocked_link(self, code: str, child_user_id: UUID) -> None:
@@ -259,11 +259,31 @@ class RegistrationService:
                 "share_link.notice_skipped", child_user_id=str(child_user_id), exc_info=True
             )
 
-    async def _lock_link(self, code: str) -> ShareLink:
-        """Trainer row first (TASK-002 R-02), then the link row."""
+    async def _read_link(self, code: str) -> ShareLink:
+        """For a new account: every signup of a trainer shares one static link row.
+
+        It is not locked here; `claim_use` locks it last and re-checks it. A coach invite is
+        single use with one invitee, so it keeps the early lock.
+        """
+        await self._lock_trainer(code)
+        found = await self._links.find_redeemable(code, now=self._clock.now())
+        if found is None:
+            raise _invalid_link()
+        if found.link.kind is ShareLinkKind.PLAYER_STATIC:
+            return found.link
+        link = await self._links.lock_redeemable(code, now=self._clock.now())
+        if link is None:
+            raise _invalid_link()
+        return link
+
+    async def _lock_trainer(self, code: str) -> None:
         trainer_id = await self._links.find_trainer_id(code)
         if trainer_id is None or not await self._users.lock_active_trainer_for_share(trainer_id):
             raise _invalid_link()
+
+    async def _lock_link(self, code: str) -> ShareLink:
+        """Trainer row first (TASK-002 R-02), then the link row."""
+        await self._lock_trainer(code)
         link = await self._links.lock_redeemable(code, now=self._clock.now())
         if link is None:
             raise _invalid_link()
@@ -329,8 +349,15 @@ class RegistrationService:
         if current is not None:
             if current.trainer_id == link.trainer_id:
                 return False
+            # Shown to the coach only; an inviting trainer must not learn this.
+            business_name = await self._coaches.business_name_of(current.trainer_id)
             raise DomainError(
-                ErrorCode.COACH_ALREADY_ASSIGNED, "Coach is already active under a trainer."
+                ErrorCode.COACH_ALREADY_ASSIGNED,
+                "Coach is already active under a trainer.",
+                details={
+                    "trainer_id": str(current.trainer_id),
+                    "trainer_business_name": business_name or "",
+                },
             )
         self._coaches.add(CoachProfile(id=uuid7(), user_id=user_id, trainer_id=link.trainer_id))
         return True
@@ -344,8 +371,6 @@ class RegistrationService:
         act_user_id: UUID | None = None,
     ) -> None:
         now = self._clock.now()
-        if not await self._links.claim_use(link.id, now=now):
-            raise _invalid_link()
         self._links.add_event(
             ShareLinkEvent(
                 id=uuid7(),
@@ -366,6 +391,9 @@ class RegistrationService:
             metadata={"trainer_id": str(link.trainer_id)},
             ctx=ctx,
         )
+        # Last: the update flushes the rows above, then holds the link row only until commit.
+        if not await self._links.claim_use(link.id, now=now):
+            raise _invalid_link()
 
 
 def _require_code_shape(code: str) -> None:

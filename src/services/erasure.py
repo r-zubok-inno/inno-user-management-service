@@ -7,7 +7,7 @@ from uuid import UUID, uuid7
 from src.core.config import Settings
 from src.core.context import RequestContext
 from src.core.errors import DomainError, ErrorCode
-from src.core.ports import Clock
+from src.core.ports import Clock, JobName, JobQueue
 from src.core.security import PasswordHasher, erasure_email_hash
 from src.db.session import UnitOfWork
 from src.models.enums import Role, UserStatus
@@ -53,6 +53,7 @@ class ErasureService:
         clock: Clock,
         settings: Settings,
         forget_public_branding: Callable[[str], Awaitable[None]],
+        queue: JobQueue,
     ) -> None:
         self._uow = uow
         self._users = users
@@ -66,6 +67,7 @@ class ErasureService:
         self._clock = clock
         self._settings = settings
         self._forget_public_branding = forget_public_branding
+        self._queue = queue
 
     async def erase(
         self, *, admin_id: UUID, target_id: UUID, reason: str | None, ctx: RequestContext
@@ -134,6 +136,12 @@ class ErasureService:
                 },
                 ctx=ctx,
             )
+            for user_id in user_ids:
+                self._queue.enqueue_after_commit(
+                    JobName.PURGE_ERASED_OBJECTS,
+                    job_id=f"{JobName.PURGE_ERASED_OBJECTS.value}:{user_id}",
+                    user_id=str(user_id),
+                )
         await invalidate_after_commit(
             self._cache.invalidate_many(user_ids), user_count=len(user_ids)
         )
@@ -190,7 +198,7 @@ class ErasureService:
             profile.last_name = _ERASED_LAST_NAME
             profile.phone = None
             profile.school = None
-            profile.avatar_key = None  # the stored object is purged by a follow-up job (D-07)
+            profile.avatar_key = None  # object deleted by purge_erased_objects (D-07)
         await self._refresh_tokens.revoke_user_families(user.id, now)
         return ledger_id
 

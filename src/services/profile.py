@@ -6,14 +6,24 @@ from src.core.ports import ObjectStorage
 from src.db.session import UnitOfWork
 from src.models.enums import UserStatus
 from src.models.identity import Profile, User
+from src.repositories.players import PlayerRepository
 from src.repositories.users import UserRepository
 
 _EDITABLE = frozenset({"first_name", "last_name", "phone", "school", "timezone"})
+_CHILD_EDITABLE = frozenset({"school", "timezone"})
 
 
 class ProfileService:
-    def __init__(self, *, uow: UnitOfWork, users: UserRepository, storage: ObjectStorage) -> None:
+    def __init__(
+        self,
+        *,
+        uow: UnitOfWork,
+        users: UserRepository,
+        players: PlayerRepository,
+        storage: ObjectStorage,
+    ) -> None:
         self._uow = uow
+        self._players = players
         self._users = users
         self._storage = storage
 
@@ -33,6 +43,13 @@ class ProfileService:
             locked = await self._users.get_for_update(user_id)
             if locked is None or locked.status is not UserStatus.ACTIVE:
                 raise DomainError(ErrorCode.UNAUTHENTICATED, "Account is not active.")
+            refused = sorted(set(changes) - _CHILD_EDITABLE)
+            if refused and await self._players.is_child_login(user_id):
+                raise DomainError(
+                    ErrorCode.CHILD_FORBIDDEN,
+                    "Ask your parent to change these fields.",
+                    details={"fields": ",".join(refused)},
+                )
             user, profile = await self._load(user_id)
             for name, new_value in changes.items():
                 if name in _EDITABLE:

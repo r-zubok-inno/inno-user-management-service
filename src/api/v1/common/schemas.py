@@ -4,6 +4,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import (
     AfterValidator,
+    AnyHttpUrl,
     BaseModel,
     ConfigDict,
     Field,
@@ -27,11 +28,13 @@ __all__ = [
     "Timezone",
     "UploadUrlResponse",
     "UserStatus",
+    "Website",
     "known_timezone",
 ]
 
 Password = Annotated[str, Field(min_length=12, max_length=128)]
 Timezone = Annotated[str, Field(max_length=64, examples=["Europe/Minsk"])]
+Website = Annotated[AnyHttpUrl, AfterValidator(lambda url: _fits_column(url))]  # http(s) only
 HexColour = Annotated[str, StringConstraints(pattern=r"^#[0-9A-Fa-f]{6}$")]
 # For query parameters; request bodies get the same rule from StrictRequest.
 NoNulStr = Annotated[str, AfterValidator(lambda text: _reject_nul(text))]
@@ -84,6 +87,12 @@ def known_timezone(value: str) -> str:
     except (ZoneInfoNotFoundError, ValueError) as exc:
         raise ValueError("unknown IANA timezone") from exc
     return value
+
+
+def _fits_column(url: AnyHttpUrl) -> AnyHttpUrl:
+    if len(str(url)) > 255:
+        raise ValueError("must be at most 255 characters")
+    return url
 
 
 def _reject_nul(text: str) -> str:

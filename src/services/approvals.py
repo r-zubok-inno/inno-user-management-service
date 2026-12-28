@@ -26,6 +26,7 @@ from src.core.ports import (
 from src.db.session import UnitOfWork
 from src.models.approvals import PurchaseApproval
 from src.models.enums import ApprovalStatus, LinkStatus, UserStatus
+from src.models.identity import User
 from src.repositories.approvals import ApprovalRepository
 from src.repositories.idempotency import IdempotencyRepository
 from src.repositories.players import PlayerRepository
@@ -100,7 +101,7 @@ class ApprovalService:
             if found is None:
                 raise _not_found()
             # Parent row first: the same lock order as erasure and decisions.
-            await self._lock_active_parent(found.owner_user_id)
+            parent = await self._lock_active_parent(found.owner_user_id)
             profile = await self._players.get_owned_dependent(
                 found.owner_user_id, found.id, for_update=True
             )
@@ -119,6 +120,8 @@ class ApprovalService:
                 await self._approvals.flush()  # frees the partial unique index
             # After the open-row lookup: a direct charge must not race an open request.
             if purchase.amount_cents is None and not profile.token_spend_requires_approval:
+                # The caller is the child, so the message names who has to act.
+                _check_if_verified(parent, "The parent account must verify its email first.")
                 return None
             approval = PurchaseApproval(
                 id=uuid7(),
@@ -233,7 +236,7 @@ class ApprovalService:
         ctx: RequestContext | None,
     ) -> ApprovalView | DomainError:
         """An error is returned, not raised, when its row changes must be committed."""
-        await self._lock_active_parent(parent_id)
+        parent = await self._lock_active_parent(parent_id)
         now = self._clock.now()
         previous = await self._idempotency.reserve(parent_id, key, endpoint, request_hash, now=now)
         if previous is not None:
@@ -251,6 +254,9 @@ class ApprovalService:
                 self._expire(approval, actor_user_id=parent_id, act_user_id=act_user_id, ctx=ctx)
             await self._idempotency.release(parent_id, key)
             return DomainError(ErrorCode.APPROVAL_NOT_PENDING, "This request is no longer pending.")
+        # Retries of an unconfirmed charge too: `complete` may make the first charge (BR-012).
+        if decision is ApprovalStatus.APPROVED:
+            _check_if_verified(parent, "Verify your email first.")  # also drops the key
         failure: DomainError | None = None
         if decision is ApprovalStatus.APPROVED:
             failure = await self._complete_purchase(approval, now)
@@ -261,6 +267,7 @@ class ApprovalService:
             elif charge is ChargeState.CHARGED:
                 # The money is taken, so the row must say so; the deny itself is refused.
                 self._close(approval, ApprovalStatus.APPROVED, now)
+                self._notify_child(approval)
                 self._record(approval, "approval.approved", parent_id, act_user_id, ctx)
                 await self._idempotency.release(parent_id, key)
                 return DomainError(
@@ -276,12 +283,8 @@ class ApprovalService:
             return failure
         if decision is ApprovalStatus.DENIED:
             approval.parent_note = parent_note
-            self._queue.enqueue_after_commit(
-                JobName.NOTIFY_CHILD_DECISION,
-                job_id=f"{JobName.NOTIFY_CHILD_DECISION.value}:{approval.id}",
-                approval_id=str(approval.id),
-            )
         self._close(approval, decision, now)
+        self._notify_child(approval)
         self._record(approval, f"approval.{decision.value}", parent_id, act_user_id, ctx)
         view = _to_view(approval, now)
         await self._idempotency.complete(
@@ -366,10 +369,19 @@ class ApprovalService:
             return _unknown_outcome(approval_id, TypeError("unrecognised charge state"))
         return charge
 
-    async def _lock_active_parent(self, parent_id: UUID) -> None:
+    def _notify_child(self, approval: PurchaseApproval) -> None:
+        job = JobName.NOTIFY_CHILD_DECISION
+        self._queue.enqueue_after_commit(
+            job,
+            job_id=f"{job.value}:{approval.id}:{approval.status.value}",
+            approval_id=str(approval.id),
+        )
+
+    async def _lock_active_parent(self, parent_id: UUID) -> User:
         parent = await self._users.get_for_update(parent_id)
         if parent is None or parent.status is not UserStatus.ACTIVE:
             raise _not_found()
+        return parent
 
     async def _is_linked(self, player_id: UUID, trainer_id: UUID) -> bool:
         """Trainer row FOR SHARE: deactivation and erasure wait for this transaction."""
@@ -485,6 +497,11 @@ def _to_view(approval: PurchaseApproval, now: datetime) -> ApprovalView:
         responded_at=approval.responded_at,
         parent_note=approval.parent_note,
     )
+
+
+def _check_if_verified(parent: User, message: str) -> None:
+    if not parent.is_email_verified:
+        raise DomainError(ErrorCode.EMAIL_NOT_VERIFIED, message)
 
 
 async def _bounded[T](call: Awaitable[T]) -> T:

@@ -28,6 +28,7 @@ from tests.helpers import (
     create_admin,
     create_coach,
     create_player_profile,
+    create_share_link,
     create_trainer,
     create_user,
     link_player,
@@ -68,6 +69,7 @@ _BAD = HTTPStatus.UNPROCESSABLE_ENTITY
 _PLAYER = f"/me/players/{_MISSING}"
 _APPROVAL = f"/me/approvals/{_MISSING}"
 _KEY = {"Idempotency-Key": "matrix"}
+_ADMIN = f"/admin/users/{_MISSING}"
 _DEPENDENT: dict[str, object] = {
     "display_name": "Sam Doe",
     "birth_date": "2018-05-01",
@@ -127,6 +129,24 @@ _MATRIX = [
     ),
     Row(HTTPMethod.POST, "/me/avatar/upload-url", _BAD, _BAD, _BAD, _BAD, _BAD, {}),
     Row(HTTPMethod.POST, "/me/avatar/confirm", _BAD, _BAD, _BAD, _BAD, _BAD, {}),
+    Row(HTTPMethod.GET, "/admin/users", _NO, _NO, _NO, _NO, _OK),
+    Row(HTTPMethod.GET, _ADMIN, _NO, _NO, _NO, _NO, _GONE),
+    Row(HTTPMethod.PATCH, _ADMIN, _NO, _NO, _NO, _NO, _GONE, {}),
+    Row(HTTPMethod.DELETE, _ADMIN, _NO, _NO, _NO, _NO, _GONE, {}),
+    Row(HTTPMethod.POST, "/admin/users/trainers", _NO, _NO, _NO, _NO, _BAD, {}),
+    Row(
+        HTTPMethod.POST,
+        f"{_ADMIN}/impersonate",
+        _NO,
+        _NO,
+        _NO,
+        _NO,
+        _GONE,
+        {"reason": "ticket 4711"},
+    ),
+    Row(HTTPMethod.POST, f"{_ADMIN}/resend-invite", _NO, _NO, _NO, _NO, _GONE),
+    Row(HTTPMethod.POST, f"{_ADMIN}/deactivate", _NO, _NO, _NO, _NO, _GONE, {}),
+    Row(HTTPMethod.POST, f"{_ADMIN}/reactivate", _NO, _NO, _NO, _NO, _GONE, {}),
 ]
 
 # Routes without a row. Their guards are still enforced by tests/unit/test_route_guards.py.
@@ -151,16 +171,6 @@ _OUTSIDE_MATRIX = {
     "POST /me/password",
     # depends on an impersonation session, not on the role
     "POST /auth/impersonation/exit",
-    # P1 admin endpoints: one guard (`require_admin`) for all of them
-    "GET /admin/users",
-    "GET /admin/users/{user_id}",
-    "PATCH /admin/users/{user_id}",
-    "DELETE /admin/users/{user_id}",
-    "POST /admin/users/trainers",
-    "POST /admin/users/{user_id}/impersonate",
-    "POST /admin/users/{user_id}/resend-invite",
-    "POST /admin/users/{user_id}/deactivate",
-    "POST /admin/users/{user_id}/reactivate",
 }
 
 
@@ -207,6 +217,33 @@ async def test__permission_matrix__status_per_role(
         open_to_child_parent = caller is Caller.CHILD and row.player != HTTPStatus.FORBIDDEN
         error_code = ErrorCode.CHILD_FORBIDDEN if open_to_child_parent else ErrorCode.FORBIDDEN
         assert response.json()["error_code"] == error_code
+
+
+@mark.parametrize(
+    ("caller", "status", "code"),
+    [
+        (Caller.CHILD, HTTPStatus.FORBIDDEN, ErrorCode.CHILD_CANNOT_REDEEM),
+        # Documented deviation from section 6 (api-designer-spec): 409, not 403.
+        (Caller.TRAINER, HTTPStatus.CONFLICT, ErrorCode.WRONG_LINK_KIND),
+        (Caller.SUPER_ADMIN, HTTPStatus.CONFLICT, ErrorCode.WRONG_LINK_KIND),
+    ],
+)
+async def test__permission_matrix__share_link_consumption(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    clock: FrozenClock,
+    caller: Caller,
+    status: HTTPStatus,
+    code: ErrorCode,
+) -> None:
+    headers = await _sign_in(client, db_session, hasher, clock, caller)
+    owner = await create_trainer(db_session, hasher, email="other@example.com", slug="other")
+    link = await create_share_link(db_session, owner)
+
+    response = await client.post(f"/api/v1/auth/register?share_code={link.code}", headers=headers)
+
+    assert (response.status_code, response.json()["error_code"]) == (status, code)
 
 
 def _matches(template: str, path: str) -> bool:

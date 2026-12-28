@@ -48,6 +48,13 @@ class RefreshToken(TimestampMixin, Base):
     __table_args__ = (
         Index("ix_refresh_family_open", "family_id", postgresql_where=text("revoked_at IS NULL")),
         Index("ix_refresh_tokens_user_id", "user_id"),
+        Index("ix_refresh_tokens_successor_id", "successor_id"),
+        Index("ix_refresh_tokens_expires_at", "expires_at"),
+        Index(
+            "ix_refresh_tokens_stale_grace",
+            "consumed_at",
+            postgresql_where=text("grace_ciphertext IS NOT NULL"),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid7)
@@ -149,3 +156,7 @@ class UserErasure(Base):
     reason: Mapped[str | None] = mapped_column(String(500))
     erased_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     legal_retention_until: Mapped[date] = mapped_column(Date)
+    # NULL until the sweep has deleted every stored object of the erased user.
+    objects_purged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Orders the sweep, so rows that keep failing cannot hold back the others.
+    last_purge_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

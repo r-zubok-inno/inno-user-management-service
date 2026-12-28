@@ -14,10 +14,10 @@ from src.core.ports import (
 class NoCommitmentsRsvpGateway:
     """Until Epic-02 exists nothing can be booked, so nothing blocks a link removal."""
 
-    async def has_future_paid_commitments(
+    async def count_future_paid_commitments(
         self, *, player_profile_id: UUID, trainer_ids: Sequence[UUID]
-    ) -> bool:
-        return False
+    ) -> int:
+        return 0
 
 
 class UnavailablePurchaseGateway:
@@ -66,6 +66,9 @@ class UnconfiguredObjectStorage:
         raise _not_available()
 
     async def delete(self, key: str) -> None:
+        raise _not_available()
+
+    async def delete_prefix(self, prefix: str) -> None:
         raise _not_available()
 
     def url_for(self, key: str) -> str | None:

@@ -117,6 +117,7 @@ class ServiceBuilder:
             uow=self._uow(),
             users=UserRepository(self._session),
             storage=self._deps.storage,
+            players=PlayerRepository(self._session),
         )
 
     def avatars(self) -> AvatarService:
@@ -276,6 +277,7 @@ class ServiceBuilder:
         deps = self._deps
         return ErasureService(
             uow=self._uow(),
+            queue=self._queue,
             users=UserRepository(self._session),
             erasure=ErasureRepository(self._session),
             refresh_tokens=RefreshTokenRepository(self._session),

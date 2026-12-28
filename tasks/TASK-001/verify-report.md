@@ -1040,3 +1040,32 @@ The test gap from the eleventh review is closed: in a scratch copy, removing the
 - Third review Minor: other routes still publish the default `422` schema and omit `PASSWORD_CHANGE_REQUIRED` (predates this change).
 - Third review Minor on the test parameter name is closed by `is_readable`; its box in `code-reviewer-findings.md` is still unchecked.
 - The stub gateway tests and the parameter rename were added after the third review and were not reviewed separately.
+
+---
+
+## Verification Report: Epic-01 audit gap fixes
+
+**Tier:** Standard
+**Date:** 2026-12-28
+**Branch:** feature/epic-01-gaps (uncommitted on `69c1fde`)
+**Scope:** the gap-fix change, including the 2 added purge-job integration tests.
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | WARN | Expected before commit: modified tracked files plus untracked `src/core/object_keys.py`, migration `0007`, `tests/integration/test_token_purge_races.py`, `tests/load/`, `writing-plans-plan-gaps.md` |
+| 2 | File naming | PASS | `tasks/` and `specs/` files are skill-prefixed (README/MANIFEST exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run pytest --cov`: 1260 passed, 1 warning |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 241 files already formatted |
+| 7 | Types | PASS | `mypy .`: no issues in 237 source files |
+| 8 | Coverage | PASS | 99% total; `jobs/identity_jobs.py` 99% (lines 406-407 missed), `refresh_tokens.py`, `one_time_tokens.py`, `erasure.py` and migration `0007` 100% |
+| 9 | OWASP review | PASS | Relies on the five reviews in `code-reviewer-findings.md` (last: no findings) and a spot check of the auth, job and input validation diff. Not exhaustive; `pip-audit` not run. No tracked `.env` or `secrets/` files |
+| 10 | GOLDEN-PRINCIPLES review | PASS | Covered by the same reviews; no TODO/FIXME/HACK in `src/` or `tests/` |
+
+**Result:** PASS for commit (0 blocking issues)
+
+### Open items (not DoD gates)
+- NFR-001 and NFR-004 load targets are not met on the development host; product owner decision needed. The k6 scripts were not rerun here.
+- DPO: ledger rows kept past `legal_retention_until` (G-1). Product/DPO: child-editable fields (GAP-D2), verification gate scope (GAP-D3).
+- Commit, including the untracked files, before merge or PR.

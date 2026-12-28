@@ -17,7 +17,7 @@ from src.core.rate_limit import (
     REGISTER_PER_IP,
     RateLimiter,
 )
-from src.core.security import AccessClaims, hmac_hash
+from src.core.security import AccessClaims, ExpiredTokenError, hmac_hash
 from src.models.enums import Role, UserStatus
 from src.repositories.impersonation import ImpersonationRepository
 from src.repositories.players import PlayerRepository
@@ -123,7 +123,13 @@ async def get_principal(
     """
     if credentials is None:
         raise _unauthenticated()
-    claims = state.codec.decode(credentials.credentials)
+    try:
+        claims = state.codec.decode(credentials.credentials)
+    except ExpiredTokenError as expired:
+        if expired.claims.act is not None:
+            # Raises IMPERSONATION_EXPIRED unless the session is still open.
+            await _require_open_impersonation(state, session, expired.claims, expired.claims.act)
+        raise
     user_state = await _load_state(state, session, claims.user_id, claims.trainer_id)
     if (
         user_state is None

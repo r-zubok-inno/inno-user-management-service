@@ -19,6 +19,7 @@ class JobName(StrEnum):
     SEND_EMAIL_CHANGE = "send_email_change"
     SEND_TRAINER_INVITE = "send_trainer_invite"
     PURGE_ERASURE_LEDGER = "purge_erasure_ledger"
+    PURGE_ERASED_OBJECTS = "purge_erased_objects"
     NOTIFY_PARENT_APPROVAL_REQUEST = "notify_parent_approval_request"
     NOTIFY_CHILD_DECISION = "notify_child_decision"
     NOTIFY_PARENT_SHARE_LINK_BLOCKED = "notify_parent_share_link_blocked"
@@ -60,9 +61,11 @@ class RsvpGateway(Protocol):
     awaiting it and must bound it with a timeout (see `PlayerService`).
     """
 
-    async def has_future_paid_commitments(
+    async def count_future_paid_commitments(
         self, *, player_profile_id: UUID, trainer_ids: Sequence[UUID]
-    ) -> bool: ...
+    ) -> int:
+        """Number of RSVPs that block removal; 0 means none."""
+        ...
 
 
 class PurchaseNotChargedError(DomainError):
@@ -168,5 +171,9 @@ class ObjectStorage(Protocol):
         ...
 
     async def delete(self, key: str) -> None: ...
+
+    async def delete_prefix(self, prefix: str) -> None:
+        """Every object under `prefix`, including all versions if the bucket is versioned."""
+        ...
 
     def url_for(self, key: str) -> str | None: ...

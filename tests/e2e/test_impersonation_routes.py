@@ -224,3 +224,44 @@ async def test__exit__token_without_act_is_forbidden(
         HTTPStatus.FORBIDDEN,
         ErrorCode.FORBIDDEN,
     )
+
+
+@mark.parametrize(
+    ("minutes", "code"),
+    [(60, ErrorCode.IMPERSONATION_EXPIRED), (15, ErrorCode.UNAUTHENTICATED)],
+)
+async def test__impersonate__expired_access_token_reports_the_session_state(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    clock: FrozenClock,
+    minutes: int,
+    code: ErrorCode,
+) -> None:
+    await create_admin(db_session, hasher)
+    target = await create_user(db_session, hasher, email="player@example.com")
+    started = await client.post(
+        _IMPERSONATE.format(user_id=target.id), json=_REASON, headers=await _admin_headers(client)
+    )
+
+    clock.advance(timedelta(minutes=minutes))
+    response = await client.get("/api/v1/me", headers=bearer(started.json()["access_token"]))
+
+    assert (response.status_code, response.json()["error_code"]) == (HTTPStatus.UNAUTHORIZED, code)
+    assert response.headers["X-Impersonated-By"]  # audited by the middleware
+
+
+async def test__impersonate__long_expired_token_is_not_audited(
+    client: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher, clock: FrozenClock
+) -> None:
+    await create_admin(db_session, hasher)
+    target = await create_user(db_session, hasher, email="player@example.com")
+    started = await client.post(
+        _IMPERSONATE.format(user_id=target.id), json=_REASON, headers=await _admin_headers(client)
+    )
+
+    clock.advance(timedelta(minutes=15 + 60))
+    response = await client.get("/api/v1/me", headers=bearer(started.json()["access_token"]))
+
+    assert response.status_code == HTTPStatus.UNAUTHORIZED
+    assert "X-Impersonated-By" not in response.headers

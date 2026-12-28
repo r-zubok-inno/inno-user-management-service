@@ -643,7 +643,7 @@ async def test__players__remove_trainer_succeeds_when_a_concurrent_unlink_wins(
 
     commitments_check = mocker.patch.object(
         rsvp,
-        "has_future_paid_commitments",
+        "count_future_paid_commitments",
         side_effect=_unlink_meanwhile,
     )
 

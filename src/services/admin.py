@@ -45,6 +45,10 @@ class NewTrainer:
     business_name: str
     slug: str
     timezone: str
+    phone: str | None = None
+    address: str | None = None
+    website: str | None = None
+    description: str | None = None
 
 
 class AdminService:
@@ -151,7 +155,12 @@ class AdminService:
                 must_change_password=True,
             )
             trainer = TrainerProfile(
-                user_id=user.id, business_name=data.business_name, slug=data.slug
+                user_id=user.id,
+                business_name=data.business_name,
+                slug=data.slug,
+                address=data.address,
+                website=data.website,
+                description=data.description,
             )
             await self._users.add(
                 user,
@@ -160,6 +169,7 @@ class AdminService:
                     first_name=data.first_name,
                     last_name=data.last_name,
                     timezone=data.timezone,
+                    phone=data.phone,
                 ),
             )
             self._admin.add_trainer_profile(trainer)

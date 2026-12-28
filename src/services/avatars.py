@@ -5,6 +5,7 @@ from uuid import UUID, uuid4
 
 from src.core.errors import DomainError, ErrorCode
 from src.core.images import matches_magic
+from src.core.object_keys import avatar_prefix
 from src.core.ports import ObjectStorage, PresignedUpload, StoredObject
 from src.db.session import UnitOfWork
 from src.models.enums import UserStatus
@@ -31,7 +32,7 @@ class AvatarService:
         self._storage = storage
 
     async def upload_url(self, user_id: UUID, content_type: str, size_bytes: int) -> AvatarUpload:
-        object_key = f"{_prefix(user_id)}{uuid4().hex}.{_EXTENSIONS[content_type]}"
+        object_key = f"{avatar_prefix(user_id)}{uuid4().hex}.{_EXTENSIONS[content_type]}"
         async with storage_call():
             presigned = await self._storage.presign_upload(
                 key=object_key,
@@ -84,13 +85,9 @@ class AvatarService:
         return profile
 
 
-def _prefix(user_id: UUID) -> str:
-    return f"avatars/{user_id}/"
-
-
 def _extension_of(user_id: UUID, object_key: str) -> str:
     """Only keys of the shape issued to this user; anything else is reported as missing."""
-    prefix = _prefix(user_id)
+    prefix = avatar_prefix(user_id)
     found = _OBJECT_NAME.fullmatch(object_key.removeprefix(prefix))
     if not object_key.startswith(prefix) or found is None:
         raise _not_found()

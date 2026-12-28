@@ -35,6 +35,12 @@ class CoachRepository:
     def add(self, coach: CoachProfile) -> None:
         self._session.add(coach)
 
+    async def business_name_of(self, trainer_id: UUID) -> str | None:
+        result = await self._session.execute(
+            select(TrainerProfile.business_name).where(TrainerProfile.user_id == trainer_id)
+        )
+        return result.scalar_one_or_none()
+
     async def get_for_trainer(self, trainer_id: UUID, coach_id: UUID) -> CoachProfile | None:
         """Tenant-scoped on purpose: there is no bare get(id).
 

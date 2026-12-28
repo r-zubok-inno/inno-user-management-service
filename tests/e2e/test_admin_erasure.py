@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.config import Settings
 from src.core.errors import ErrorCode
+from src.core.ports import JobName
 from src.core.security import PasswordHasher, erasure_email_hash
 from src.models.approvals import IdempotencyKey, PurchaseApproval
 from src.models.audit import AuditLog
@@ -30,6 +31,7 @@ from src.models.profiles import (
 )
 from tests.e2e.conftest import bearer, login
 from tests.fakes.clock import FrozenClock
+from tests.fakes.queue import InMemoryJobQueue
 from tests.helpers import (
     create_admin,
     create_approval,
@@ -63,6 +65,7 @@ async def test__erase_parent__anonymises_cascades_to_dependents_and_leaves_no_pl
     hasher: PasswordHasher,
     settings: Settings,
     clock: FrozenClock,
+    job_queue: InMemoryJobQueue,
 ) -> None:
     headers = await _admin(client, db_session, hasher)
     trainer = await create_trainer(db_session, hasher)
@@ -177,6 +180,12 @@ async def test__erase_parent__anonymises_cascades_to_dependents_and_leaves_no_pl
         assert (
             await text_columns_containing(db_session, needle) == []
         )  # FR-024 scan, reasons included
+    purged = {
+        item.kwargs["user_id"]
+        for item in job_queue.sent
+        if item.job is JobName.PURGE_ERASED_OBJECTS
+    }
+    assert purged == {str(parent.id), str(child_login.id)}
 
 
 async def test__erase__second_call_is_already_erased_and_login_is_impossible(

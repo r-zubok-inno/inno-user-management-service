@@ -1,7 +1,8 @@
 from datetime import datetime
+from typing import Any, cast
 from uuid import UUID
 
-from sqlalchemy import select, update
+from sqlalchemy import CursorResult, delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.models.enums import OneTimeTokenPurpose
@@ -64,3 +65,17 @@ class OneTimeTokenRepository:
 
     async def get_by_id(self, token_id: UUID) -> OneTimeToken | None:
         return await self._session.get(OneTimeToken, token_id)
+
+    async def delete_expired(self, cutoff: datetime, limit: int) -> int:
+        due = (
+            select(OneTimeToken.id)
+            .where(OneTimeToken.expires_at < cutoff)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        )
+        result = await self._session.execute(
+            delete(OneTimeToken)
+            .where(OneTimeToken.id.in_(due))
+            .execution_options(synchronize_session=False)
+        )
+        return cast("CursorResult[Any]", result).rowcount

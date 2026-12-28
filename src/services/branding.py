@@ -15,6 +15,7 @@ from structlog import get_logger
 
 from src.core.errors import DomainError, ErrorCode
 from src.core.images import is_animated, matches_magic, pixel_size
+from src.core.object_keys import logo_prefix, logo_upload_prefix
 from src.core.ports import ObjectStorage, PresignedUpload
 from src.core.svg import UnsafeSvgError, sanitise_svg
 from src.db.session import UnitOfWork
@@ -110,7 +111,7 @@ class BrandingService:
     async def start_logo_upload(
         self, trainer_id: UUID, content_type: str, size_bytes: int
     ) -> LogoUpload:
-        object_key = f"{_upload_prefix(trainer_id)}{uuid4().hex}.{_EXTENSIONS[content_type]}"
+        object_key = f"{logo_upload_prefix(trainer_id)}{uuid4().hex}.{_EXTENSIONS[content_type]}"
         async with storage_call():
             presigned = await self._storage.presign_upload(
                 key=object_key,
@@ -127,7 +128,7 @@ class BrandingService:
         upload_name, extension = _parse_upload_key(trainer_id, object_key)
         # Every key published from this upload starts like this; the rest is per attempt, so a
         # failed attempt can only ever remove its own object.
-        upload_stem = f"logos/{trainer_id}/{upload_name}-"
+        upload_stem = f"{logo_prefix(trainer_id)}{upload_name}-"
         published_key = f"{upload_stem}{uuid4().hex}.{extension}"
         async with self._uow.begin():
             current = await self._profile(trainer_id)
@@ -340,13 +341,9 @@ def _is_acceptable_raster(data: bytes, extension: str) -> bool:
     return size is not None and max(size) <= MAX_LOGO_SIDE
 
 
-def _upload_prefix(trainer_id: UUID) -> str:
-    return f"uploads/logos/{trainer_id}/"
-
-
 def _parse_upload_key(trainer_id: UUID, object_key: str) -> tuple[str, str]:
     """Name and extension of a key issued to this trainer; anything else is reported as missing."""
-    prefix = _upload_prefix(trainer_id)
+    prefix = logo_upload_prefix(trainer_id)
     found = _OBJECT_NAME.fullmatch(object_key.removeprefix(prefix))
     if not object_key.startswith(prefix) or found is None:
         raise _not_found()

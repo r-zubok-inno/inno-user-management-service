@@ -5,7 +5,14 @@ from uuid import UUID
 from pydantic import BaseModel, EmailStr, Field, ValidationInfo, field_validator
 
 from src.api.v1.auth.schemas import TokenPair, to_token_pair
-from src.api.v1.common.schemas import Role, StrictRequest, Timezone, UserStatus, known_timezone
+from src.api.v1.common.schemas import (
+    Role,
+    StrictRequest,
+    Timezone,
+    UserStatus,
+    Website,
+    known_timezone,
+)
 from src.models.identity import Profile, User
 from src.services.admin import AdminUserView
 from src.services.impersonation import ImpersonationStarted
@@ -48,6 +55,9 @@ class AdminUserSummary(BaseModel):
 class TrainerProfileBrief(BaseModel):
     business_name: str
     slug: str
+    address: str | None
+    website: str | None
+    description: str | None
 
 
 class CoachProfileBrief(BaseModel):
@@ -108,7 +118,13 @@ def to_detail(view: AdminUserView) -> AdminUserDetail:
         must_change_password=user.must_change_password,
         deleted_at=user.deleted_at,
         trainer_profile=(
-            TrainerProfileBrief(business_name=view.trainer.business_name, slug=view.trainer.slug)
+            TrainerProfileBrief(
+                business_name=view.trainer.business_name,
+                slug=view.trainer.slug,
+                address=view.trainer.address,
+                website=view.trainer.website,
+                description=view.trainer.description,
+            )
             if view.trainer
             else None
         ),
@@ -126,7 +142,11 @@ class ProvisionTrainer(StrictRequest):
     last_name: str = Field(min_length=1, max_length=100)
     business_name: str = Field(min_length=1, max_length=150)
     slug: str = Field(min_length=3, max_length=60, pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
-    timezone: Timezone
+    phone: str | None = Field(default=None, max_length=32)
+    address: str | None = Field(default=None, max_length=255)
+    website: Website | None = None
+    description: str | None = Field(default=None, max_length=2000)
+    timezone: Timezone = "UTC"
 
     @field_validator("timezone")
     @classmethod

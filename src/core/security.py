@@ -83,6 +83,14 @@ class AccessClaims:
     act: UUID | None = None
 
 
+class ExpiredTokenError(DomainError):
+    """Correctly signed but past `exp`. Carries the claims so callers can tell why."""
+
+    def __init__(self, claims: AccessClaims) -> None:
+        super().__init__(ErrorCode.UNAUTHENTICATED, "Authentication required.")
+        self.claims = claims
+
+
 class AccessTokenCodec:
     """HS256 access tokens. Claims: sub, role, trainer_id, fid, act?, jti, iat, exp (A1)."""
 
@@ -156,7 +164,7 @@ class AccessTokenCodec:
         except (PyJWTError, KeyError, ValueError, TypeError) as exc:
             raise _unauthenticated() from exc
         if claims.expires_at <= self._clock.now():
-            raise _unauthenticated()
+            raise ExpiredTokenError(claims)
         return claims
 
 

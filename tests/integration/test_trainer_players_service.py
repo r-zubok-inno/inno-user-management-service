@@ -218,7 +218,7 @@ async def test__end_link__lost_race_with_other_unlink_returns_without_second_aud
     class _RacingRsvp:
         """Another request ends the link while the RSVP call is in flight (no transaction open)."""
 
-        async def has_future_paid_commitments(
+        async def count_future_paid_commitments(
             self, *, player_profile_id: UUID, trainer_ids: Sequence[UUID]
         ) -> bool:
             async with db_session.begin():

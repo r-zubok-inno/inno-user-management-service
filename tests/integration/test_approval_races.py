@@ -46,7 +46,7 @@ async def committed_approval(
 ) -> PendingApproval:
     async with AsyncSession(migrated_engine, expire_on_commit=False) as session:
         trainer = await create_trainer(session, hasher)
-        parent = await create_user(session, hasher, email="parent@example.com")
+        parent = await create_user(session, hasher, email="parent@example.com", email_verified=True)
         child = await create_user(session, hasher, email="child@example.com")
         profile = await create_player_profile(session, parent, is_dependent=True, login_user=child)
         await link_player(session, trainer, profile, linked_at=clock.now())

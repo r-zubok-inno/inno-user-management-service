@@ -22,6 +22,7 @@ _DECISION_ERRORS = error_responses(
     ErrorCode.UNAUTHENTICATED,
     ErrorCode.FORBIDDEN,
     ErrorCode.CHILD_FORBIDDEN,
+    ErrorCode.EMAIL_NOT_VERIFIED,
     ErrorCode.PASSWORD_CHANGE_REQUIRED,
     ErrorCode.NOT_FOUND,
     ErrorCode.APPROVAL_NOT_PENDING,

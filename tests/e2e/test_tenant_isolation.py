@@ -8,18 +8,21 @@ from http import HTTPMethod, HTTPStatus
 from uuid import UUID
 
 from httpx import AsyncClient
-from pytest import fixture, mark
+from pytest import MonkeyPatch, fixture, mark
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.core.config import Settings
 from src.core.errors import ErrorCode
 from src.core.security import PasswordHasher
+from src.main import create_app
 from src.models.audit import AuditLog
 from src.models.enums import LinkStatus
 from src.models.profiles import CoachProfile, ShareLink, TrainerPlayerLink
 from tests.e2e.conftest import bearer, login
 from tests.fakes.clock import FrozenClock
 from tests.helpers import (
+    app_routes,
     create_coach,
     create_player_profile,
     create_share_link,
@@ -34,6 +37,13 @@ pytestmark = mark.integration
 _BASE = "/api/v1/trainer"
 _EMAIL_A = "trainer-a@example.com"
 _EMAIL_B = "trainer-b@example.com"
+_FOREIGN_RESOURCE_CASES = (
+    (HTTPMethod.GET, "/players/{player_id}/availability", HTTPStatus.OK),
+    (HTTPMethod.DELETE, "/players/{player_id}", HTTPStatus.NO_CONTENT),
+    (HTTPMethod.GET, "/coaches/{coach_id}/availability", HTTPStatus.OK),
+    (HTTPMethod.POST, "/coaches/{coach_id}/deactivate", HTTPStatus.OK),
+    (HTTPMethod.DELETE, "/share-links/{link_id}", HTTPStatus.NO_CONTENT),
+)
 
 
 @dataclass(frozen=True)
@@ -53,16 +63,7 @@ async def tenants(
     return first, second
 
 
-@mark.parametrize(
-    ("method", "path_template", "owner_status"),
-    [
-        (HTTPMethod.GET, "/players/{player_id}/availability", HTTPStatus.OK),
-        (HTTPMethod.DELETE, "/players/{player_id}", HTTPStatus.NO_CONTENT),
-        (HTTPMethod.GET, "/coaches/{coach_id}/availability", HTTPStatus.OK),
-        (HTTPMethod.POST, "/coaches/{coach_id}/deactivate", HTTPStatus.OK),
-        (HTTPMethod.DELETE, "/share-links/{link_id}", HTTPStatus.NO_CONTENT),
-    ],
-)
+@mark.parametrize(("method", "path_template", "owner_status"), _FOREIGN_RESOURCE_CASES)
 async def test__tenant_isolation__foreign_resource_is_404_and_unchanged(
     client: AsyncClient,
     db_session: AsyncSession,
@@ -103,6 +104,20 @@ async def test__tenant_isolation__lists_contain_only_own_rows(
 
     assert response.status_code == HTTPStatus.OK, response.text
     assert [item["id"] for item in response.json()["items"]] == [str(getattr(own, id_field))]
+
+
+def test__tenant_isolation__covers_every_trainer_route_with_an_id(
+    settings: Settings, monkeypatch: MonkeyPatch
+) -> None:
+    production = settings.model_copy(update={"environment": "production"})
+    monkeypatch.setattr("src.main.get_settings", lambda: production)
+    routes = {
+        (route.method, route.path.removeprefix(_BASE))
+        for route in app_routes(create_app())
+        if route.path.startswith(f"{_BASE}/") and "{" in route.path
+    }
+
+    assert routes == {(method, path) for method, path, _ in _FOREIGN_RESOURCE_CASES}
 
 
 async def _create_tenant(

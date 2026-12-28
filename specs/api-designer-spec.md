@@ -66,15 +66,15 @@ Token failures (`401`) never say which check failed, except the specified codes.
 | `UNAUTHENTICATED` | 401 | missing/invalid/expired access token, inactive or deleted user, closed impersonation without the specified code |
 | `REFRESH_INVALID` | 401 | refresh: unknown, expired or revoked token |
 | `REFRESH_REUSE_DETECTED` | 401 | refresh: consumed token outside the 5 s grace window; family revoked, audited |
-| `IMPERSONATION_EXPIRED` | 401 | any request whose `act` session is closed or expired |
+| `IMPERSONATION_EXPIRED` | 401 | any request whose `act` session is closed or expired, also with an expired access token (an expired token of a still open session is `UNAUTHENTICATED`) |
 | `PASSWORD_CHANGE_REQUIRED` | 403 | forced-change gate |
 | `FORBIDDEN` | 403 | role not allowed, permission matrix cell |
 | `IMPERSONATION_FORBIDDEN` | 403 | impersonated principal on `/admin/*`, `POST /me/email-change` (P2-D20) or `POST /me/players/{player_id}/login` |
 | `CANNOT_IMPERSONATE_ADMIN` | 403 | impersonate a super_admin |
 | `CHILD_CANNOT_REDEEM` | 403 | child redeems ShareLink. The parent is emailed at most once per child per UTC day, only for a redeemable `player_static` code and not under impersonation; delivery is best effort and never changes the response (P4-D7) |
-| `CHILD_FORBIDDEN` | 403 | child on `/me/approvals*`, create or remove dependent, add or remove trainer link, create child login, `POST /me/email-change` (P2-D21), payment methods, purchases |
+| `CHILD_FORBIDDEN` | 403 | child on `/me/approvals*`, create or remove dependent, add or remove trainer link, create child login, `POST /me/email-change` (P2-D21), payment methods, purchases, `PATCH /me` with a field other than `school` or `timezone` (`details.fields`) |
 | `LINK_EMAIL_MISMATCH` | 403 | coach_unique redeemed by another email |
-| `EMAIL_NOT_VERIFIED` | 403 | ShareLink redemption by authenticated unverified caller (Q-01.05) |
+| `EMAIL_NOT_VERIFIED` | 403 | ShareLink redemption by authenticated unverified caller (Q-01.05); approve by an unverified parent, and a child purchase without approval when the parent is unverified (BR-012) |
 | `NOT_FOUND` | 404 | resource missing or in another tenant |
 | `SHARE_LINK_INVALID` | 404 | unknown, inactive, expired or exhausted code (one code, no oracle) |
 | `CONTEXT_NOT_LINKED` | 404 | switch-context without an active link or with an inactive trainer |
@@ -82,9 +82,9 @@ Token failures (`401`) never say which check failed, except the specified codes.
 | `SLUG_TAKEN` | 409 | provision trainer (the slug cannot be changed afterwards) |
 | `ACCOUNT_EXISTS` | 409 | register with an existing email (`details.action = "login_then_redeem"`) |
 | `WRONG_LINK_KIND` | 409 | non-player on `player_static` or non-coach on `coach_unique` (P2-D12); a signed-in, email-verified trainer or super_admin gets it for any well-formed code, before the link lookup |
-| `COACH_ALREADY_ASSIGNED` | 409 | coach active under another trainer |
+| `COACH_ALREADY_ASSIGNED` | 409 | coach active under another trainer; on redemption `details` = `trainer_id`, `trainer_business_name` (never to the inviting trainer) |
 | `DUPLICATE_PLAYER` | 409 | same name + birth date under the same owner |
-| `ACTIVE_COMMITMENTS` | 409 | end a trainer-player link (parent `DELETE /me/players/{id}/trainers/{trainer_id}` or trainer `DELETE /trainer/players/{player_id}`) with a future paid RSVP; `details` = count only (TASK-002 OI-02.1) |
+| `ACTIVE_COMMITMENTS` | 409 | end a trainer-player link (parent `DELETE /me/players/{id}/trainers/{trainer_id}` or trainer `DELETE /trainer/players/{player_id}`) with a future paid RSVP; `details.count` only (TASK-002 OI-02.1) |
 | `APPROVAL_NOT_PENDING` | 409 | approve/deny a non-pending approval, including one past `expires_at` (lazily flipped to `expired` and committed; TASK-002 R-03) |
 | `TENANT_NOT_EMPTY` | 409 | erase a trainer who still has active player links, active coaches or redeemable share links; `details` = counts only (TASK-002 R-02) |
 | `TARGET_NOT_ACTIVE` | 409 | impersonate a target whose status is `pending`, `inactive` or `deleted` (TASK-002 R-04) |
@@ -358,7 +358,7 @@ class RegistrationResult(BaseModel):
 ```
 
 **Status codes:** 200; 201; 401 (a present but invalid `Authorization` header is never treated as anonymous); 403 `PASSWORD_CHANGE_REQUIRED`, `LINK_EMAIL_MISMATCH`, `CHILD_CANNOT_REDEEM`, `EMAIL_NOT_VERIFIED`; 404 `SHARE_LINK_INVALID` (also an unowned `player_profile_ids` entry returns `NOT_FOUND`); 409 `ACCOUNT_EXISTS` (`details.action="login_then_redeem"`), `WRONG_LINK_KIND`, `COACH_ALREADY_ASSIGNED`; 422 `VALIDATION_ERROR` (missing `share_code` or anonymous account field, account field sent while signed in, `player_profile_ids: []` or sent by a coach), `WEAK_PASSWORD`; 429 (10/min per IP, P2-D18); 502 `NOT_AVAILABLE` (camp stub).
-**Notes:** lock is `SELECT … FOR UPDATE` on `share_links`; welcome + verification jobs enqueued after commit. A coach_unique code creates a coach (not player) account when the email matches `target_email`.
+**Notes:** the trainer row is locked first; a `player_static` link row is locked last, by the use count update, and a `coach_unique` one early (architect G-6); welcome + verification jobs enqueued after commit. A coach_unique code creates a coach (not player) account when the email matches `target_email`.
 
 **Contract rules (P2-D13..D19):**
 - `share_code` is required. Signup without it is not supported; `camp_submission_id` returns `502 NOT_AVAILABLE` (P2-D13). P4 added only the `CampSubmissionReader` port; the conversion waits for Epic-08 (P4-D9).
@@ -415,7 +415,7 @@ class UpdateMe(StrictRequest):
 ```
 
 Role, status and email are absent, so supplying them returns `422` (`extra="forbid"`). Omitted fields are unchanged. Explicit `null` clears `phone` and `school`; `null` for `first_name`, `last_name` or `timezone` returns `422 VALIDATION_ERROR` with `details[].field` naming the field. Implementation rule: a `field_validator` runs only for keys the client sent, so it rejects `null` for the three required fields while omitted fields stay untouched; the service applies only keys returned by `model_dump(exclude_unset=True)` (never `is None`) so explicit `null` on `phone`/`school` clears them. Test obligation: PATCH `{"phone": null}` clears it, PATCH `{}` changes nothing.
-**Response:** `200 MeResponse`. **Status codes:** 200, 401, 403 `PASSWORD_CHANGE_REQUIRED`, 422.
+**Response:** `200 MeResponse`. **Status codes:** 200, 401, 403 `PASSWORD_CHANGE_REQUIRED`, `CHILD_FORBIDDEN` (a child login may change only `school` and `timezone`), 422.
 
 ### [TASK-001] POST /me/password (2026-12-14)
 
@@ -599,6 +599,7 @@ class TrainerLinkOut(BaseModel):
     business_name: str
     status: Literal["active", "inactive"]
     linked_at: datetime
+    source: Literal["share_link", "parent", "admin"]  # a dependent inherits share_link from the parent's own link
 
 class PlayerProfileResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -934,7 +935,11 @@ class ProvisionTrainer(StrictRequest):
     last_name: str = Field(min_length=1, max_length=100)
     business_name: str = Field(min_length=1, max_length=150)
     slug: str = Field(min_length=3, max_length=60, pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
-    timezone: Timezone
+    phone: str | None = Field(default=None, max_length=32)
+    address: str | None = Field(default=None, max_length=255)
+    website: Website | None = None  # http(s), at most 255 characters
+    description: str | None = Field(default=None, max_length=2000)
+    timezone: Timezone = "UTC"
 
 class ProvisionTrainerResponse(BaseModel):
     id: UUID
@@ -966,6 +971,13 @@ class AdminUserDetail(AdminUserSummary):
     deleted_at: datetime | None
     trainer_profile: TrainerProfileBrief | None
     coach_profile: CoachProfileBrief | None
+
+class TrainerProfileBrief(BaseModel):
+    business_name: str
+    slug: str
+    address: str | None
+    website: str | None
+    description: str | None
 
 class AdminUpdateUser(StrictRequest):
     first_name: str | None = Field(default=None, min_length=1, max_length=100)
