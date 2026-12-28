@@ -1002,3 +1002,41 @@ The test gap from the eleventh review is closed: in a scratch copy, removing the
 
 ### Open items (non-blocking)
 - Other Minor items under "Still open from the earlier reviews" in the eleventh review (refusal reason not logged, `specs/api-designer-spec.md` and `ObjectStorage` docstring behind the code, avatar pixel limit).
+
+---
+
+## Verification Report: P4 Tasks 11-12, camp submission seam, specs, README and OpenAPI error codes
+
+**Tier:** Full (plan Task 12, Step 2)
+**Date:** 2026-12-28
+**Branch:** feature/epic-01-p4-part4 (uncommitted on `53f56d2`, worktree `.worktrees/epic-01-p4-part4`)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL | 21 modified and 2 untracked files before this section (`tests/fakes/camps.py`, `tests/e2e/test_openapi_error_codes.py`); `git diff --check` clean |
+| 2 | File naming | PASS | `tasks/TASK-001/` and `specs/` files are skill-prefixed (README/MANIFEST exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run pytest --cov`: 1170 passed, 1 warning |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 236 files already formatted |
+| 7 | Types | PASS | `mypy .`: no issues in 232 source files |
+| 8 | Coverage | PASS | TOTAL 99%; `src/services/` 98.5%, `src/api/` 99.1% (plan target: at least 85%) |
+| 9 | OWASP review | PASS | Manual review of the `src/` diff, not exhaustive: no new route or input; camp registration still refuses with `NOT_AVAILABLE`; no secret added |
+| 10 | GOLDEN-PRINCIPLES review | WARN | `services/registration.py` is 398 lines and `services/factory.py` 320 (guide: about 300); both were over the guide before this change |
+| 11 | CI checks | N/A | No `.github/workflows` in the repository |
+| 12 | PR description | PENDING | No commit or PR for this branch yet |
+| 13 | Specs updated | PASS | Both specs and the manifest are in the diff; content relies on the three reviews, not re-read here |
+| 14 | TODO/FIXME/HACK | PASS | None in `src/` or `tests/` |
+| 15 | User documentation | PASS | README covers the logo routes, unavailable purchase and camp services, and worker jobs |
+| 16 | `pip-audit` (plan Task 12) | N/A | Not installed; not run, so dependencies are not audited |
+
+**Result:** FAIL on the DoD Minimum only (uncommitted files). All automated gates that ran pass.
+
+### Blocking Issues
+- Commit the work, including the 2 untracked files (plan Task 12, Step 3). No code fix is needed.
+
+### Open items (non-blocking)
+- Third review Minor: approval and trainer branding routes do not declare `429 RATE_LIMITED`.
+- Third review Minor: other routes still publish the default `422` schema and omit `PASSWORD_CHANGE_REQUIRED` (predates this change).
+- Third review Minor on the test parameter name is closed by `is_readable`; its box in `code-reviewer-findings.md` is still unchecked.
+- The stub gateway tests and the parameter rename were added after the third review and were not reviewed separately.

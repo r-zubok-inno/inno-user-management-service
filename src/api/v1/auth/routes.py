@@ -109,7 +109,7 @@ async def register(
     camp_submission_id: UUID | None = None,
 ) -> AuthResponse | RegistrationResult:
     if camp_submission_id is not None:
-        raise DomainError(ErrorCode.NOT_AVAILABLE, "Camp registration is not available yet.")
+        await service.register_from_camp(camp_submission_id)
     if share_code is None:
         raise DomainError(ErrorCode.VALIDATION_ERROR, "share_code is required.")
     if principal is None:

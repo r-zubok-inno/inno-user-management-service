@@ -1,6 +1,7 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import timedelta
+from typing import NoReturn
 from uuid import UUID, uuid7
 
 from redis.exceptions import RedisError
@@ -9,7 +10,7 @@ from structlog import get_logger
 
 from src.core.context import RequestContext
 from src.core.errors import DomainError, ErrorCode
-from src.core.ports import Clock, JobName, JobQueue
+from src.core.ports import CampSubmissionReader, Clock, JobName, JobQueue
 from src.core.rate_limit import SHARE_BLOCKED_NOTICE_PER_CHILD, RateLimiter
 from src.core.security import PasswordHasher
 from src.db.session import UnitOfWork
@@ -83,6 +84,7 @@ class RegistrationService:
         limiter: RateLimiter,
         principal_cache: PrincipalCache,
         clock: Clock,
+        camps: CampSubmissionReader,
         verify_ttl: timedelta,
     ) -> None:
         self._uow = uow
@@ -98,6 +100,7 @@ class RegistrationService:
         self._limiter = limiter
         self._cache = principal_cache
         self._clock = clock
+        self._camps = camps
         self._verify_ttl = verify_ttl
 
     async def register(self, code: str, account: NewAccount, ctx: RequestContext) -> AuthResult:
@@ -115,6 +118,11 @@ class RegistrationService:
             if exc.code is ErrorCode.EMAIL_TAKEN:  # lost the race on uq_users_email
                 raise _account_exists() from exc
             raise
+
+    async def register_from_camp(self, submission_id: UUID) -> NoReturn:
+        """FR-031 is not built (P4-D9): refuses even when the reader accepts the submission."""
+        await self._camps.ensure_readable(submission_id)
+        raise DomainError(ErrorCode.NOT_AVAILABLE, "Camp registration is not available yet.")
 
     async def redeem(
         self,

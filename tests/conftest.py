@@ -13,6 +13,7 @@ from src.core.config import Settings
 from src.core.security import AccessTokenCodec, PasswordHasher
 from src.db.session import SessionFactory
 from src.services.factory import ServiceBuilder, ServiceDeps
+from tests.fakes.camps import FakeCampSubmissionReader
 from tests.fakes.clock import FrozenClock
 from tests.fakes.purchases import FakePurchaseGateway
 from tests.fakes.queue import InMemoryJobQueue
@@ -93,6 +94,11 @@ def purchases() -> FakePurchaseGateway:
 
 
 @fixture
+def camp_reader() -> FakeCampSubmissionReader:
+    return FakeCampSubmissionReader()
+
+
+@fixture
 def service_deps(
     settings: Settings,
     clock: FrozenClock,
@@ -102,6 +108,7 @@ def service_deps(
     object_storage: InMemoryObjectStorage,
     rsvp: FakeRsvpGateway,
     purchases: FakePurchaseGateway,
+    camp_reader: FakeCampSubmissionReader,
 ) -> ServiceDeps:
     return ServiceDeps(
         clock=clock,
@@ -112,6 +119,7 @@ def service_deps(
         storage=object_storage,
         rsvp=rsvp,
         purchases=purchases,
+        camps=camp_reader,
     )
 
 

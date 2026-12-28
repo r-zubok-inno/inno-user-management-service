@@ -38,6 +38,13 @@ class UnavailablePurchaseGateway:
         return ChargeState.NOT_CHARGED
 
 
+class UnavailableCampSubmissionReader:
+    """Until Epic-08 exists there is no submission to read."""
+
+    async def ensure_readable(self, submission_id: UUID) -> None:
+        raise DomainError(ErrorCode.NOT_AVAILABLE, "Camp registration is not available yet.")
+
+
 class UnconfiguredObjectStorage:
     """Decision P2-D5: no object store is chosen yet. Every I/O call is a 502."""
 

@@ -64,7 +64,9 @@ async def public_coach(
     response_model=PublicBranding,
     summary="Branding of a trainer",
     operation_id="public_trainer_branding",
-    responses=error_responses(ErrorCode.NOT_FOUND, ErrorCode.RATE_LIMITED),
+    responses=error_responses(
+        ErrorCode.NOT_FOUND, ErrorCode.VALIDATION_ERROR, ErrorCode.RATE_LIMITED
+    ),
 )
 async def public_branding(
     slug: Annotated[str, Path(max_length=60, pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$")],

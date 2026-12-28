@@ -21,7 +21,11 @@ router = APIRouter(prefix="/branding")
 _PrincipalDep = Annotated[Principal, Depends(require_role(Role.TRAINER))]
 _ScopeDep = Annotated[TenantScope, Depends(require_tenant_scope)]
 _ServiceDep = Annotated[BrandingService, Depends(get_branding_service)]
-_COMMON = (ErrorCode.UNAUTHENTICATED, ErrorCode.FORBIDDEN)
+_COMMON = (
+    ErrorCode.UNAUTHENTICATED,
+    ErrorCode.FORBIDDEN,
+    ErrorCode.PASSWORD_CHANGE_REQUIRED,
+)
 
 
 @router.get(

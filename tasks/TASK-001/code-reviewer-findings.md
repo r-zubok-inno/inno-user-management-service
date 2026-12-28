@@ -2496,3 +2496,129 @@ The Minor finding of the tenth review is fixed correctly and no `xfail` marker r
 - Data cut at every length from 0 to 39 bytes raised no exception.
 - Probes were scratch files outside the repository. No source or test file was changed.
 - DoD "no uncommitted changes" is not met: the change is uncommitted.
+
+---
+
+# P4 Tasks 11-12 review: `CampSubmissionReader` port and stub, P4 specs and README (uncommitted on `53f56d2`, worktree `epic-01-p4-part4`) — 2026-12-28
+
+## Summary
+The code change is small, follows the plan and matches the existing `PurchaseGateway` wiring. The new logo limits and SVG rules agree with the code. All gates pass. No Critical issue. One Major documentation error (two spec rows made false by this change) and six Minor issues.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- [ ] **The spec now implies that `POST /me/players` honours `Idempotency-Key`** - `specs/api-designer-spec.md:19` ("ignored ... until then") and `:622` ("ignored until P4"). This change marks P4 as delivered, but no player route reads the header; only approve and deny do. A client that relies on it can send a retry that is not deduplicated by the key. `specs/MANIFEST.md:26` has the same "deferred to P4" wording. The plan still lists this as open question 3.
+  **Fix:** state that the header is ignored on `POST /me/players` and not delivered in P4, in all three places.
+
+### Minor (Consider)
+- [ ] **`ObjectStorage` adapter rules do not cover avatars** - `src/core/ports.py:141-146`. The docstring says unvalidated bytes are under `uploads/`. Avatars are uploaded by the client directly to `avatars/{user_id}/` (`src/services/avatars.py:88`) and validated only at confirm. An adapter author who makes everything outside `uploads/` public would expose unconfirmed avatars. **Fix:** say that `avatars/` also holds unvalidated bytes until confirm, and how it must be served. The same applies to the `ObjectStorage` row in `specs/architect-architecture.md`.
+- [ ] **Idempotency keys live longer than documented** - `specs/api-designer-spec.md:692`, `specs/architect-architecture.md:560`. `IdempotencyRepository.reserve` does not check age, and the purge runs once a day, so a key is replayed for 24 to about 48 h. This matters because the stored body can hold `parent_note`. **Fix:** write "at least 24 h, until the next nightly purge".
+- [ ] **"Repeating a confirmed upload returns `200`" is true only while that logo is current** - `specs/api-designer-spec.md:821`. After another logo replaces it, the upload is already deleted and the repeat returns `404`. **Fix:** add the condition.
+- [ ] **Status code lists are incomplete.** The branding table omits `403 PASSWORD_CHANGE_REQUIRED`, which other sections list. `GET /me/approvals` (`:691`) omits `401`, `403 PASSWORD_CHANGE_REQUIRED` and `422` (bad `status`, `limit` or `cursor`).
+- [ ] **README worker table looks complete but is not** - `README.md:28-36`. It omits the crons `expire_impersonation_sessions` and `purge_erasure_ledger` and the five `send_*` jobs. It says jobs "email" people, but the worker uses `ConsoleEmailSender`. "Daily 03:30" is in the worker host's time zone, because `WorkerSettings` sets no `timezone`. **Fix:** add the missing jobs or title the table "P4 jobs", and note the console sender and time zone.
+- [ ] **The production stub and the route delegation have no direct test.** Tests use `FakeCampSubmissionReader`; `UnavailableCampSubmissionReader` is never instantiated. The e2e case checks only the `502`, so it would also pass with the old inline `raise`. **Fix:** add a stub test to `tests/unit/test_stub_gateways.py` (`UnavailablePurchaseGateway` has none either) and assert `camp_reader.calls` in an e2e test.
+
+### Closed from the earlier reviews
+- The API spec now lists the 4 096 px limit, animation refusal, SVG limits, removed dash attributes, `409` and `502`.
+- The `ObjectStorage` docstring no longer says that file bytes never pass through the API.
+
+### Not re-checked
+- The other open items of the eleventh review (tests of `is_animated`, refusal reasons, avatar pixel limits, module length) are outside this change.
+
+### Positive Notes
+- `register_from_camp` returns `NoReturn` and refuses even if a future reader accepts the id, so replacing the stub cannot open registration by accident. A test covers both cases.
+- The ownership and data protection blocker for camp conversion is recorded in the architecture spec.
+- The documented approval lock order matches `ApprovalService`.
+
+## Verification Evidence
+- `uv run pytest -q`: 1156 passed, 1 warning (JWT test key length).
+- `ruff check .` passed; `ruff format --check .` 235 files formatted; `mypy src tests` no issues in 231 files; `git diff --check` clean before this section was added.
+- SVG rules: 11 probe documents run through `sanitise_svg` behaved as documented (removed elements and attributes, colour functions, nested `use`, reference cycle, 100 and 101 stops, 25 001 path characters, nesting depth, wrong root, element limit). The namespace URI, DTD and 1 000 000 character limits were compared with the code only.
+- Coverage and `pip-audit` (plan Task 12, Step 2) were not run.
+- The probe was a scratch file outside the repository. No source or test file was changed.
+- DoD "no uncommitted changes" is not met: the change is uncommitted.
+
+---
+
+# P4 Tasks 11-12 second review: fixes in the specs, README and `ObjectStorage` docstring (uncommitted on `53f56d2`, worktree `epic-01-p4-part4`) — 2026-12-28
+
+## Summary
+The Major finding and five of the six Minor findings of the previous review are fixed, and the new text agrees with the code. The missing tests for the camp stub and the route delegation remain open. No Critical or Major issue. Four Minor issues: one carried over, two spec lines that contradict the new storage rules, one gap in the generated OpenAPI.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **Carried over: the production camp stub and the route delegation have no direct test** - `src/integrations/stub_gateways.py:41`, `tests/e2e/test_register.py:140`. No test instantiates `UnavailableCampSubmissionReader`, and the e2e case would also pass with the old inline `raise`. **Fix:** add a stub test to `tests/unit/test_stub_gateways.py` and assert `camp_reader.calls` in an e2e test.
+- [ ] **The API conventions still say "File bytes never pass through this API"** - `specs/api-designer-spec.md:24`. The `ObjectStorage` docstring was corrected, but this line was its source. Logo confirm reads the object and writes the accepted bytes. **Fix:** "Clients never send file bytes to this API (presigned upload); logo confirm reads and publishes the object server-side".
+- [ ] **`avatar_url` is still described as "presigned GET or CDN URL"** - `specs/api-designer-spec.md:177`. The new adapter rule allows only an expiring signed URL, because `avatars/` also holds unconfirmed uploads. A public CDN on that prefix would expose them. **Fix:** "expiring signed URL; clients must not store it".
+- [ ] **The generated OpenAPI does not match the corrected status code lists** - `src/api/v1/me/approvals.py:39`, `src/api/v1/public/routes.py:67`. `GET /me/approvals` and `GET /public/trainers/{slug}/branding` do not declare `VALIDATION_ERROR`, so FastAPI publishes its default `HTTPValidationError` schema for `422` instead of `ErrorResponse`. The approval and branding routes also do not declare `PASSWORD_CHANGE_REQUIRED`. This predates the change. **Fix:** add the codes to `error_responses(...)`.
+
+### Closed from the previous review
+- `Idempotency-Key` on `POST /me/players`: all three places now say that it is ignored and was not delivered in P4.
+- `ObjectStorage` docstring and architecture table: `avatars/` is described as unvalidated until confirm, with no public read.
+- Key lifetime: "at least 24 h, until the next nightly purge (up to about 48 h)".
+- Repeated logo confirm: `200` only while the logo is current, then `404`. The failed-delete case is described correctly.
+- Status code lists for `GET /me/approvals` and the branding routes.
+- README worker table: all 8 queued jobs and 4 crons are listed, with correct times, the console sender and the time zone (arq defaults to the system time zone).
+
+### Positive Notes
+- The adapter author now has the avatar exposure risk stated in the port itself, not only in the specs.
+- The README says plainly that no email is delivered.
+
+## Verification Evidence
+- `uv run pytest -q`: 1156 passed, 1 warning (JWT test key length).
+- `ruff check .` passed; `ruff format --check .` 235 files formatted; `mypy src tests` no issues in 231 files; `git diff --check` clean before this section was added.
+- The production camp stub, called directly in a scratch probe, raised `NOT_AVAILABLE`.
+- The OpenAPI finding was confirmed from the schema that `create_app` generates.
+- The README table was compared with `src/jobs/worker.py`, `src/jobs/identity_jobs.py` and the enqueue sites.
+- Not run: coverage and `pip-audit` (plan Task 12, Step 2). The SVG rules were not probed again; their code did not change.
+- No source or test file was changed by this review.
+- DoD "no uncommitted changes" is not met: the change is uncommitted.
+
+---
+
+# P4 Tasks 11-12 third review: camp stub tests, spec wording, OpenAPI error codes (uncommitted on `53f56d2`, worktree `epic-01-p4-part4`) — 2026-12-28
+
+## Summary
+All four Minor findings of the second review are fixed. No Critical or Major issue. Three new Minor items: two OpenAPI gaps that predate this change, and one test readability point. None of them blocks the merge.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **The approval and trainer branding routes do not declare `429 RATE_LIMITED`** - `src/api/v1/me/approvals.py:21`, `src/api/v1/trainer/branding.py:24`. `get_principal` applies the 300/min limit to every authenticated request (`src/api/deps.py:136`), so these routes can return `429`. Most other authenticated routes have the same gap. The spec states the limit once, in its conventions table, so only the generated schema is incomplete. **Fix:** add the code together with the next item.
+- [ ] **Other routes still have the OpenAPI gap that was fixed here** - 21 operations publish FastAPI's default `HTTPValidationError` for `422`, for example `GET /me/players`, `GET /public/coaches/{coach_id}` and `GET /admin/users/{user_id}`. Most authenticated routes outside approvals and branding do not declare `PASSWORD_CHANGE_REQUIRED`. This predates the change and is outside its scope. **Fix:** in a separate task, add the shared codes in one place (for example a common tuple, or an OpenAPI hook), and extend `tests/e2e/test_openapi_error_codes.py` to loop over all paths instead of a fixed list.
+- [ ] **A test parameter name does not match its values** - `tests/integration/test_registration_service.py:753`. `reader_error` takes `"unavailable"` or `"readable"`, and the test branches on the string. **Fix:** parametrise a boolean such as `is_readable`.
+
+### Closed from the second review
+- Camp stub: `test__camp_stub__refuses_every_submission` calls the production class. The e2e test asserts `camp_reader.calls`, so it would fail with the old inline `raise`.
+- `specs/api-designer-spec.md:24` now says that clients never send file bytes and that logo confirm reads and publishes the object server-side. No old wording remains in the specs, README or `src`.
+- `specs/api-designer-spec.md:177` now describes `avatar_url` as an expiring signed URL that clients must not store.
+- OpenAPI: `GET /me/approvals` and `GET /public/trainers/{slug}/branding` use `ErrorResponse` for `422`. All seven approval and trainer branding operations list `PASSWORD_CHANGE_REQUIRED`.
+
+### Positive Notes
+- The OpenAPI tests check the generated schema, not the route constants.
+- The fixes stay within the four findings.
+
+## Verification Evidence
+- `uv run pytest -q`: 1167 passed (11 more than in the second review), 1 warning (JWT test key length).
+- `ruff check .` passed; `ruff format --check .` 236 files formatted; `mypy src tests` no issues in 232 files; `git diff --check` clean before this section was added.
+- The OpenAPI findings come from a scratch probe over every path of the schema that `create_app` generates.
+- That the e2e test fails with the old inline `raise` was concluded from the code, not from a mutation run.
+- Not run: coverage and `pip-audit` (plan Task 12, Step 2).
+- No source or test file was changed by this review.
+- DoD "no uncommitted changes" is not met: the change is uncommitted.

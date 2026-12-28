@@ -14,6 +14,7 @@ from src.models.enums import Role, UserStatus
 from src.services.auth import AuthService
 from src.services.factory import ServiceBuilder, ServiceDeps
 from tests.conftest import STRONG_PASSWORD
+from tests.fakes.camps import FakeCampSubmissionReader
 from tests.fakes.clock import FrozenClock
 from tests.fakes.purchases import FakePurchaseGateway
 from tests.fakes.queue import InMemoryJobQueue
@@ -54,6 +55,7 @@ def _service(
         storage=InMemoryObjectStorage(clock),
         rsvp=FakeRsvpGateway(),
         purchases=FakePurchaseGateway(),
+        camps=FakeCampSubmissionReader(),
     )
     return ServiceBuilder(session=session, queue=queue, deps=deps).auth()
 

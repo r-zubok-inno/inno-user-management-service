@@ -1,4 +1,5 @@
 from http import HTTPStatus
+from uuid import uuid4
 
 from httpx import AsyncClient
 from pytest import fixture, mark
@@ -11,6 +12,7 @@ from src.models.identity import User
 from src.models.profiles import ShareLink
 from tests.conftest import STRONG_PASSWORD
 from tests.e2e.conftest import bearer, login
+from tests.fakes.camps import FakeCampSubmissionReader
 from tests.helpers import create_admin, create_share_link, create_trainer, create_user, read
 
 pytestmark = mark.integration
@@ -149,6 +151,16 @@ async def test__register__query_rules(
     response = await client.post(_URL, params=params, json=_ACCOUNT)
 
     assert (response.status_code, response.json()["error_code"]) == (status, error_code)
+
+
+async def test__register__camp_submission_is_checked_by_the_reader(
+    client: AsyncClient, camp_reader: FakeCampSubmissionReader
+) -> None:
+    submission_id = uuid4()
+
+    await client.post(_URL, params={"camp_submission_id": str(submission_id)}, json=_ACCOUNT)
+
+    assert camp_reader.calls == [submission_id]
 
 
 async def test__register__forced_password_change_blocks_redemption(
