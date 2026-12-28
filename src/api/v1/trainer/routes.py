@@ -14,6 +14,7 @@ from src.api.deps import (
 from src.api.providers import get_availability_service, get_trainer_players_service
 from src.api.v1.common.availability import AvailabilityResponse, to_availability_response
 from src.api.v1.common.responses import error_responses
+from src.api.v1.trainer.branding import router as branding_router
 from src.api.v1.trainer.coaches import router as coaches_router
 from src.api.v1.trainer.share_links import router as share_links_router
 from src.core.errors import ErrorCode
@@ -30,6 +31,7 @@ router = APIRouter(
 
 router.include_router(share_links_router)  # inherits the guards above
 router.include_router(coaches_router)
+router.include_router(branding_router)
 
 _ScopeDep = Annotated[TenantScope, Depends(require_tenant_scope)]
 _AvailabilityDep = Annotated[AvailabilityService, Depends(get_availability_service)]

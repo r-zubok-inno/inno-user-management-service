@@ -21,9 +21,9 @@ from src.api.providers import (
 )
 from src.api.v1.auth.schemas import AcceptedResponse, to_user_brief
 from src.api.v1.common.responses import error_responses
+from src.api.v1.common.schemas import ConfirmUploadRequest, UploadUrlResponse
 from src.api.v1.me.schemas import (
     ChangePasswordRequest,
-    ConfirmUploadRequest,
     ContextItem,
     ContextsResponse,
     EmailChangeRequest,
@@ -31,7 +31,6 @@ from src.api.v1.me.schemas import (
     ProfileResponse,
     UpdateMe,
     UploadUrlRequest,
-    UploadUrlResponse,
 )
 from src.core.errors import ErrorCode
 from src.models.enums import Role

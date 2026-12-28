@@ -881,3 +881,124 @@
 ### Open items (non-blocking)
 - Re-review Minor: `RegistrationService.redeem` is long and nested one level deeper.
 - The `OSError` re-review Minor is closed by the `os_error` test case (passed in this run), but its box in `code-reviewer-findings.md` is still unchecked.
+
+---
+
+## Verification Report: P4 Tasks 8-10 (branding), with SVG sanitiser and logo publish failure tests
+
+**Tier:** Standard
+**Date:** 2026-12-24
+**Branch:** feature/epic-01-p4-part3 (uncommitted on `ddcf9e8`)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL | 19 modified and 10 untracked files, all uncommitted; `git diff --check` clean |
+| 2 | File naming | PASS | `tasks/` and `specs/` files are skill-prefixed or README/MANIFEST |
+| 3 | Context Summary present | PASS | Emitted in chat |
+| 4 | Tests | FAIL | `uv run pytest --cov=src`: 6 failed, 1040 passed, 1 warning |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 233 files already formatted |
+| 7 | Types | PASS | `mypy .`: no issues in 229 source files |
+| 8 | Coverage | PASS | TOTAL 99%; `core/svg.py` 100%, `services/storage_calls.py` 100%, `repositories/branding.py` 100%, `services/branding.py` 94% |
+| 9 | OWASP | FAIL | Quadratic SVG sanitising lets one trainer upload occupy a worker (denial of service) |
+| 10 | Code review | FAIL | Review done (`code-reviewer-findings.md`); its Major finding is open |
+
+**Result:** FAIL (blocking: tests, open denial-of-service finding, uncommitted changes)
+
+### Blocking Issues
+- `src/core/svg.py:60-65`: `element.remove(child)` in a loop. `test__sanitise_svg__handles_many_disallowed_siblings_in_linear_time` took 4.67 s against a 2.0 s limit. Assign `element[:] = kept` once.
+- `src/core/svg.py:68-76`: `image-set()`, `cross-fade()` and `src()` keep external references (3 cases of `test__sanitise_svg__strips_active_content`).
+- `src/services/branding.py:131-137`: the public object is left behind after a write timeout or a database error (`test__branding__confirm_logo_write_timeout_removes_the_published_object`, `..._database_error_removes_the_published_object`).
+
+### Open review findings without a failing test
+- Quoted or fallback `url(#id)` forms are dropped silently.
+- Deactivated trainer branding stays cached for up to 300 s.
+- Unreadable cache entry raises instead of counting as a miss.
+- `ObjectStorage` docstring and the API spec are behind the code.
+
+---
+
+## Verification Report: P4 Tasks 8-10 (branding), with SVG reference expansion and confirm re-read tests
+
+**Tier:** Standard
+**Date:** 2026-12-28
+**Branch:** feature/epic-01-p4-part3 (uncommitted on `ddcf9e8`, worktree `.worktrees/epic-01-p4-part3`)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL | 20 modified and 10 untracked files; `git diff --check` clean |
+| 2 | File naming | PASS | `tasks/` and `specs/` files are skill-prefixed or README/MANIFEST |
+| 3 | Context Summary present | PASS | Emitted in chat |
+| 4 | Tests | FAIL | `uv run pytest --cov`: 14 failed, 1067 passed, 1 warning |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 233 files already formatted |
+| 7 | Types | PASS | `mypy .`: no issues in 229 source files |
+| 8 | Coverage | PASS | TOTAL 99%; `core/svg.py` 100%, `services/branding.py` 95%, `services/storage_calls.py` 100%, `core/images.py` 80% |
+| 9 | OWASP | FAIL | Unbounded SVG reference expansion in a publicly served logo (stall in a viewer's browser not tested) |
+| 10 | Code review | WARN | Fourth review done; its two Minor findings are the causes of the 14 failures and are open |
+
+**Result:** FAIL (blocking: tests, uncommitted changes)
+
+### Blocking Issues
+- `src/core/svg.py:91-110` (8 tests): only `href` on `use` is restricted. `mask` and `clip-path` chains and cycles survive, and one level of `use` fan-out still describes 9 009 002 elements against a test limit of 1 000 000.
+- `src/services/branding.py:138-143` and `_published_view` (6 tests): the re-read after a failed check is unguarded, so `SQLAlchemyError` or `OSError` replaces the 404, 422 or 502. Guard it as `_discard_unreferenced` does, then re-raise the original `DomainError`.
+
+### Open items (non-blocking)
+- Unchecked boxes under "Still open from the earlier reviews" in `code-reviewer-findings.md` (quoted `url()` forms, `ObjectStorage` docstring, API spec status codes).
+
+---
+
+## Verification Report: P4 Tasks 8-10, SVG test ceilings lowered to the real limits
+
+**Tier:** Standard
+**Date:** 2026-12-28
+**Branch:** feature/epic-01-p4-part3 (uncommitted on `ddcf9e8`, worktree `.worktrees/epic-01-p4-part3`)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL | 30 modified or untracked files; `git diff --check` clean |
+| 2 | File naming | PASS | `tasks/` and `specs/` files are skill-prefixed or README/MANIFEST |
+| 3 | Context Summary present | PASS | Emitted in chat |
+| 4 | Tests | PASS | `uv run pytest --cov`: 1114 passed, 1 warning; `tests/unit/test_svg.py`: 74 passed |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 233 files already formatted |
+| 7 | Types | PASS | `mypy .`: no issues in 229 source files |
+| 8 | Coverage | PASS | TOTAL 99%; `core/svg.py` 100%, `services/branding.py` 95%, `api/v1/trainer/branding.py` 100%, `core/images.py` 80% |
+| 9 | OWASP | PASS | Manual, not exhaustive: sanitiser, branding routes and service (tenant-scoped keys, size and type checks, DTD refused). `pip-audit` not run; `defusedxml` is a new dependency |
+| 10 | Review against GOLDEN-PRINCIPLES | WARN | `services/branding.py` is 352 lines (guide: about 300) |
+
+**Result:** FAIL (one unmet item: the work is uncommitted; all automated gates pass)
+
+The test ceilings are 10 000 elements and 1 000 000 characters (`tests/unit/test_svg.py`), equal to the limits in `src/core/svg.py`.
+
+### Open items (non-blocking)
+- Eighth review Minor items: reused wide stroke cost, intended logo display size not stated, refusal reason not logged.
+- Removed dash attributes are not documented in `specs/api-designer-spec.md`; quoted `url()` forms and nested `use` are dropped silently; `ObjectStorage` docstring and confirm status codes in the spec are out of date.
+
+---
+
+## Verification Report: P4 Tasks 8-10, `is_animated` unit tests
+
+**Tier:** Standard
+**Date:** 2026-12-28
+**Branch:** feature/epic-01-p4-part3 (uncommitted on `ddcf9e8`, worktree `.worktrees/epic-01-p4-part3`)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL | 31 modified or untracked files; `git diff --check` clean before this section was added |
+| 2 | File naming | PASS | `tasks/` and `specs/` files are skill-prefixed or README/MANIFEST |
+| 3 | Context Summary present | PASS | Emitted in chat |
+| 4 | Tests | PASS | `uv run pytest --cov`: 1154 passed, 1 warning; `tests/unit/test_images.py`: 24 passed |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 234 files already formatted |
+| 7 | Types | PASS | `mypy .`: no issues in 230 source files |
+| 8 | Coverage | PASS | TOTAL 99%; `core/svg.py` 100%, `core/images.py` 93%, `services/branding.py` 95% |
+| 9 | OWASP | PASS | Manual, not exhaustive: image checks, sanitiser, branding routes and service. `pip-audit` not run; `defusedxml` is a new dependency |
+| 10 | Review against GOLDEN-PRINCIPLES | WARN | `services/branding.py` is 361 lines (guide: about 300) |
+
+**Result:** FAIL (one unmet item: the work is uncommitted; all automated gates pass)
+
+The test gap from the eleventh review is closed: in a scratch copy, removing the `VP8X` check failed 2 tests and removing the stop at `IDAT` failed 1. Its box in `code-reviewer-findings.md` is still unchecked. No `TODO`, `FIXME`, `HACK` or `xfail` in `src/` or `tests/`.
+
+### Open items (non-blocking)
+- Other Minor items under "Still open from the earlier reviews" in the eleventh review (refusal reason not logged, `specs/api-designer-spec.md` and `ObjectStorage` docstring behind the code, avatar pixel limit).

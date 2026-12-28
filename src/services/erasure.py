@@ -1,3 +1,4 @@
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date, datetime
 from secrets import token_urlsafe
@@ -51,6 +52,7 @@ class ErasureService:
         principal_cache: PrincipalCache,
         clock: Clock,
         settings: Settings,
+        forget_public_branding: Callable[[str], Awaitable[None]],
     ) -> None:
         self._uow = uow
         self._users = users
@@ -63,6 +65,7 @@ class ErasureService:
         self._cache = principal_cache
         self._clock = clock
         self._settings = settings
+        self._forget_public_branding = forget_public_branding
 
     async def erase(
         self, *, admin_id: UUID, target_id: UUID, reason: str | None, ctx: RequestContext
@@ -108,7 +111,7 @@ class ErasureService:
                 ledger_ids[user.id] = await self._anonymise_user(
                     user, admin_id, reason, unusable_hash, now
                 )
-            await self._anonymise_roles(target, profiles)
+            old_slug = await self._anonymise_roles(target, profiles)
             user_ids = [user.id for user in users]
             await self._impersonations.close_for_targets(user_ids, now, "erased")
             await self._erasure.purge_tokens(user_ids, now)
@@ -134,6 +137,8 @@ class ErasureService:
         await invalidate_after_commit(
             self._cache.invalidate_many(user_ids), user_count=len(user_ids)
         )
+        if old_slug is not None:
+            await self._forget_public_branding(old_slug)
         return ErasureResult(
             user_id=target.id,
             erased_at=now,
@@ -189,7 +194,9 @@ class ErasureService:
         await self._refresh_tokens.revoke_user_families(user.id, now)
         return ledger_id
 
-    async def _anonymise_roles(self, target: User, profiles: list[PlayerProfile]) -> None:
+    async def _anonymise_roles(self, target: User, profiles: list[PlayerProfile]) -> str | None:
+        """Returns the public slug an erased trainer gave up."""
+        old_slug: str | None = None
         for player in profiles:
             player.display_name = _ERASED_PLAYER_NAME
             player.birth_date = None
@@ -204,9 +211,15 @@ class ErasureService:
         if target.role is Role.TRAINER:
             trainer = await self._erasure.trainer_profile(target.id)
             if trainer is not None:
+                old_slug = trainer.slug
                 trainer.business_name = _ERASED_TRAINER_NAME
                 trainer.slug = f"deleted-{target.id.hex}"  # frees the public slug
                 trainer.logo_key = None
+                trainer.primary_colour = None
+                trainer.secondary_colour = None
+                trainer.address = None
+                trainer.website = None
+                trainer.description = None
         if target.role is Role.COACH:
             for coach in await self._erasure.coach_profiles(target.id):
                 coach.bio = None
@@ -214,6 +227,7 @@ class ErasureService:
                 coach.certifications = []
                 coach.is_public = False
                 coach.is_active = False
+        return old_slug
 
 
 def add_years(day: date, years: int) -> date:

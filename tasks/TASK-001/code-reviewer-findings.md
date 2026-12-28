@@ -1975,3 +1975,524 @@ All 6 findings of the previous review are fixed, and the fixes match P4-D7 and t
 - `ruff check .` passed; `ruff format --check .` 223 files formatted; `mypy src tests` no issues in 219 files; `git diff --check` clean before this section was added.
 - No source or test file was changed by this review.
 - DoD "no uncommitted changes" is not met: the change is uncommitted.
+
+---
+
+# P4 Tasks 8-10 review: SVG sanitiser, `BrandingService`, branding routes (uncommitted on `ddcf9e8`, worktree `epic-01-p4-part3`) — 2026-12-24
+
+## Summary
+The change follows the plan and the layering, and all gates pass. Tenant isolation, locking and the upload/publish split are sound. One major issue should be fixed before merge: a 2 MiB SVG can occupy a worker thread for more than eight minutes. The minor issues do not block.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- [x] **SVG sanitising takes quadratic time, so one upload can tie up the process** - `src/core/svg.py:60-65`. `element.remove(child)` searches and shifts the child list on every call. Alternating allowed and disallowed siblings (`<g/><a/>...`) took 7.7 s at 0.4 MB and 45.9 s at 0.8 MB. At the 2 MiB cap it had not finished when the 550 s limit for the whole probe expired. The work runs in a thread that cannot be cancelled, has no timeout and competes for the GIL with every other request. Any trainer account can trigger it, and can repeat it.
+  **Fix:** collect the allowed children and assign them once with `element[:] = kept`. A prototype of this handled the same 2 MiB file in 0.68 s. Add a test with many disallowed siblings.
+
+### Minor (Consider)
+- [x] **CSS image functions other than `url()` keep external references** - `src/core/svg.py:68-76`. `mask="image-set('https://evil.test/x.png' 1x)"`, `cross-fade('https://...')` and `src('https://...')` all pass unchanged, because the check only looks for `url`. A browser that supports them could fetch the address when the SVG is opened directly (browser behaviour not tested). No script execution was found.
+  **Fix:** for every attribute except `transform` and `gradientTransform`, allow `(` only in a local `url(#id)` or a colour function (`rgb`, `rgba`, `hsl`, `hsla`). Add the three cases to `test__sanitise_svg__strips_active_content`.
+- [ ] **Common SVG exports lose their colours without an error** - `src/core/svg.py:13-33`. `<style>` and `style=` are dropped, as are `fill="url('#g')"` and `fill="url(#g) red"`. Logos coloured that way are published in default black with a `200`. Dropping CSS is the safe choice and follows the plan, but the trainer is not told.
+  **Fix:** accept the quoted local form, and document the presentation-attribute requirement in the API spec.
+- [x] **A write that times out can leave a public object behind** - `src/services/branding.py:131-137`. The write is outside the `try`, so `_discard_unreferenced` does not run. Reproduced: the store finished the write, the call timed out, and `logos/...` stayed with no row pointing to it. A database error in `_save_logo` is not a `DomainError`, so it skips the cleanup too.
+  **Fix:** move the write inside the `try` and also clean up on `SQLAlchemyError`, without letting a cleanup failure hide the original error.
+- [ ] **A deactivated trainer's branding stays public for up to 5 minutes** - `src/services/admin.py:215`. Erasure clears the public cache key, but deactivation does not. Reproduced: `public_branding("acme")` still returned the trainer after `deactivate`. The client-side `max-age=300` adds its own delay.
+  **Fix:** call `forget_public` after the commit in `_set_active` for trainers, or record the 5 minute bound as accepted.
+- [ ] **An unreadable cache entry becomes a 500** - `src/services/branding.py:233`. `PublicBrandingView(**loads(raw))` raises `TypeError` if a release changes the fields, until the entry expires. By inspection, not reproduced.
+  **Fix:** treat `TypeError` and `ValueError` as a cache miss, or put a version in the key.
+- [ ] **Documentation is behind the code** - `src/core/ports.py:128` still says "File bytes never pass through this API", which `read` and `write` now contradict. `specs/api-designer-spec.md:791-821` omits the `409 INVALID_STATE_TRANSITION` and `NOT_AVAILABLE` responses of `logo/confirm`.
+
+### Checked, not counted
+- Overwriting an upload between the scan and the read is excluded by the adapter requirement on `ObjectStorage` (no overwrite of an existing object). The real adapter must enforce it.
+- Erasure clears `logo_key` but leaves the public logo object. This is the open item OI-03.1.
+- A public read that races an update can cache the old view for up to 300 s. The TTL bounds it.
+- The public route inherits the per-IP rate limit from the router.
+
+### Positive Notes
+- Only validated bytes reach a public key, and SVG output is always re-serialised from the cleaned tree.
+- Object keys are matched against the caller's own prefix; the two-tenant test covers it.
+- Trainer row `FOR SHARE`, then profile `FOR UPDATE`, matches the R-02 lock order against erasure.
+- Moving the storage helpers to `storage_calls.py` removed duplication without changing avatar behaviour.
+- Erasure now clears all new branding fields and the cache key of the old slug.
+
+## Verification Evidence
+- `uv run pytest -q`: 1034 passed, 1 warning (JWT test key length).
+- `ruff check .` passed; `ruff format --check .` 233 files formatted; `mypy .` no issues in 229 files; `git diff --check` clean before this section was added.
+- Sanitiser timings and bypasses came from scratch scripts. The write-timeout and deactivation findings came from a temporary test file, which was removed afterwards.
+- No source or test file was changed by this review.
+- `pip-audit` 2.10.1 on the locked dependencies: no known vulnerabilities (NFR-008).
+- DoD "no uncommitted changes" is not met: the change is uncommitted.
+
+---
+
+# P4 Tasks 8-10 re-review: fixes for SVG cleaning, CSS references and leftover logo objects (uncommitted on `ddcf9e8`, worktree `epic-01-p4-part3`) — 2026-12-24
+
+## Summary
+The three reported cases are fixed and all gates pass. Two major issues remain. A different SVG shape still takes quadratic time (94 s at the upload cap), and the new cleanup can delete a logo that a parallel request is about to save. Both were reproduced. Fix them before merge.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- [x] **A long namespace URI still makes SVG parsing quadratic** - `src/core/svg.py:48`. The parser builds the full `{uri}name` string for every element, so the cost is URI length times element count. A document with `xmlns:y="uuu..."` and many `<y:a/>` took 1.4 s at 0.26 MB, 5.5 s at 0.52 MB and 94.2 s at 2 MiB. Almost all of it is in `fromstring`, before `_clean` runs, so the sibling fix does not help. Any trainer can repeat it, and each request holds a worker thread that cannot be cancelled. The event loop stayed responsive in the probe (worst delay 18 ms), so the risk is exhausted threads and CPU, not a frozen loop.
+  **Fix:** reject long namespace URIs while parsing. Prototype: build `DefusedXMLParser(forbid_dtd=True)`, set `parser.parser.StartNamespaceDeclHandler` to raise a `ValueError` above 256 characters, then feed the data. The 2 MiB file was rejected at once, and the worst allowed URI length parsed in 0.44 s. Add this shape to the linear-time test.
+- [x] **The cleanup can delete a logo that a parallel confirm is saving** - `src/services/branding.py:138-141,189-202`. Two confirms of one upload share `published_key`. If A has written but not saved, and B's write times out, B sees that the key is not live and deletes the object. A then saves `logo_key` and returns `200` for a missing object. The upload is discarded too, and a retry returns early at line 127, so the trainer must upload again. Reproduced. The window is narrow, but this fix widened it by running the cleanup after failed writes. The row lock does not help, because the delete happens after it is released and A's save comes later.
+  **Fix:** give each attempt its own public key, for example `logos/{trainer}/{upload_id}/{attempt_id}.{ext}`, so a failed attempt can only delete its own object. Compare the `{upload_id}` part to recognise a retry and a parallel confirm that already succeeded.
+
+### Minor (Consider)
+- [x] **A lost database connection skips the cleanup** - `src/services/branding.py:138,195`. asyncpg connection errors reach the service as `OSError`, as `registration.py:248` and `api/impersonation.py:34` already note. Raised from the save, the public object stays behind. Raised inside the cleanup, it replaces the original error. Both reproduced by injecting `ConnectionRefusedError`.
+  **Fix:** add `OSError` to both `except` clauses, with one test for each.
+- [x] **No test covers a failed write or save when the key is already live** - `src/services/branding.py:194`. The `is_live` branch protects the current logo, but no test reaches it with a live key.
+  **Fix:** add a test where a parallel confirm saves first and the second one fails; the object must stay.
+
+### Still open from the previous review
+- [ ] Quoted `url('#g')` and `url(#g) red` are still dropped without telling the trainer (re-checked).
+- [ ] Deactivation still does not clear the public branding cache, `src/services/admin.py:215`.
+- [ ] An unreadable cache entry still raises, now `src/services/branding.py:244`.
+- [ ] `src/core/ports.py:128` and `specs/api-designer-spec.md:820-821` are still behind the code.
+
+### Positive Notes
+- `element[:] = [...]` makes the sibling case linear: 0.51 s at 2 MiB, against more than 550 s before.
+- Functions in attributes are now allowlisted, so `image-set`, `cross-fade`, `src` and `var` are all removed, while colours and transforms are kept.
+- The cleanup checks the live key under a row lock and keeps the object when the database cannot answer.
+- The original error survives a failed cleanup for `SQLAlchemyError`, and a test covers it.
+
+## Verification Evidence
+- `uv run pytest -q --cov=src`: 1047 passed, 1 warning; total coverage 99%, `core/svg.py` 98%, `services/branding.py` 94%, `services/storage_calls.py` 100%.
+- `ruff check .` passed; `ruff format --check .` 233 files formatted; `mypy .` no issues in 229 files; `git diff --check` clean before this section was added.
+- Also linear or rejected at about 2 MiB: deep nesting (0.18 s, rejected), 180 000 attributes (0.15 s), a long colour function (0.01 s).
+- Timings came from scratch scripts. The race and `OSError` findings came from a temporary test file, which was removed. No source or test file was changed.
+- `pip-audit` was not re-run.
+- DoD "no uncommitted changes" is not met: the change is uncommitted.
+
+---
+
+# P4 Tasks 8-10 third review: namespace URI cap, per-attempt logo keys, `OSError` cleanup (uncommitted on `ddcf9e8`, worktree `epic-01-p4-part3`) — 2026-12-28
+
+## Summary
+All four findings of the previous re-review are fixed and tested, and all gates pass. No critical or major issue remains. Three new minor issues and three carried-over ones do not block the merge.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **An overlapping confirm can report a failure although the logo was saved** - `src/services/branding.py:216-233`. The confirm that finishes first deletes the upload. A second confirm of the same upload that is still in its checks then finds nothing and returns `404 NOT_FOUND` (deleted before `describe`) or `422 UPLOAD_REJECTED` (deleted before `read`). Reproduced; the saved logo was live in every case. A double click is enough to cause it. No data is lost, and repeating the confirm returns `200`.
+  **Fix:** when the upload is missing, re-read the profile and return its view if `logo_key` starts with `upload_stem`. Also report a `None` from `read` as not found, not as a rejected file.
+- [ ] **One SVG can use about 190 MB while it is parsed** - `src/core/svg.py:20`, `src/services/branding.py:294`. With a 256 character URI and a different name on every attribute, a 2 MiB file added 190 MB of peak memory (156 MB with different element names, 50 MB for plain `<rect/>`). Time stays at 0.5 s. The default thread pool allows 40 such parses at once, which would be up to about 7.6 GB (calculated, not tested).
+  **Fix:** pass a small dedicated `CapacityLimiter` to `to_thread.run_sync`.
+- [ ] **Nested `<use>` references can expand exponentially in the viewer** - `src/core/svg.py:92-94`. A 1.6 kB file with 29 levels of doubled `<use href="#...">` passes unchanged and describes about 2^29 shapes. It costs the server nothing, but could stall a browser that shows the logo on the public page (browser behaviour not tested).
+  **Fix:** cap the number of `use` elements, or remove a `use` whose target contains another `use`.
+
+### Still open from the earlier reviews
+- [ ] Quoted `url('#g')` and `url(#g) red` are still dropped without telling the trainer, `src/core/svg.py:102`.
+- [ ] An unreadable cache entry still makes the public endpoint fail until it expires, `src/services/branding.py:256`. Now reproduced: `TypeError` for changed fields, `JSONDecodeError` for invalid JSON.
+- [ ] `src/core/ports.py:128` still says file bytes never pass through the API, and `specs/api-designer-spec.md:820-821` still omits `409 INVALID_STATE_TRANSITION` and `NOT_AVAILABLE`.
+
+### Closed without a code change
+- Deactivation does not clear the public branding cache: the plan accepts this bound explicitly (P4-D10, stale up to 5 min). The earlier finding is withdrawn.
+
+### Checked, not counted
+- A timed-out write that reaches the store after the cleanup delete still leaves an unreferenced object. The request cannot prevent this; it belongs to the object purge (OI-03.1).
+- A commit that succeeds but reports an error is safe: the cleanup sees the live key and keeps the object.
+
+### Positive Notes
+- The URI is rejected at its declaration, before the parser copies it, and drawing tool namespaces still pass.
+- A key per attempt removes the race by design: a failed attempt can only delete its own object.
+- The new tests interleave two real confirms, and cover both failure orders and the case where both succeed.
+- `OSError` is handled in the save and in the cleanup, and the original error survives.
+
+## Verification Evidence
+- `uv run pytest -q --cov=src`: 1054 passed, 1 warning (JWT test key length); total coverage 99%, `core/svg.py` 98%, `services/branding.py` 94%, `services/storage_calls.py` and `repositories/branding.py` 100%.
+- `ruff check .` passed; `ruff format --check .` 233 files formatted; `mypy .` no issues in 229 files; `git diff --check` clean before this section was added.
+- Sanitiser at about 2 MiB: 257 character URI rejected in under 0.01 s; 256 character URI 0.23 to 0.49 s; many prefixes on one element 0.11 s; a namespace declared on every element 0.08 s.
+- Timings came from a scratch script. The overlap and cache findings came from a temporary test file, which was removed. No source or test file was changed.
+- `pip-audit` was not re-run.
+- DoD "no uncommitted changes" is not met: the change is uncommitted.
+
+---
+
+# P4 Tasks 8-10 fourth review: overlapping confirms, SVG parse limit, nested `use`, unreadable cache (uncommitted on `ddcf9e8`, worktree `epic-01-p4-part3`) — 2026-12-28
+
+## Summary
+Three of the four fixes are complete: overlapping confirms, the parallel parse limit and the unreadable cache entry. The nested `use` fix works for `use`, but the same expansion is still possible through `mask` and `clip-path`. All gates pass. No critical or major issue; nothing here blocks the merge.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **Exponential expansion is still possible through `mask` and `clip-path`** - `src/core/svg.py:91-110`. Only `href` on `use` is checked. A 2.1 kB file with 29 levels of `<mask>`, each holding two `<rect mask="url(#next)"/>`, passes with all 59 references kept; the same works with `clipPath` (2.6 kB). One level of `use` is not bounded either: a 2 MB file with 66 878 `use` elements pointing at a group of 60 000 paths passes and describes about 4 x 10^9 shapes. The server is not affected (0.3 s or less). The risk is a stalled browser on the public page; no browser was available to test it.
+  **Fix:** check all references together, because a mask can hold a `use` whose target is itself masked (also passes unchanged). Build one graph from `href`, `mask`, `clip-path` and `url(#...)` values to their target ids, reject cycles, and reject the file if the total number of expanded elements exceeds a fixed limit. Compute that total once per id, so the check stays linear. Rules per attribute leave mixed chains open.
+- [x] **A database error in the new re-read replaces the original error** - `src/services/branding.py:138-143`. If `_published_view` raises `SQLAlchemyError` or `OSError`, the caller gets a 500 instead of the 404, 422 or 502 that was about to be reported. `_discard_unreferenced` already guards against this. Found by reading, not reproduced.
+  **Fix:** catch both in `_published_view`, log, and return `None`.
+
+### Still open from the earlier reviews
+- [ ] Quoted `url('#g')` and `url(#g) red` are dropped without telling the trainer, `src/core/svg.py:128`. The new rule also removes nested `use` elements silently, so a valid logo can lose shapes.
+- [ ] `src/core/ports.py` (`ObjectStorage` docstring) still says file bytes never pass through the API, and the branding status codes in `specs/api-designer-spec.md` still omit `409 INVALID_STATE_TRANSITION` and `NOT_AVAILABLE`.
+
+### Closed from the third review
+- Overlapping confirm reported as a failure: fixed, tested for an overtake at `describe`, `scan` and `read`. A missing object at `read` is now `404`, not `422`.
+- Memory of parallel SVG parsing: fixed. Eight parallel calls ran at most two at a time, also in a second event loop. The limit is per process.
+- Exponential nesting through `use`: fixed for `use` (direct, self, deep, duplicate id, `href` and `xlink:href` together).
+- Unreadable cache entry: fixed for invalid JSON, other fields and non-objects.
+
+### Positive Notes
+- The re-read happens only on the failure path, so a normal confirm costs no extra query.
+- The upload is deleted only after the commit, so the re-read sees the saved logo.
+- The parse limiter is separate from the default thread pool, so waiting SVGs do not block other thread work.
+
+## Verification Evidence
+- `uv run pytest -q --cov=src`: 1066 passed, 1 warning (JWT test key length); total coverage 99%, `core/svg.py`, `services/storage_calls.py` and `repositories/branding.py` 100%, `services/branding.py` 95%.
+- `ruff check .` passed; `ruff format --check .` 233 files formatted; `mypy .` no issues in 229 files; `git diff --check` clean before this section was added.
+- Sanitiser at about 1.5 to 2 MiB: at most 0.92 s and 145 MB process peak over six shapes; 280 000 nested groups were rejected cleanly.
+- Probes were scratch scripts outside the repository. No source or test file was changed. `pip-audit` was not re-run.
+- DoD "no uncommitted changes" is not met: the change is uncommitted.
+
+---
+
+# P4 Tasks 8-10 fifth review: SVG reference expansion and cycles, confirm re-read (uncommitted on `ddcf9e8`, worktree `epic-01-p4-part3`) — 2026-12-28
+
+## Summary
+The confirm re-read is fixed. Cycles and the reported `mask`, `clip-path`, mixed and `use` fan-out cases are now rejected, and all gates pass. The expansion limit can still be bypassed in two ways, and both stalled a real Chrome. They should be fixed before merge, because any trainer can publish such a logo to visitors of the public page.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- [x] **`mask="inherit"` and `clip-path="inherit"` bypass the expansion limit** - `src/core/svg.py:157-165,173-179`. Any value without `(` passes `_is_safe_attribute`, and `_references` counts only `href` and `url(#...)`. An element with `inherit` applies its parent's mask again, at no counted cost. A 2.7 kB file with 29 levels of `<g mask="url(#next)">` holding two `<rect mask="inherit"/>` passes with all 58 `inherit` values kept (3.4 kB for `clip-path`). In headless Chrome the `mask` form took 11 s at 10 levels, 30 s at 11 and over 70 s at 12 (2.2 kB). The 11 level file without `inherit` took 3.3 s, which is the start-up time.
+  **Fix:** for `mask` and `clip-path`, accept only a local `url(#id)` or `none`. An allowlist also covers spellings such as `INHERIT` and `inherit/**/`. Add both chains to `test__sanitise_svg__bounds_reference_expansion`, and make its `_drawn_elements` helper count `inherit`, or it will not see them.
+- [x] **The limit counts elements, not the size of what they draw** - `src/core/svg.py:149-154`. A path costs 1 whether it has 2 segments or 250 000. A 1.8 MB file with one 1 MB path and 49 000 `use` elements passes, which is about 49 GB of path data once expanded. A 1 MB `text` behaves the same in the sanitiser. In headless Chrome a 0.5 MB path took 14.5 s with 200 `use` elements, 54 s with 800 and over 70 s with 2 400.
+  **Fix:** add the length of `d`, `points` and text content to each element's cost, with a separate limit on expanded characters. By the timings above, 10 MB is roughly 1 s in Chrome. Add a test with one large path and many `use` elements.
+
+### Minor (Consider)
+- [ ] **Gradient stops count as drawn elements, so a gradient-heavy logo can be refused** - `src/core/svg.py:157-165`. 5 000 paths sharing one gradient of 20 stops (110 kB) is rejected as "expands too far", and the trainer sees only `422 UPLOAD_REJECTED`. Such a file is unusual for a logo.
+  **Fix:** count a `fill` or `stroke` reference as 1, but keep following it for cycles.
+
+### Still open from the earlier reviews
+- [ ] Quoted `url('#g')` and `url(#g) red`, and a `use` of a target that contains a `use`, are dropped without telling the trainer. Now that expansion is computed, `_drop_nested_uses` could be removed once the two Major items are fixed: cheap nested `use` would be kept and expensive ones rejected.
+- [ ] `src/core/ports.py:128` still says file bytes never pass through the API, and `specs/api-designer-spec.md:821` still omits `409 INVALID_STATE_TRANSITION` and `NOT_AVAILABLE`.
+
+### Closed from the fourth review
+- Database error in the re-read: fixed. `SQLAlchemyError` and `OSError` are logged and the original 404, 422 or 502 is kept; six test cases cover it.
+- Chains and cycles through `mask`, `clip-path` and mixed references, and `use` fan-out: fixed for `url(#...)` and `href`. The remaining gaps are the two Major items.
+
+### Positive Notes
+- The walk is iterative and linear: at most 0.65 s over 14 shapes up to 2 MB, including a chain of 30 000 masks and 45 000 duplicate ids with 45 000 references.
+- The cycle check is sound: an entered node without a cost is always on the current path, so shared references are not mistaken for cycles.
+- Duplicate ids cost as much as the largest match, so they cannot hide an expensive target.
+- The re-read logs only the trainer id and the error type.
+
+## Verification Evidence
+- `uv run pytest -q`: 1081 passed, 1 warning (JWT test key length). Coverage was not measured.
+- `ruff check .` passed; `ruff format --check .` 233 files formatted; `mypy src tests` no issues in 229 files; `git diff --check` clean before this section was added.
+- Browser timings: installed Windows Chrome, headless, `--disable-gpu`, throwaway profile, one run each, about 3.3 s of it start-up. Files were opened directly, not through `<img>`; the `clip-path` and `text` forms were not timed.
+- Probes were scratch files outside the repository. No source or test file was changed. `pip-audit` was not re-run.
+- DoD "no uncommitted changes" is not met: the change is uncommitted.
+
+---
+
+# P4 Tasks 8-10 sixth review: `mask`/`clip-path` allowlist, expanded character limit (uncommitted on `ddcf9e8`, worktree `epic-01-p4-part3`) — 2026-12-28
+
+## Summary
+Both Major items of the fifth review are fixed and tested, and all gates pass. Two other ways to stall a visitor's browser remain: dashed strokes and inherited gradients. Both pass the sanitiser and were reproduced in Chrome, including through `<img>`. Fix them before merge.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- [x] **A tiny dash pattern makes the browser generate huge geometry** - `src/core/svg.py:39,121-165`. The cost of `stroke-dasharray` depends on path length divided by dash length, which neither limit sees. A 21 kB file with 1 000 `<path d="M0 0H1000"/>` under `stroke-dasharray=".001"` passes and took 8.8 s in headless Chrome (9.2 s through `<img>`). The same file with `4 2` took 0.4 s. 100 paths took 1.4 s, so time grows with the number of paths, and the element limit allows about 100 000. A 16 kB file with one dashed path and 1 000 `use` elements took 8.6 s.
+  **Fix:** remove `stroke-dasharray` and `stroke-dashoffset` from `_ATTRIBUTES`. Trade-off: dashed lines become solid. To keep them, reject a file that has `stroke-dasharray` and draws more than about 100 elements. A minimum dash length is not enough, because the path can be made longer instead.
+- [x] **Inherited values are counted once but applied to every child** - `src/core/svg.py:168-183`. `fill="url(#g)"` on a group costs one gradient, although each child draws with it. With 5 000 stops and 5 000 shapes, the direct form is rejected, but the group form passes. With 20 000 stops and 20 000 shapes (1.3 MB) Chrome exited after 12 to 14 s without producing an image, and through `<img>` it was still running at 40 s. A 400 kB `stroke-dasharray` on a group of 20 000 paths (800 kB) was also still running at 40 s. Each part alone took about 0.5 s.
+  **Fix:** cap the size of one gradient (about 100 stops) and, if it is kept, of one `stroke-dasharray` value (about 100 characters). Following inheritance through parents is not enough, because a `use` target also inherits from the `use`. With the cap, 100 000 elements give at most 10 million stops; 25 million took 2.0 s.
+
+### Minor (Consider)
+- [x] **The tests cannot see either gap** - `tests/unit/test_svg.py:301-351`. `_drawn_characters` counts only `d`, `points` and text, and `_applied` resolves `inherit` only for `mask` and `clip-path`. Add cases for a dash pattern on many paths, a large gradient on a group, and a large gradient on a `use` whose target is a group.
+
+### Still open from the earlier reviews
+- [ ] Gradient stops still count for each direct reference, so a gradient-heavy logo can be refused. With the gradient cap above, a `fill` or `stroke` reference can cost 1, which closes this item too.
+- [ ] Quoted `url('#g')`, `url(#g) red` and nested `use` elements are still dropped without telling the trainer. The new allowlist does the same to a quoted `mask` or `clip-path`, so the shape is drawn unmasked.
+- [ ] `src/core/ports.py:128` still says file bytes never pass through the API, and `specs/api-designer-spec.md:821` still omits `409 INVALID_STATE_TRANSITION` and `NOT_AVAILABLE`.
+
+### Closed from the fifth review
+- `inherit` on `mask` and `clip-path`: fixed. Only `url(#id)` and `none` are accepted, and tests cover four spellings and forms.
+- Large path, points or text reused by many `use` elements: fixed, with five test cases and one that keeps a normal logo.
+
+### Positive Notes
+- The 10 million character limit is well chosen: files just under it took 0.7 s (path), 0.6 s (points) and 1.8 s (text) in Chrome.
+- Both counts share one iterative walk, so the sanitiser stayed at 0.2 s or less on every probe, up to 1.35 MB.
+- The allowlist for `mask` and `clip-path` covers unknown spellings without listing them.
+
+### Checked, not counted
+- 30 000 shapes sharing one mask (1.35 MB) took 3.9 s in Chrome. The cost is linear and bounded by the element limit.
+
+## Verification Evidence
+- `uv run pytest -q`: 1091 passed, 1 warning (JWT test key length). Coverage was not measured.
+- `ruff check .` passed; `ruff format --check .` 233 files formatted; `mypy src tests` no issues in 229 files; `git diff --check` clean before this section was added.
+- Browser timings: installed Windows Chrome, headless, `--disable-gpu`, throwaway profile, 40 s limit, about 0.5 s of it start-up. Mostly one run each. The proposed caps are derived from these timings and were not prototyped.
+- Probes were scratch files outside the repository. No source or test file was changed. `pip-audit` was not re-run.
+- DoD "no uncommitted changes" is not met: the change is uncommitted.
+
+---
+
+# P4 Tasks 8-10 seventh review: dash attributes removed, gradients capped at 100 stops (uncommitted on `ddcf9e8`, worktree `epic-01-p4-part3`) — 2026-12-28
+
+## Summary
+Both Major items of the sixth review are fixed as proposed and tested, and all gates pass. The two shared limits are still too high: accepted files can stall Chrome through `<img>` with wide strokes or many large gradient fills. The wide-stroke case hangs with one path and no references. Fix both before merge.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- [x] **A long path with a wide stroke hangs the browser** - `src/core/svg.py:24-26,169`. The 10 million character limit was measured on thin or filled paths. With `stroke-width="90"`, one 500 kB path did not finish in 40 s; at width 1, a 1 MB path took no measurable time. One path of 100 kB was also free, 200 kB took about 3 s. Reuse makes the upload small: a 38 kB file that draws 4 million characters took about 15 s, and a 92 kB file that draws 9 million timed out at widths 10 and 90.
+  **Fix:** add a limit on `d` and `points` of one element, and lower `_MAX_DRAWN_CHARACTERS` to about 1 million. The total alone is not enough: 1 million characters took no measurable time as 100 paths of 10 kB, about 4 s as 20 paths of 50 kB, and timed out as one path. A per-element limit of about 25 000 fits these numbers and the existing "detailed path" test (20 kB), but was not timed itself. Trade-off: logos with a very long traced path are refused. Correct the comment on lines 24-25 too.
+- [x] **100 000 drawn elements is too many when each paints a large area with a gradient** - `src/core/svg.py:22-23`. A 28 kB file with 90 000 large shapes filled from a group's gradient took 15 to 16 s. The stop cap is not the cause: with 2 stops it still took about 12 s. The same shapes in a plain colour took no measurable time.
+  **Fix:** lower `_MAX_DRAWN_ELEMENTS` to 10 000. The same file with 10 000 shapes took no measurable time, 20 000 about 2 s and 40 000 about 5 to 6 s. Do this together with the first Minor item, or more gradient logos will be refused.
+
+### Minor (Consider)
+- [x] **A direct gradient reference still costs all its stops, although the cap now bounds it** - `src/core/svg.py:181-189`. 10 000 `<rect fill="url(#a)"/>` with a 10-stop gradient are rejected, and so are 1 100 with 100 stops; the same fill set on the group is accepted. At a limit of 10 000 elements, about 100 shapes with a 100-stop gradient would be refused.
+  **Fix:** count a `fill` or `stroke` reference as 1, but keep following it for cycles.
+- [ ] **The tests cannot see either Major item** - `tests/unit/test_svg.py:26-30`. The ceilings of 1 million elements and 50 million characters are above the values that hang Chrome. Lower them with the limits, and add a single long path, a reused long path and many shapes under a group gradient.
+- [ ] **Dashed lines become solid without telling the trainer** - `src/core/svg.py:37`. This is the accepted trade-off of the sixth review, but the API does not say so. Document it next to the SVG rules in `specs/api-designer-spec.md:820`.
+
+### Design note
+This is the third review in a row that found a new way to make an accepted SVG slow. Static limits only cover the costs someone has thought of. Converting the logo to PNG at confirm time, in a separate process with a time and memory limit, would remove this class of problem for visitors. It adds a rendering dependency and loses vector scaling, so it needs a product decision. The limits above are enough for the cases measured here.
+
+### Still open from the earlier reviews
+- [ ] Quoted `url('#g')`, `url(#g) red` and nested `use` elements are still dropped without telling the trainer.
+- [ ] `src/core/ports.py:128` still says file bytes never pass through the API, and `specs/api-designer-spec.md:821` still omits `409 INVALID_STATE_TRANSITION` and `NOT_AVAILABLE`.
+
+### Closed from the sixth review
+- Tiny dash patterns and long inherited dash lists: fixed. Both attributes are removed, also when written in upper case or in `style`.
+- Large inherited gradients: fixed. More than 100 children in one gradient is rejected; stops hidden in a nested `<g>` are accepted, but SVG uses only direct `stop` children.
+- Test gaps for both: closed. The new helper follows paint inherited from parents and from `use`.
+
+### Positive Notes
+- Removing the dash attributes closes that class of problem completely, with less code than a limit.
+- The stop cap works: at 90 000 shapes, going from 2 to 100 stops adds about 4 s, not a multiple.
+- The cap has tests on both sides of the limit, and disallowed children are dropped before counting.
+
+### Checked, not counted
+- 1 million and 9 million characters of stroked text at `font-size="400"`, and 30 000 half-transparent groups: at most about 1 s.
+
+## Verification Evidence
+- `uv run pytest -q`: 1107 passed, 1 warning (JWT test key length). Coverage was not measured.
+- `ruff check .` passed; `ruff format --check .` 233 files formatted; `mypy src tests` no issues in 229 files; `git diff --check` clean before this section was added.
+- Browser timings: installed Windows Chrome, headless, `--disable-gpu`, throwaway profiles, through `<img>`, 40 s limit. Times above exclude about 3.3 s of start-up. The 10 000 to 90 000 shape and 1 to 9 million character cases ran at least twice with similar results; the single-path and per-path-size cases mostly ran once. With GPU rendering the numbers may differ.
+- The proposed limits come from these timings and were not prototyped.
+- Probes were scratch files outside the repository. No source or test file was changed. `pip-audit` was not re-run.
+- DoD "no uncommitted changes" is not met: the change is uncommitted.
+
+---
+
+# P4 Tasks 8-10 eighth review: 25 000 characters per path, 1 million characters, 10 000 elements, gradient reference costs 1 (uncommitted on `ddcf9e8`, worktree `epic-01-p4-part3`) — 2026-12-28
+
+## Summary
+Both Major items of the seventh review are fixed, and all gates pass. No accepted probe hung Chrome: the worst cost about 2 s at 200 px and about 11 s at 800 px. No Critical or Major issues, 4 Minor.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **A reused wide stroke still takes seconds** - `src/core/svg.py:25`. A 26 kB file with one 25 000 character path, drawn 39 times by `use` at `stroke-width="90"`, took about 2 s above start-up at 200 px, with and without GPU. At 800 px it took 2 to 5 s without GPU and 6 to 7 s with it. 20 uses took no measurable time.
+  **Fix:** lower `_MAX_DRAWN_CHARACTERS` to 500 000. Trade-off: the existing "detailed path" test draws 20 kB 21 times (about 424 000 characters), so it still fits, but with little room. Accepting the present cost is also reasonable, because it is bounded.
+- [ ] **The seventh review's estimate for 10 000 gradient shapes was too low for large images** - `src/core/svg.py:23`. 9 800 full-size shapes under a group gradient took 4 to 11 s above start-up at 800 px without GPU. 3 300 shapes sharing a mask took about 4.5 s, and 1 950 with a gradient and a mask took 6 to 7 s. All took no measurable time at 200 px, and at most 0.1 s with GPU at 800 px.
+  **Fix:** none needed if logos are shown small. State the intended display size next to the SVG rules in `specs/api-designer-spec.md:820`. If large display is expected, 2 500 shapes with gradient fill and stroke took no measurable time.
+- [ ] **A refused SVG leaves no reason anywhere** - `src/services/branding.py:330`. `_checked` turns every `UnsafeSvgError` into `None`, so neither the trainer nor the log shows which limit was hit. This matters more now: a traced logo with one path over 25 000 characters is harmless and is refused.
+  **Fix:** log the exception message with the trainer id. The messages are fixed strings, so no file content is logged. Consider returning the reason in the 422 response too.
+- [ ] **The general test ceilings are far above the real limits** - `tests/unit/test_svg.py:28,31`. They are 1 million elements and 50 million characters, and the seventh review showed files below them that hang Chrome. The new boundary tests pin the exact limits, so this is a clarity problem, not a coverage gap.
+  **Fix:** lower them to 10 000 and 1 million.
+
+### Still open from the earlier reviews
+- [ ] Removed dash attributes are not documented in `specs/api-designer-spec.md:820`.
+- [ ] Quoted `url('#g')`, `url(#g) red` and nested `use` elements are still dropped without telling the trainer.
+- [ ] `src/core/ports.py:126` still says file bytes never pass through the API, and `specs/api-designer-spec.md:821` still omits `409 INVALID_STATE_TRANSITION` and `NOT_AVAILABLE`.
+- The design note on converting logos to PNG still applies: static limits bound only the costs that were measured.
+
+### Closed from the seventh review
+- Long path with a wide stroke: fixed. One path of 25 000 characters took no measurable time with lines, curves or short steps.
+- 100 000 drawn elements: lowered to 10 000. See the second Minor item for what remains.
+- Gradient reference cost: fixed. 4 990 shapes with a direct gradient fill are accepted.
+
+### Positive Notes
+- An id shared by a gradient and another element is charged in full, so the cheaper gradient cost cannot be used to hide a large group. A test covers it.
+- Gradient references are still followed, so cycles are rejected, also through `fill` inside a stop.
+- The element, total character and per-path limits have tests on both sides of the boundary.
+- A chain of 2 400 gradients used by 2 400 shapes took about 1.3 s, so the lower gradient cost did not open a new problem.
+
+## Verification Evidence
+- `uv run pytest -q`: 1114 passed, 1 warning (JWT test key length). Coverage was not measured.
+- `ruff check .` passed; `ruff format --check .` 233 files formatted; `mypy src tests` no issues in 229 files; `git diff --check` clean before this section was added.
+- Sanitiser speed: 0.73 s for a 2 MB file of 280 000 elements (rejected), 0.05 s or less on the accepted probes.
+- Browser timings: installed Windows Chrome, headless, throwaway profiles, through `<img>`, 40 s limit. Times exclude about 3.3 s of start-up, which may hide short work. The slowest cases ran two or more times and varied between runs; several others ran once. The 500 000 character limit was not prototyped.
+- Probes were scratch files outside the repository. No source or test file was changed. `pip-audit` was not re-run.
+- DoD "no uncommitted changes" is not met: the change is uncommitted.
+
+---
+
+# P4 Tasks 8-10 ninth review: full re-check, no code changes since the eighth review except the test ceilings (uncommitted on `ddcf9e8`, worktree `epic-01-p4-part3`) — 2026-12-28
+
+## Summary
+All gates pass and no Critical or Major issue was found. The SVG limits, tenant isolation, locking and publish cleanup hold up on a full read. Two new Minor issues were found outside the SVG limits, and five are carried over. None blocks a commit.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **PNG and WebP logos have no limit on pixel dimensions** - `src/services/branding.py:324-326`, `src/core/images.py:4`. Only the byte size and the magic bytes are checked. A 1.56 MB PNG of 20 000 x 20 000 pixels is accepted, and decodes to about 1.6 GB of RGBA. Shown through `<img>` at 200 px, it added about 2.5 to 3.5 s in headless Chrome; 16 000 x 16 000 added about 1 s and 10 000 x 10 000 nothing measurable. Browser memory and mobile devices were not measured. WebP was not tested.
+  **Fix:** read width and height from the PNG `IHDR` and the WebP header, and reject above a fixed limit, for example 4 096 per side. Truncated headers must be rejected too; the present test fixtures are not real images and would need replacing. Avatars share `matches_magic` and have the same gap.
+- [ ] **Text after a removed element is lost** - `src/core/svg.py:101`. `<text>Acme <a href="...">Tennis</a> Club</text>` is published as `<text>Acme </text>`. Losing the link content is expected, but " Club" belongs to the allowed `<text>` and is stored as the `tail` of the removed child. The same applies at line 120. This is content loss, not a security issue.
+  **Fix:** append the tail of each removed child to the previous kept sibling's tail, or to the parent's text. Collect the parts and join them once, so that many removed siblings stay linear.
+
+### Still open from the earlier reviews
+- [ ] A refused SVG leaves no reason in the log or the response, `src/services/branding.py:330`.
+- [ ] Quoted `url('#g')`, `url(#g) red`, `style=` and nested `use` are dropped without telling the trainer (re-checked).
+- [ ] `src/core/ports.py:128` still says file bytes never pass through the API.
+- [ ] `specs/api-designer-spec.md:820-821` omits the SVG limits, the removed dash attributes, the intended display size, `409 INVALID_STATE_TRANSITION` and `NOT_AVAILABLE`.
+- [ ] A reused wide stroke can still take seconds at large sizes, `src/core/svg.py:25`. Bounded, and reasonable to accept.
+- `src/services/branding.py` has 352 lines against a guide of about 300, as `verify-report.md` notes.
+
+### Closed from the eighth review
+- General test ceilings: now 10 000 elements and 1 000 000 characters, equal to the limits in `src/core/svg.py`.
+
+### Positive Notes
+- Each publish attempt has its own key, so a failed attempt cannot delete another attempt's object.
+- Object keys are matched against the caller's own prefix, with service and route tests for two tenants.
+- Erasure clears all branding fields and the public cache key.
+- The public slug rule matches the admin provisioning rule (60 characters, same pattern).
+
+## Verification Evidence
+- `uv run pytest -q`: 1114 passed, 1 warning (JWT test key length). Coverage was not measured.
+- `ruff check .` passed; `ruff format --check .` 233 files formatted; `mypy src tests` no issues in 229 files; `git diff --check` clean before this section was added.
+- Browser timings: installed Windows Chrome, headless, `--disable-gpu`, throwaway profiles, two runs per size, compared with a 1 000 x 1 000 PNG (3.4 to 3.6 s including start-up). SVG browser timings were not repeated.
+- Probes were scratch files outside the repository. No source or test file was changed.
+- DoD "no uncommitted changes" is not met: the change is uncommitted.
+
+---
+
+# P4 Tasks 8-10 tenth review: 4 096 px logo sides, text after removed SVG elements (uncommitted on `ddcf9e8`, worktree `epic-01-p4-part3`) — 2026-12-28
+
+## Summary
+Both Minor findings of the ninth review are fixed correctly and no `xfail` marker remains in `tests/`. All gates pass. No Critical or Major issue was found. One new Minor issue concerns animated logos; the others are small or carried over. None blocks a commit.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **The side limit does not bound animated logos** - `src/services/branding.py:336-340`. Only the canvas size is checked, not the number of frames. A generated animated PNG of 4 096 x 4 096 with 992 frames is 2 096 157 bytes and passes `_is_acceptable_raster`. Each frame is 16.8 million pixels for the viewer to process. The effect in a browser was not measured. By reading, animated WebP passes in the same way.
+  **Fix:** if logos are meant to be static, reject a PNG with an `acTL` chunk before `IDAT` and a WebP whose `VP8X` flags have the animation bit (`data[20] & 0x02`).
+- [ ] **Avatars have no pixel limit** - `src/services/avatars.py:100-102`. This is the gap now closed for logos, with a 5 MiB cap, and it predates this change. `StoredObject.head` is only promised to be long enough for the magic number, and JPEG needs a scan for its size marker, so `pixel_size` cannot be reused as it is. Better as a separate task.
+- [ ] **`MAX_LOGO_SIDE` is public but used only in its own module** - `src/services/branding.py:29`. Rename to `_MAX_LOGO_SIDE`; `MAX_LOGO_BYTES` is imported by the schemas and stays public.
+- [ ] **`test__branding__confirm_logo_limits_each_side` handles both outcomes in one `try`/`except`** - `tests/integration/test_branding_service.py:199`. It does fail when the limit is wrong, but separate accepted and rejected tests would read more clearly. `_png` and `_webp_header` (lines 51 and 65) also sit between tests; they must stay above the parametrisation, so move them above the first test.
+
+### Still open from the earlier reviews
+- [ ] A refused logo leaves no reason in the log or the response, `src/services/branding.py:326-340`. This now covers the pixel limit too: a trainer with a 5 000 px logo sees only "The uploaded file was rejected."
+- [ ] `specs/api-designer-spec.md:820-821` omits the 4 096 px limit, as well as the SVG limits, the removed dash attributes, the intended display size, `409 INVALID_STATE_TRANSITION` and `NOT_AVAILABLE`.
+- [ ] `src/core/ports.py:128` still says file bytes never pass through the API.
+- [ ] Quoted `url('#g')`, `url(#g) red`, `style=` and nested `use` are dropped without telling the trainer (not re-checked).
+- [ ] A reused wide stroke can still take seconds at large sizes, `src/core/svg.py:25`. Bounded, and reasonable to accept.
+- `src/services/branding.py` has 361 lines against a guide of about 300.
+
+### Closed from the ninth review
+- PNG and WebP logo dimensions: limited to 4 096 per side; unreadable, truncated and zero sizes are refused.
+- Text after a removed element: kept in order, for both disallowed elements and dropped nested `use`.
+
+### Positive Notes
+- `_keep_children` serves both removal passes and joins text once, so it stays linear: 160 000 removed siblings took 0.10 s.
+- The kept text still counts towards the 1 million character limit and is escaped on output.
+- The size reader is a small pure function that needs no image library, and refuses what it cannot read.
+
+## Verification Evidence
+- `uv run pytest -q`: 1136 passed, 1 warning (JWT test key length). Coverage was not measured.
+- `ruff check .` passed; `ruff format --check .` 234 files formatted; `mypy src tests` no issues in 230 files; `git diff --check` clean before this section was added.
+- Header reader against real files: 68 WebP files (18 `VP8 `, 25 `VP8L`, 25 `VP8X`) matched the size reported by headless Chrome, and 595 PNG files matched `file`.
+- Bypass attempts: six WebP files with a 1 x 1 `VP8X` canvas around a larger frame, and a PNG with two `IHDR` chunks, pass the size check but Chrome does not decode them. Other browsers were not tested.
+- Five mutations of the new code in a scratch copy were each caught by the unit tests.
+- Probes were scratch files outside the repository. No source or test file was changed.
+- DoD "no uncommitted changes" is not met: the change is uncommitted.
+
+---
+
+# P4 Tasks 8-10 eleventh review: animated PNG and WebP logos refused (uncommitted on `ddcf9e8`, worktree `epic-01-p4-part3`) — 2026-12-28
+
+## Summary
+The Minor finding of the tenth review is fixed correctly and no `xfail` marker remains in `tests/`. All gates pass. No Critical or Major issue was found. One new Minor issue is a test gap; the others are carried over. None blocks a commit.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **Two branches of `is_animated` are not covered by tests** - `src/core/images.py:28-50`. Two mutations of a scratch copy passed all 61 image and branding tests:
+  - Without the `VP8X` check, byte 20 of an ordinary WebP is read as flags. In a lossless file that byte is always `0x2F`, which has the animation bit set, so every simple lossless WebP logo would be refused. No test runs a simple `VP8 ` or `VP8L` file through `is_animated` or `confirm_logo`.
+  - Without the stop at `IDAT`, a still PNG with `acTL` after the image data would be refused.
+
+  The present code handles both correctly. **Fix:** add unit tests for `is_animated` in `tests/unit/test_images.py`: simple lossless and lossy WebP, `acTL` after `IDAT`, and truncated data. The function has no unit tests now, only service tests.
+
+### Still open from the earlier reviews
+- [ ] A refused logo leaves no reason in the log or the response, `src/services/branding.py:326-340`. Animation is now one more such case.
+- [ ] `specs/api-designer-spec.md:820-821` omits the refusal of animated logos, as well as the 4 096 px limit, the SVG limits, the removed dash attributes, the intended display size, `409 INVALID_STATE_TRANSITION` and `NOT_AVAILABLE`.
+- [ ] `src/core/ports.py:128` still says file bytes never pass through the API.
+- [ ] `MAX_LOGO_SIDE` is public but used only in its own module, `src/services/branding.py:29`.
+- [ ] `test__branding__confirm_logo_limits_each_side` handles both outcomes in one `try`/`except`, and the image builders sit between tests, `tests/integration/test_branding_service.py`.
+- [ ] Avatars have no pixel limit, and animated avatars are accepted, `src/services/avatars.py:100-102`. This predates the change; better as a separate task.
+- [ ] Quoted `url('#g')`, `url(#g) red`, `style=` and nested `use` are dropped without telling the trainer (not re-checked).
+- [ ] A reused wide stroke can still take seconds at large sizes, `src/core/svg.py:25` (not re-checked). Bounded, and reasonable to accept.
+- `src/services/branding.py` has 361 lines against a guide of about 300.
+
+### Closed from the tenth review
+- Animated logos: a PNG with `acTL` before `IDAT` and a WebP with the animation flag are refused, and the upload is deleted.
+
+### Positive Notes
+- PNG chunks are walked by length, so the text `acTL` inside a comment is not mistaken for animation, and a long chunk before `acTL` does not hide it. Tests cover both.
+- The docstring states that a PNG declaring a single frame is refused too.
+
+### Checked, not counted
+- The chunk walk runs on the event loop. The worst case, a 2 MB PNG made only of empty chunks, took 22 to 27 ms.
+
+## Verification Evidence
+- `uv run pytest -q`: 1142 passed, 1 warning (JWT test key length). Coverage was not measured.
+- `ruff check .` passed; `ruff format --check .` 234 files formatted; `mypy src tests` no issues in 230 files; `git diff --check` clean before this section was added.
+- Bypass attempts, using the `ImageDecoder` API of installed Windows Chrome (headless, throwaway profile). Ordinary animated PNG and WebP files report 2 frames. `acTL` after `IDAT`, no `acTL`, and `VP8 ` ahead of `VP8X` report 1 frame. `acTL` between two `IDAT` chunks, a cleared animation flag, no `VP8X`, and an unknown chunk ahead of `VP8X` are not decoded. Other browsers were not tested.
+- Six mutations of `is_animated` in a scratch copy: four caught, two not (see the Minor item).
+- Data cut at every length from 0 to 39 bytes raised no exception.
+- Probes were scratch files outside the repository. No source or test file was changed.
+- DoD "no uncommitted changes" is not met: the change is uncommitted.

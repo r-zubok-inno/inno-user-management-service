@@ -26,7 +26,7 @@ _JPEG = b"\xff\xd8\xff" + b"0" * 100
 _WEBP = b"RIFF\x00\x00\x00\x00WEBP" + b"0" * 100
 _MAX_BYTES = 5 * 1024 * 1024
 _GUARD_SECONDS = 5
-_TIMEOUT_CONSTANT = "src.services.avatars._STORAGE_TIMEOUT_SECONDS"
+_TIMEOUT_CONSTANT = "src.services.storage_calls._STORAGE_TIMEOUT_SECONDS"
 
 
 @mark.parametrize(

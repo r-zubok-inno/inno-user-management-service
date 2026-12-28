@@ -29,6 +29,7 @@ _PUBLIC_ROUTES = {
     ("POST", "/api/v1/auth/email-change/confirm"): "the emailed token is the credential",
     ("GET", "/api/v1/public/share-links/{code}"): "preview before sign-up",
     ("GET", "/api/v1/public/coaches/{coach_id}"): "public coach profile (FR-043)",
+    ("GET", "/api/v1/public/trainers/{slug}/branding"): "sign-up page branding (FR-053)",
 }
 # (method, path) -> why a pending forced password change does not block it
 _UNGATED_ROUTES = {
