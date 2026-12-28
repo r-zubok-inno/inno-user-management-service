@@ -766,3 +766,81 @@ Rollback: 0007 downgrades cleanly but loses `objects_purged_at` and `last_purge_
   are purged (G-1). Without an `ObjectStorage` adapter this is every row.
 - **API spec deltas (`/api-designer`):** listed in plan Task 11.
 - OI-03.1 is closed when Task 1 ships; a real `ObjectStorage` adapter is still missing.
+
+### [TASK-001] Admin coach availability and generated OpenAPI error codes (2026-12-28)
+
+**Status:** implemented. **Sources:** decisions `D3..D5`, Tasks 2 and 4 of
+`tasks/TASK-001/writing-plans-plan-epic01-remaining.md` (not repeated here). Both tasks are accepted with the changes below.
+Where the two differ, this section wins; "Plan deltas" lists the edits.
+
+**Module placement (additions)**
+
+| Concern | Location |
+|:---|:---|
+| Admin read of a coach's week | route in `src/api/v1/admin/routes.py`; `AvailabilityService.get_coach_week` |
+| Guard error codes in the schema | `src/api/openapi.py`, installed by `create_app` |
+
+#### A-1. `GET /admin/users/{user_id}/availability`
+
+- **Separate admin route, no role bypass.** `/trainer/coaches/{coach_id}/availability` stays trainer-only (TASK-002 R-01).
+- **Guard:** `require_admin`, as on every `/admin` route. An impersonated token gets `403 IMPERSONATION_FORBIDDEN`.
+- **Identifier:** `users.id`, as in the rest of `/admin/users`. The trainer route takes `coach_profiles.id`. Windows are
+  stored by the coach's user id, so no extra lookup is needed.
+- **Status codes (closes D4):** a wrong role is `403` (FR-013); a user who is not an active coach is `404`. FR-041 says
+  "anyone else gets 404", which contradicts FR-013; FR-013 is followed because the whole permission matrix uses it.
+- **"Active coach" means `coach_profiles.is_active`, not `users.status`.** A suspended coach's week stays readable, as it is
+  for the trainer. A former or erased coach is `404`.
+- **`get_coach_week` is not tenant-scoped.** Only an admin route may call it. The route guard test enforces `require_admin`
+  on `/admin` paths, but nothing stops another router from calling the method, so its docstring must say so.
+- No audit row, as for other direct admin reads. No migration or index: one lookup by user and one by subject.
+
+#### A-2. Error codes derived from guards
+
+- **Decision:** a guard's codes are declared once, in `_GUARD_CODES`, and found through the route's dependency tree. Codes
+  raised by services stay in the route's `error_responses(...)`: the tree cannot show them.
+- **The `description` of an error response is data:** a comma-separated list of `ErrorCode` names. Free text raises
+  `ValueError` when the schema is built. This is intended; the schema unit test fails in CI.
+- **A failed build must not be cached.** FastAPI stores the raw schema before the post-processor runs. The planned wrapper
+  checks `app.openapi_schema is None`, so after one failure it serves the incomplete schema with `200`. It also misses
+  routes added after the first build. The wrapper must call FastAPI's builder every time and remember which dict it completed.
+- **Every guard must be mapped.** `require_parent` (`CHILD_FORBIDDEN`) is missing from the plan's table. It is hidden today
+  because its three routes list the code by hand. A test must fail for any callable of `src/api/deps.py` used by a route
+  that is neither mapped nor listed as neutral (session, state, request context, queue, service providers).
+- **Service codes are checked by the e2e suite, not by a manual grep.** The shared e2e client compares each error response
+  with the schema of the matched operation. In the review, all 282 distinct errors recorded this way were documented.
+- **`INTERNAL_ERROR` (500) is not listed per route.** It can occur anywhere and carries no contract. It is the only code
+  absent from the generated schema, an exception to the "every code appears in OpenAPI" rule of the API spec.
+- **Runtime effect:** none in production, where docs are disabled. Elsewhere the schema is built once per process.
+- **Framework coupling:** `iter_route_contexts` and `Dependant` move from test code into `src/`. A FastAPI upgrade must
+  pass the schema tests.
+
+**Rejected alternatives**
+
+| Alternative | Reason |
+|:---|:---|
+| List every code by hand on each route | 57 of 60 operations gain at least one code from the generator, so the lists have already drifted |
+| Default `responses=` on the routers | routes under one router have different guards, so codes would be over-reported |
+| Let super_admin call the trainer route | needs a bypass in `require_role` and a tenant that an admin token does not have |
+
+**Security checklist (delta)**
+
+- [x] AuthN and AuthZ: `require_admin`; impersonation refused (A-1)
+- [x] Input validation: UUID path parameter only (A-1)
+- [x] Rate limit: per principal, in `get_principal` (A-1)
+- [x] The schema exposes code names only, and is not served in production (A-2)
+
+**Plan deltas (for `writing-plans-plan-epic01-remaining.md`)**
+
+1. Task 2 test: read `former.id`, `player.id`, `trainer.id`, `coach.id` and `admin.email` into variables before the first
+   request. As written it fails with `MissingGreenlet`: a `404` rolls the shared session back and expires the objects.
+2. Task 2: add a test that a suspended coach's week is `200`.
+3. Task 4: add `require_parent: (ErrorCode.CHILD_FORBIDDEN,)`; replace `install_openapi` as described in A-2; drop `_REF_PREFIX`.
+4. Task 4: add tests for guard coverage, for a failed build that fails again on the next call, and for a late route.
+5. Task 4, step 5: replace the grep with the check in the e2e client.
+6. Task 4: `GET` availability routes in `me/availability.py` share `_ERRORS` with `PUT` and wrongly list
+   `OVERLAPPING_WINDOWS`. Split the constant.
+7. Task 6: the admin route also documents `422`, `429` and `503`; record the `INTERNAL_ERROR` exception. D5: 60 operations, not 71 routes.
+
+**Open item**
+
+- **CONFIRM (product):** `403` instead of `404` for a wrong role on coach availability (FR-041 versus FR-013).

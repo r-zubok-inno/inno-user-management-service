@@ -6,8 +6,8 @@ Identity, authentication, RBAC and trainer-tenancy service (Epic-01). It issues 
 
 | File | Purpose | Depends On | Last Updated |
 |------|---------|------------|--------------|
-| architect-architecture.md | System design, components, data flow | - | 2026-12-28 (TASK-001, Epic-01 audit gap fixes G-1..G-6, load results; NFR-001/004 not met) |
-| api-designer-spec.md | Endpoints, schemas, authentication | architect-architecture | 2026-12-28 (TASK-001, P4 contract, logo limits, SVG rules; gap fixes, register locking) |
+| architect-architecture.md | System design, components, data flow | - | 2026-12-28 (TASK-001, Epic-01 audit gap fixes G-1..G-6, load results; NFR-001/004 not met; admin coach availability and OpenAPI error codes A-1, A-2, implemented) |
+| api-designer-spec.md | Endpoints, schemas, authentication | architect-architecture | 2026-12-28 (TASK-001, P4 contract, logo limits, SVG rules; gap fixes, register locking; admin coach availability, generated error codes and examples) |
 | docs-generator-implementation.md | Build process, deployment, tooling | - | - |
 
 ## Key Decisions
@@ -27,6 +27,7 @@ Identity, authentication, RBAC and trainer-tenancy service (Epic-01). It issues 
 - P4 rules (TASK-001, `P4-D1..D10` in `tasks/TASK-001/writing-plans-plan-p4.md`): child purchases need parent approval, expiring after 48 h; an unknown charge outcome blocks expiry until settled; only validated logo bytes are published; camp conversion is a port and stub only
 - Avatar objects of erased users are purged by the prefix `avatars/{user_id}/`, not by the stored key (OI-03.1)
 - Epic-01 gap fixes (TASK-001, G-1..G-6 in `architect-architecture.md`; implemented): object purge tracked by `user_erasures.objects_purged_at`; bounded audit of expired impersonation tokens; token purge with `SKIP LOCKED`; verified parent required for every approve; a signup locks the static share link last
+- Remaining gaps (TASK-001, A-1/A-2 in `architect-architecture.md`; implemented): super_admin reads a coach's week through its own `/admin` route; guard error codes in OpenAPI are derived from the dependency tree, service codes stay on the route
 
 ## Tech Stack
 
