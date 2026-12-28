@@ -20,20 +20,21 @@ router = APIRouter(tags=["availability"])
 _OwnerDep = Annotated[Principal, Depends(require_role(Role.PLAYER, Role.COACH))]
 _ParentDep = Annotated[Principal, Depends(require_role(Role.PLAYER))]
 _ServiceDep = Annotated[AvailabilityService, Depends(get_availability_service)]
-_ERRORS = error_responses(
+_READ_CODES = (
     ErrorCode.UNAUTHENTICATED,
     ErrorCode.FORBIDDEN,
     ErrorCode.NOT_FOUND,
-    ErrorCode.OVERLAPPING_WINDOWS,
     ErrorCode.VALIDATION_ERROR,
 )
+_READ_ERRORS = error_responses(*_READ_CODES)
+_WRITE_ERRORS = error_responses(*_READ_CODES, ErrorCode.OVERLAPPING_WINDOWS)
 
 
 @router.get(
     "/me/availability",
     response_model=AvailabilityResponse,
     operation_id="availability_get_own",
-    responses=_ERRORS,
+    responses=_READ_ERRORS,
 )
 async def get_own(principal: _OwnerDep, service: _ServiceDep) -> AvailabilityResponse:
     return to_availability_response(await service.get_own(principal.user_id, principal.role))
@@ -43,7 +44,7 @@ async def get_own(principal: _OwnerDep, service: _ServiceDep) -> AvailabilityRes
     "/me/availability",
     response_model=AvailabilityResponse,
     operation_id="availability_replace_own",
-    responses=_ERRORS,
+    responses=_WRITE_ERRORS,
 )
 async def replace_own(
     body: ReplaceAvailabilityRequest, principal: _OwnerDep, service: _ServiceDep
@@ -56,7 +57,7 @@ async def replace_own(
     "/me/players/{player_id}/availability",
     response_model=AvailabilityResponse,
     operation_id="availability_get_dependent",
-    responses=_ERRORS,
+    responses=_READ_ERRORS,
 )
 async def get_dependent(
     player_id: UUID, principal: _ParentDep, service: _ServiceDep
@@ -68,7 +69,7 @@ async def get_dependent(
     "/me/players/{player_id}/availability",
     response_model=AvailabilityResponse,
     operation_id="availability_replace_dependent",
-    responses=_ERRORS,
+    responses=_WRITE_ERRORS,
 )
 async def replace_dependent(
     player_id: UUID, body: ReplaceAvailabilityRequest, principal: _ParentDep, service: _ServiceDep
