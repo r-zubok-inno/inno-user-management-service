@@ -6,6 +6,7 @@ documents them without repeating them in `responses=`.
 
 from collections.abc import Iterator
 from http import HTTPStatus
+from re import sub
 from typing import Any
 
 from fastapi import FastAPI
@@ -23,6 +24,7 @@ from src.api.deps import (
     require_parent,
     require_tenant_scope,
 )
+from src.api.openapi_examples import EXAMPLES
 from src.core.errors import ErrorCode, status_for
 
 _ERROR_REF = "#/components/schemas/ErrorResponse"
@@ -57,6 +59,7 @@ def install_openapi(app: FastAPI) -> None:
         if schema is not completed:
             try:
                 _complete_errors(app, schema)
+                _add_examples(schema)
             except Exception:
                 app.openapi_schema = None  # never serve a half-rewritten schema later
                 raise
@@ -136,3 +139,12 @@ def _dependency_calls(dependant: Dependant | None) -> Iterator[object]:
     for child in dependant.dependencies if dependant else []:
         yield child.call
         yield from _dependency_calls(child)
+
+
+def _add_examples(schema: dict[str, Any]) -> None:
+    components = schema["components"]["schemas"]
+    for model, example in EXAMPLES.items():
+        # FastAPI's component name of a generic: `CursorPage[X]` -> `CursorPage_X_`.
+        name = sub(r"[^a-zA-Z0-9.\-_]", "_", model.__name__)
+        if name in components:
+            components[name]["examples"] = [example]

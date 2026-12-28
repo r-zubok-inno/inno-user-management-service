@@ -3,9 +3,11 @@
 from typing import Any
 
 from fastapi import FastAPI
+from pydantic import BaseModel
 from pytest import MonkeyPatch, fixture, mark, raises
 
 from src.api.openapi import GUARD_CODES
+from src.api.openapi_examples import EXAMPLES
 from src.api.v1.common.schemas import ErrorResponse
 from src.core.config import Settings
 from src.main import create_app
@@ -75,6 +77,28 @@ def test__openapi__framework_validation_shape_is_gone(schema: dict[str, Any]) ->
     assert "ValidationError" not in schema["components"]["schemas"]
 
 
+def test__openapi__every_json_body_has_an_example(schema: dict[str, Any]) -> None:
+    components = schema["components"]["schemas"]
+    missing = set()
+    for operations in schema["paths"].values():
+        for operation in operations.values():
+            bodies = [operation.get("requestBody", {})] + [
+                response for status, response in operation["responses"].items() if int(status) < 400
+            ]
+            for body in bodies:
+                media = body.get("content", {}).get("application/json", {})
+                for name in _referenced(media.get("schema", {})):
+                    if "examples" not in components[name]:
+                        missing.add(name)
+
+    assert missing == set()
+
+
+@mark.parametrize("model", list(EXAMPLES), ids=lambda model: model.__name__)
+def test__openapi__example_matches_its_model(model: type[BaseModel]) -> None:
+    model.model_validate(EXAMPLES[model])
+
+
 def test__openapi__every_guard_dependency_is_mapped_or_neutral(app: FastAPI) -> None:
     deps = {
         call: str(getattr(call, "__qualname__", call))
@@ -120,6 +144,13 @@ async def _no_content() -> None:
 
 async def _read_item(item_id: str) -> None:
     return None
+
+
+def _referenced(node: dict[str, Any]) -> list[str]:
+    """Component names of a body schema, including the members of a union or nullable body."""
+    if "$ref" in node:
+        return [node["$ref"].rsplit("/", 1)[-1]]
+    return [name for member in node.get("anyOf", []) for name in _referenced(member)]
 
 
 def _error_responses(schema: dict[str, Any]) -> list[tuple[str, str, str, dict[str, Any]]]:
