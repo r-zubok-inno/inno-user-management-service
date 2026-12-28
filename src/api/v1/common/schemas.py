@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Annotated
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -14,6 +15,7 @@ from src.core.errors import ErrorCode
 from src.models.enums import Role, UserStatus
 
 __all__ = [
+    "ConfirmUploadRequest",
     "CursorPage",
     "ErrorDetail",
     "ErrorResponse",
@@ -23,6 +25,7 @@ __all__ = [
     "Role",
     "StrictRequest",
     "Timezone",
+    "UploadUrlResponse",
     "UserStatus",
     "known_timezone",
 ]
@@ -42,6 +45,17 @@ class StrictRequest(BaseModel):
     @classmethod
     def _reject_nul_characters(cls, field_value: object) -> object:
         return _reject_nul(field_value) if isinstance(field_value, str) else field_value
+
+
+class UploadUrlResponse(BaseModel):
+    upload_url: str
+    object_key: str
+    required_headers: dict[str, str]
+    expires_at: datetime
+
+
+class ConfirmUploadRequest(StrictRequest):
+    object_key: str = Field(min_length=1, max_length=255)
 
 
 class CursorPage[T](BaseModel):

@@ -16,6 +16,15 @@ class ShareLinkPreview(BaseModel):
     is_valid: bool = True  # always true on 200; an unusable code is a 404
 
 
+class PublicBranding(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    business_name: str
+    logo_url: str | None
+    primary_colour: str | None
+    secondary_colour: str | None
+
+
 class PublicCoach(BaseModel):
     id: UUID
     display_name: str

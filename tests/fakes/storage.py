@@ -32,6 +32,13 @@ class InMemoryObjectStorage:
     async def scan(self, key: str) -> bool:
         return key not in self.infected
 
+    async def read(self, key: str, *, max_bytes: int) -> bytes | None:
+        data = self.objects.get(key)
+        return None if data is None else data[:max_bytes]
+
+    async def write(self, key: str, data: bytes, *, content_type: str) -> None:
+        self.objects[key] = data
+
     async def delete(self, key: str) -> None:
         self.objects.pop(key, None)
         self.deleted.append(key)

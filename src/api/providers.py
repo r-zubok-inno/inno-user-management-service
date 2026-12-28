@@ -8,6 +8,7 @@ from src.services.admin import AdminService
 from src.services.approvals import ApprovalService
 from src.services.availability import AvailabilityService
 from src.services.avatars import AvatarService
+from src.services.branding import BrandingService
 from src.services.child_login import ChildLoginService
 from src.services.coaches import CoachService
 from src.services.contexts import ContextService
@@ -39,6 +40,10 @@ async def get_availability_service(builder: BuilderDep) -> AvailabilityService:
 
 async def get_avatar_service(builder: BuilderDep) -> AvatarService:
     return builder.avatars()
+
+
+async def get_branding_service(builder: BuilderDep) -> BrandingService:
+    return builder.branding()
 
 
 async def get_coach_service(builder: BuilderDep) -> CoachService:

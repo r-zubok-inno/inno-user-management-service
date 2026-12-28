@@ -82,6 +82,10 @@ _EMAIL: dict[str, object] = {
 
 # Columns: method, path, trainer, coach, player, child, super_admin, body
 _MATRIX = [
+    Row(HTTPMethod.GET, "/trainer/branding", _OK, _NO, _NO, _NO, _NO),
+    Row(HTTPMethod.PATCH, "/trainer/branding", _OK, _NO, _NO, _NO, _NO, {}),
+    Row(HTTPMethod.POST, "/trainer/branding/logo/upload-url", _BAD, _NO, _NO, _NO, _NO, {}),
+    Row(HTTPMethod.POST, "/trainer/branding/logo/confirm", _BAD, _NO, _NO, _NO, _NO, {}),
     Row(HTTPMethod.POST, "/trainer/share-links", _BAD, _NO, _NO, _NO, _NO, {}),
     Row(HTTPMethod.GET, "/trainer/share-links", _OK, _NO, _NO, _NO, _NO),
     Row(HTTPMethod.DELETE, f"/trainer/share-links/{_MISSING}", _GONE, _NO, _NO, _NO, _NO),
@@ -138,6 +142,7 @@ _OUTSIDE_MATRIX = {
     "POST /auth/email-change/confirm",
     "GET /public/share-links/{code}",
     "GET /public/coaches/{coach_id}",
+    "GET /public/trainers/{slug}/branding",
     # open to every signed-in caller
     "POST /auth/logout",
     "POST /auth/verify-email/resend",

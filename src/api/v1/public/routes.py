@@ -3,13 +3,18 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Path, Response
 
 from src.api.deps import RequestContextDep, ip_rate_limit
-from src.api.providers import get_coach_service, get_share_link_service
+from src.api.providers import (
+    get_branding_service,
+    get_coach_service,
+    get_share_link_service,
+)
 from src.api.v1.common.responses import error_responses
-from src.api.v1.public.schemas import PublicCoach, ShareLinkPreview
+from src.api.v1.public.schemas import PublicBranding, PublicCoach, ShareLinkPreview
 from src.core.errors import ErrorCode
+from src.services.branding import BrandingService
 from src.services.coaches import CoachService
 from src.services.share_links import ShareLinkService
 
@@ -52,3 +57,20 @@ async def public_coach(
             "trainer_business_name": row.trainer_business_name,
         }
     )
+
+
+@router.get(
+    "/trainers/{slug}/branding",
+    response_model=PublicBranding,
+    summary="Branding of a trainer",
+    operation_id="public_trainer_branding",
+    responses=error_responses(ErrorCode.NOT_FOUND, ErrorCode.RATE_LIMITED),
+)
+async def public_branding(
+    slug: Annotated[str, Path(max_length=60, pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$")],
+    response: Response,
+    service: Annotated[BrandingService, Depends(get_branding_service)],
+) -> PublicBranding:
+    view = await service.public_branding(slug)
+    response.headers["Cache-Control"] = "public, max-age=300"
+    return PublicBranding.model_validate(view)

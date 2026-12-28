@@ -13,6 +13,7 @@ from src.repositories.admin import AdminRepository
 from src.repositories.approvals import ApprovalRepository
 from src.repositories.audit import AuditRepository
 from src.repositories.availability import AvailabilityRepository
+from src.repositories.branding import BrandingRepository
 from src.repositories.coaches import CoachRepository
 from src.repositories.erasure import ErasureRepository
 from src.repositories.idempotency import IdempotencyRepository
@@ -29,6 +30,7 @@ from src.services.audit import AuditService
 from src.services.auth import AuthService
 from src.services.availability import AvailabilityService
 from src.services.avatars import AvatarService
+from src.services.branding import BrandingService
 from src.services.child_login import ChildLoginService
 from src.services.coaches import CoachService
 from src.services.commitments import CommitmentGuard
@@ -114,6 +116,16 @@ class ServiceBuilder:
             uow=self._uow(),
             users=UserRepository(self._session),
             storage=self._deps.storage,
+        )
+
+    def branding(self) -> BrandingService:
+        return BrandingService(
+            uow=self._uow(),
+            branding=BrandingRepository(self._session),
+            users=UserRepository(self._session),
+            storage=self._deps.storage,
+            redis=self._deps.redis,
+            audit=self._audit(),
         )
 
     def email_change(self) -> EmailChangeService:
@@ -265,6 +277,7 @@ class ServiceBuilder:
             principal_cache=self._cache(),
             clock=deps.clock,
             settings=deps.settings,
+            forget_public_branding=self.branding().forget_public,
         )
 
     def _session_service(self) -> SessionService:

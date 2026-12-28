@@ -52,6 +52,12 @@ class UnconfiguredObjectStorage:
     async def scan(self, key: str) -> bool:
         raise _not_available()
 
+    async def read(self, key: str, *, max_bytes: int) -> bytes | None:
+        raise _not_available()
+
+    async def write(self, key: str, data: bytes, *, content_type: str) -> None:
+        raise _not_available()
+
     async def delete(self, key: str) -> None:
         raise _not_available()
 
