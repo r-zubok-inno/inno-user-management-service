@@ -546,3 +546,45 @@ Adapters present in `src/integrations/` are `arq_queue.py`, `console_email.py` a
   clears `avatar_key`, a failed delete after replacement leaves objects no row refers to, and unconfirmed uploads never
   had a row. Run it for every erased user id, child logins included.
 - `ObjectStorage` has no list or delete-by-prefix operation. The purge task must add one to the port.
+
+### [TASK-001] P4 approvals, child restrictions and branding (2026-12-28)
+
+**Sources:** decisions `P4-D1..D10` in `tasks/TASK-001/writing-plans-plan-p4.md` (not repeated here). HTTP contract,
+logo limits and SVG rules: `api-designer-spec.md`. Expiry: TASK-002 R-03 above.
+
+**Data model** (migrations `0005_child_branding`, `0006_approval_charge_unconfirmed`)
+
+| Table | Holds | Invariant |
+|:---|:---|:---|
+| `purchase_approvals` | one purchase a child asked for | exactly one positive amount (cents or tokens); one open row per player and subject; `charge_unconfirmed_at` blocks expiry (P4-D2) |
+| `idempotency_keys` | stored `200` response per principal and key | kept at least 24 h, until the next nightly purge; also purged on erasure (P4-D5, D6) |
+
+`trainer_profiles` also gains the branding columns; colours are checked by the database.
+
+**Lock order for approvals.** The parent user row is always first, as in erasure.
+
+- Decide (approve, deny): parent user -> idempotency key -> approval -> trainer (`FOR SHARE`) -> link. Deny takes
+  no trainer lock.
+- Request: parent user -> player profile -> trainer (`FOR SHARE`) -> link -> pending approval.
+
+The parent row stays locked during the gateway call (bounded to 5 s).
+
+**Adapter rules**
+
+| Port | Rule | Until the adapter exists |
+|:---|:---|:---|
+| `PurchaseGateway` (Epic-02/05) | `complete` idempotent by `approval_id`; does not use the caller's database session; `PurchaseNotChargedError` only when nothing can have been charged; after `cancel` answers `NOT_CHARGED`, `complete` must refuse | approve is `502`, deny works |
+| `CampSubmissionReader` (Epic-08) | the payload is undefined, so it only answers whether a submission is readable; registration still refuses (P4-D9) | `502` |
+| `ObjectStorage.read` / `write` | `read` returns at most `max_bytes`; keys under `uploads/` are never public; `avatars/` holds unvalidated bytes until confirm, so no public read of that prefix (`url_for` returns an expiring signed URL for a confirmed avatar); serve SVG with `Content-Security-Policy: default-src 'none'`; a presigned upload cannot overwrite | logo upload is `502`, `logo_url` is `null` |
+
+**Logo publishing.** Only validated bytes reach a public key (`logos/{trainer_id}/`), one new key per attempt, so a
+failed attempt removes only its own object. No database lock is held during storage I/O; the trainer row is locked
+and the previous `logo_key` compared when the new key is saved. SVG parsing runs off the event loop, two at a time
+per process.
+
+**Branding cache.** Redis `public_branding:{slug}`, 300 s, deleted on branding change, logo publish and erasure, not
+on deactivation (P4-D10). Misses are not cached; a Redis failure falls back to the database.
+
+**Before camp conversion can be built** (Epic-08 and product owner): payload; proof of ownership (a bare
+`camp_submission_id` on a public route is a non-expiring bearer credential to personal data, including minors';
+a single-use expiring token mailed to the submitter is required); acceptance criteria; consent and retention.

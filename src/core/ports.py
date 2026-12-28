@@ -107,6 +107,14 @@ class PurchaseGateway(Protocol):
         ...
 
 
+class CampSubmissionReader(Protocol):
+    """Epic-08 boundary (G-06). The payload is undefined, so nothing is read from it yet."""
+
+    async def ensure_readable(self, submission_id: UUID) -> None:
+        """Raises `DomainError(NOT_AVAILABLE)` while Epic-08 is absent."""
+        ...
+
+
 @dataclass(frozen=True)
 class PresignedUpload:
     url: str
@@ -125,10 +133,20 @@ class ObjectStorageError(Exception):
 
 
 class ObjectStorage(Protocol):
-    """File bytes never pass through this API (api spec, content type).
+    """Clients send file bytes straight to the store with a presigned upload, never to this API.
 
-    Adapter requirement: a presigned upload must not be able to overwrite an existing object
-    (for example a signed `If-None-Match: *` header), or content could change after validation.
+    The API itself reads an object only to validate it (`read`, logos) and writes only the
+    accepted bytes (`write`).
+
+    Adapter requirements:
+    - A presigned upload must not be able to overwrite an existing object (for example a signed
+      `If-None-Match: *` header), or content could change after validation.
+    - Keys under `uploads/` hold unvalidated bytes and are never public.
+    - Keys under `avatars/` are uploaded by the client too and hold unvalidated bytes until
+      confirm, under the same prefix as confirmed ones. So the prefix has no public read:
+      `url_for` returns an expiring signed URL for an avatar.
+    - `url_for` is only called for published logos and confirmed avatars.
+    - A published SVG is served with `Content-Security-Policy: default-src 'none'`.
     """
 
     async def presign_upload(
@@ -146,7 +164,7 @@ class ObjectStorage(Protocol):
         ...
 
     async def write(self, key: str, data: bytes, *, content_type: str) -> None:
-        """Server-side publish of validated bytes. Keys under `uploads/` are never public."""
+        """Server-side publish of validated bytes, under a key outside `uploads/`."""
         ...
 
     async def delete(self, key: str) -> None: ...

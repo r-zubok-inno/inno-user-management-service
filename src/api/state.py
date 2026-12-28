@@ -5,7 +5,14 @@ from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from src.core.config import Settings
-from src.core.ports import Clock, JobQueue, ObjectStorage, PurchaseGateway, RsvpGateway
+from src.core.ports import (
+    CampSubmissionReader,
+    Clock,
+    JobQueue,
+    ObjectStorage,
+    PurchaseGateway,
+    RsvpGateway,
+)
 from src.core.security import AccessTokenCodec, PasswordHasher
 from src.db.session import SessionFactory
 from src.services.factory import ServiceDeps
@@ -23,6 +30,7 @@ class AppState:
     object_storage: ObjectStorage
     rsvp: RsvpGateway
     purchases: PurchaseGateway
+    camps: CampSubmissionReader
     engine: AsyncEngine | None = None
 
     def service_deps(self) -> ServiceDeps:
@@ -35,4 +43,5 @@ class AppState:
             storage=self.object_storage,
             rsvp=self.rsvp,
             purchases=self.purchases,
+            camps=self.camps,
         )

@@ -15,6 +15,7 @@ from src.db.session import create_engine, create_session_factory
 from src.integrations.arq_queue import ArqJobQueue
 from src.integrations.stub_gateways import (
     NoCommitmentsRsvpGateway,
+    UnavailableCampSubmissionReader,
     UnavailablePurchaseGateway,
     UnconfiguredObjectStorage,
 )
@@ -48,6 +49,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         object_storage=UnconfiguredObjectStorage(),
         rsvp=NoCommitmentsRsvpGateway(),
         purchases=UnavailablePurchaseGateway(),
+        camps=UnavailableCampSubmissionReader(),
         engine=engine,
     )
     try:

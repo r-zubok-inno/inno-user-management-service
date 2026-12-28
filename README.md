@@ -19,7 +19,29 @@ uv run pytest                                        # full suite, needs Docker
 in any deployed environment.
 
 Object storage is not configured: no adapter exists yet, so `POST /me/avatar/upload-url` and
-`POST /me/avatar/confirm` return `502 NOT_AVAILABLE` and stored file URLs are `null`.
+`POST /me/avatar/confirm` return `502 NOT_AVAILABLE` and stored file URLs are `null`. The same applies to
+`POST /trainer/branding/logo/upload-url` and `POST /trainer/branding/logo/confirm`.
+
+No purchase or camp service exists yet: approving a purchase and registering with `camp_submission_id` return
+`502 NOT_AVAILABLE`.
+
+The worker (`arq`) must run for email and cleanup. Email goes to `ConsoleEmailSender` only: no mail
+provider is wired in, so nothing is delivered. Cron times are in the worker host's time zone.
+
+| Job | When | Does |
+|:---|:---|:---|
+| `send_password_reset` | after a reset request | emails the reset link |
+| `send_verification_email` | after registration, child login creation or a resend request | emails the verification link |
+| `send_email_change` | after an email change request | emails the confirmation link to the new address |
+| `send_trainer_invite` | after a trainer is provisioned or re-invited | emails the setup link |
+| `send_welcome_email` | after registration | emails a welcome |
+| `notify_parent_approval_request` | after a purchase request | emails the parent |
+| `notify_child_decision` | after a denial | emails the child (skipped for synthetic mailboxes) |
+| `notify_parent_share_link_blocked` | child tries a share link | emails the parent, at most once per child per UTC day |
+| `expire_impersonation_sessions` | cron, every 5 min | closes overdue impersonation sessions |
+| `purge_erasure_ledger` | cron, daily 03:00 | deletes ledger rows past retention |
+| `expire_purchase_approvals` | cron, every 5 min | marks overdue approvals `expired` |
+| `purge_idempotency_keys` | cron, daily 03:30 | deletes keys older than 24 h |
 
 Proxy deployment: the client IP used for rate limiting and `ip_hash` is taken from `X-Forwarded-For`
 only when the TCP peer is listed in `FORWARDED_ALLOW_IPS` (comma-separated IPs/CIDRs, default

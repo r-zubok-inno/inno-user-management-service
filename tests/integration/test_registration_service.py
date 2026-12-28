@@ -1,8 +1,8 @@
 from datetime import timedelta
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid7
 
 from fakeredis import FakeAsyncRedis
-from pytest import fixture, mark, raises
+from pytest import fixture, mark, param, raises
 from pytest_mock import MockerFixture
 from redis.exceptions import ConnectionError as RedisConnectionError
 from sqlalchemy import select
@@ -29,6 +29,7 @@ from src.services.factory import ServiceBuilder
 from src.services.principal_cache import PrincipalCache, PrincipalState
 from src.services.registration import NewAccount, Redemption, RegistrationService
 from tests.conftest import STRONG_PASSWORD
+from tests.fakes.camps import FakeCampSubmissionReader
 from tests.fakes.clock import FrozenClock
 from tests.fakes.queue import InMemoryJobQueue
 from tests.helpers import (
@@ -747,3 +748,24 @@ async def _use_count(session: AsyncSession, link_id: UUID) -> int:
         return (await inner.execute(statement)).scalar_one()
 
     return await read(session, query)
+
+
+@mark.parametrize(
+    argnames="is_readable",
+    argvalues=(
+        param(False, id="unavailable"),
+        param(True, id="readable"),
+    ),
+)
+async def test__register_from_camp__asks_the_reader_and_stays_unavailable(
+    builder: ServiceBuilder, camp_reader: FakeCampSubmissionReader, is_readable: bool
+) -> None:
+    if is_readable:
+        camp_reader.error = None
+    submission_id = uuid7()
+
+    with raises(DomainError) as refused:
+        await builder.registration().register_from_camp(submission_id)
+
+    assert refused.value.code is ErrorCode.NOT_AVAILABLE
+    assert camp_reader.calls == [submission_id]

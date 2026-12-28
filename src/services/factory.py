@@ -5,7 +5,14 @@ from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.config import Settings
-from src.core.ports import Clock, JobQueue, ObjectStorage, PurchaseGateway, RsvpGateway
+from src.core.ports import (
+    CampSubmissionReader,
+    Clock,
+    JobQueue,
+    ObjectStorage,
+    PurchaseGateway,
+    RsvpGateway,
+)
 from src.core.rate_limit import RateLimiter
 from src.core.security import AccessTokenCodec, PasswordHasher
 from src.db.session import UnitOfWork
@@ -59,6 +66,7 @@ class ServiceDeps:
     storage: ObjectStorage
     rsvp: RsvpGateway
     purchases: PurchaseGateway
+    camps: CampSubmissionReader
 
 
 class ServiceBuilder:
@@ -220,6 +228,7 @@ class ServiceBuilder:
             limiter=RateLimiter(self._deps.redis, self._deps.clock),
             principal_cache=self._cache(),
             clock=self._deps.clock,
+            camps=self._deps.camps,
             verify_ttl=timedelta(hours=self._deps.settings.email_verify_ttl_hours),
         )
 

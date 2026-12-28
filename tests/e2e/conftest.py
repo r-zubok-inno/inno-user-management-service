@@ -12,6 +12,7 @@ from src.core.ports import JobQueue
 from src.core.security import AccessTokenCodec, PasswordHasher
 from src.main import create_app
 from tests.conftest import STRONG_PASSWORD
+from tests.fakes.camps import FakeCampSubmissionReader
 from tests.fakes.clock import FrozenClock
 from tests.fakes.purchases import FakePurchaseGateway
 from tests.fakes.queue import InMemoryJobQueue
@@ -31,6 +32,7 @@ def app_state(
     object_storage: InMemoryObjectStorage,
     rsvp: FakeRsvpGateway,
     purchases: FakePurchaseGateway,
+    camp_reader: FakeCampSubmissionReader,
     db_session: AsyncSession,
 ) -> AppState:
     def _queue() -> JobQueue:
@@ -47,6 +49,7 @@ def app_state(
         object_storage=object_storage,
         rsvp=rsvp,
         purchases=purchases,
+        camps=camp_reader,
     )
 
 

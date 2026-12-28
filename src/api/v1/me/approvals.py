@@ -22,6 +22,7 @@ _DECISION_ERRORS = error_responses(
     ErrorCode.UNAUTHENTICATED,
     ErrorCode.FORBIDDEN,
     ErrorCode.CHILD_FORBIDDEN,
+    ErrorCode.PASSWORD_CHANGE_REQUIRED,
     ErrorCode.NOT_FOUND,
     ErrorCode.APPROVAL_NOT_PENDING,
     ErrorCode.INVALID_STATE_TRANSITION,
@@ -37,7 +38,11 @@ _DECISION_ERRORS = error_responses(
     summary="Purchases waiting for me",
     operation_id="approvals_list",
     responses=error_responses(
-        ErrorCode.UNAUTHENTICATED, ErrorCode.FORBIDDEN, ErrorCode.CHILD_FORBIDDEN
+        ErrorCode.UNAUTHENTICATED,
+        ErrorCode.FORBIDDEN,
+        ErrorCode.CHILD_FORBIDDEN,
+        ErrorCode.PASSWORD_CHANGE_REQUIRED,
+        ErrorCode.VALIDATION_ERROR,
     ),
 )
 async def list_approvals(
