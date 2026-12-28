@@ -2861,3 +2861,80 @@ Scope: the changed line in `specs/MANIFEST.md`, checked against the purge code, 
 - Not run: the k6 scripts, `pip-audit`, the migration downgrade.
 - No source or test file in the worktree is changed by this review.
 - DoD "no uncommitted changes" is not met: the change is uncommitted, including `src/core/object_keys.py`, migration 0007, `tests/integration/test_token_purge_races.py` and `tests/load/`.
+
+---
+
+# Review of the Epic-01 remaining gaps (`b34b3ad..e9dfa5b`, branch `feature/epic-01-remaining`) — 2026-12-28
+
+## Summary
+The four gaps are closed: trainer filter, admin coach availability, concurrency tests, OpenAPI errors and examples. No Critical or Major issue. Four Minor findings, all about the accuracy or test coverage of the generated error documentation. None changes runtime behaviour.
+
+Scope: the six commits after `b34b3ad`. The local `main` is older than this base, so a diff against it shows the whole service.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **`GET /me/availability` documents a 422 that it cannot return** - `src/api/v1/me/availability.py:23`. `_READ_CODES` contains `VALIDATION_ERROR`, but this route has no parameters and no body. It is the only one of the 61 operations with this mismatch. **Fix:** remove `VALIDATION_ERROR` from `_READ_CODES`. The generator already adds it to the three routes that have input.
+- [ ] **No test protects the codes of `get_optional_principal`** - `src/api/openapi.py:41`, `tests/unit/test_openapi_schema.py:53`. With an empty tuple for this guard, `POST /auth/register` loses `IMPERSONATION_EXPIRED` and `AUDIT_UNAVAILABLE`, and the schema tests and the whole e2e suite still pass. The coverage test checks only that a guard is in the table, not its codes. **Fix:** add `("post", "/api/v1/auth/register", "401", "IMPERSONATION_EXPIRED")` and `("post", "/api/v1/auth/register", "503", "AUDIT_UNAVAILABLE")` to `test__openapi__guard_codes_are_listed`.
+- [ ] **`GET /me` and `PATCH /me` can return an undocumented 404** - `src/api/v1/me/routes.py:54` and `:67`, raised in `src/services/profile.py:63`. It needs a user without a `profiles` row. The service creates both rows together, so this means damaged or manually inserted data. A temporary test that deleted the row got `404 NOT_FOUND` from `GET /me`, and the new e2e check reported it as undocumented. **Fix:** add `ErrorCode.NOT_FOUND` to both routes, or treat the case as an internal error.
+- [ ] **The architecture spec uses an old name** - `specs/architect-architecture.md:799` says `_GUARD_CODES`; the code has `GUARD_CODES`. **Fix:** rename it in the spec.
+
+### Decisions still open (not defects)
+- Product: `403` instead of `404` for a wrong role on coach availability (FR-041 versus FR-013). Already recorded as CONFIRM in the architecture spec.
+- The open items of the earlier reviews (NFR targets, DPO questions) are unchanged.
+
+### Positive Notes
+- The admin read has its own route behind `require_admin`. The trainer route gets no super_admin bypass, and the service docstring says that the method is cross-tenant.
+- The trainer filter is in the one query behind every `links` array of `/me/players`, and the test also covers reactivation.
+- The coach link test waits until all 20 requests are blocked on a database lock before it releases them, so the overlap is proven and does not depend on timing.
+- The e2e client compares each error it receives with the schema. This check found the undocumented 404 above as soon as a test triggered it.
+
+## Verification Evidence
+- `uv run pytest`: 1347 passed, 1 warning. Coverage was not measured.
+- `ruff check .` passed; `ruff format --check .` 245 files formatted; `mypy src tests` no issues in 241 files; `git diff --check` clean.
+- Ten mutations in a scratch copy. Seven failed a test: trainer filter removed, active-coach check removed, `use_count` as read-modify-write, coach link lock removed (with and without the second guard), failed schema build cached, `require_parent` unmapped. Three survived: empty codes for `forbid_impersonation`, `register_rate_limit` and `get_optional_principal`. The first two do not change the current schema, because the routes also list those codes by hand; the third is the finding above.
+- The coach availability of an erased coach is `404` (temporary test in the scratch copy).
+- The concurrency module passed in three extra runs. In the static link test 200 requests are in flight, but the pool allows at most 20 open transactions. Both tests call the app in process (ASGI), not through a network server.
+- Not run: the k6 scripts, `pip-audit`.
+- No source or test file in the worktree is changed by this review. The change is committed; only this file is modified.
+
+---
+
+# Review of the fixes for the 4 minor findings (uncommitted, on top of `e9dfa5b`) — 2026-12-28
+
+## Summary
+All four findings of the previous review are fixed. No Critical or Major issue. One optional Minor finding about a test name. The generated schema changes in exactly three places, and runtime behaviour does not change.
+
+## Status of the previous findings
+- [x] `GET /me/availability` no longer documents a 422. The two PUT routes and the dependent GET keep it, because the generator adds it.
+- [x] The `get_optional_principal` codes are tested: an empty tuple now fails two cases.
+- [x] `GET /me` and `PATCH /me` document `404 NOT_FOUND`, which `ProfileService._load` can raise.
+- [x] The architecture spec says `GUARD_CODES`. The old name remains only in `writing-plans-plan-epic01-remaining.md`, which is the historical plan.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **The test name does not cover all of its cases** - `tests/unit/test_openapi_schema.py:73`. `test__openapi__guard_codes_are_listed` now also has two `/me` 404 cases. That code comes from the service and is listed by hand on the route, not derived from a guard. The admin availability 404 case already had the same mismatch. **Fix:** rename the test to `test__openapi__error_codes_are_listed`, or move the three 404 cases to their own test.
+
+### Positive Notes
+- `test__openapi__validation_error_needs_request_input` checks every operation, so it prevents the same false 422 on any route, not only on this one.
+
+## Verification Evidence
+- `uv run pytest`: 1352 passed, 1 warning (1347 before; the 5 new cases explain the difference). Coverage was not measured.
+- `ruff check .` passed; `ruff format --check .` 245 files formatted; `mypy src tests` no issues in 241 files; `git diff --check` clean.
+- Error responses in the schema, `e9dfa5b` against the working tree: added `GET /me` 404 and `PATCH /me` 404, removed `GET /me/availability` 422. No other difference in status codes or error codes.
+- Mutations in a scratch copy, against the schema tests: each of the three code fixes reverted, and the `get_optional_principal` codes emptied. All four failed the expected test. Removing only `PASSWORD_CHANGE_REQUIRED` from that guard survives, but does not change the schema, because `/auth/register` also lists it by hand.
+- Not run: the k6 scripts, `pip-audit`.
+- This review changes only this file. DoD "no uncommitted changes" is not met until the fixes are committed.

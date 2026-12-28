@@ -64,12 +64,27 @@ def test__openapi__every_error_response_has_the_envelope_and_an_example_per_code
         ("get", "/api/v1/admin/users", "403", "IMPERSONATION_FORBIDDEN"),
         ("post", "/api/v1/auth/refresh", "429", "RATE_LIMITED"),
         ("get", "/api/v1/admin/users/{user_id}/availability", "404", "NOT_FOUND"),
+        ("post", "/api/v1/auth/register", "401", "IMPERSONATION_EXPIRED"),
+        ("post", "/api/v1/auth/register", "503", "AUDIT_UNAVAILABLE"),
+        ("get", "/api/v1/me", "404", "NOT_FOUND"),
+        ("patch", "/api/v1/me", "404", "NOT_FOUND"),
     ],
 )
-def test__openapi__guard_codes_are_listed(
+def test__openapi__error_codes_are_listed(
     schema: dict[str, Any], method: str, path: str, status: str, code: str
 ) -> None:
     assert code in schema["paths"][path][method]["responses"][status]["description"].split(", ")
+
+
+def test__openapi__validation_error_needs_request_input(schema: dict[str, Any]) -> None:
+    without_input = [
+        (path, method)
+        for path, method, status, response in _error_responses(schema)
+        if "VALIDATION_ERROR" in response["description"].split(", ")
+        and not {"parameters", "requestBody"} & set(schema["paths"][path][method])
+    ]
+
+    assert without_input == []
 
 
 def test__openapi__framework_validation_shape_is_gone(schema: dict[str, Any]) -> None:

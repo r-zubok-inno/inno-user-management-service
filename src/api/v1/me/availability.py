@@ -24,7 +24,6 @@ _READ_CODES = (
     ErrorCode.UNAUTHENTICATED,
     ErrorCode.FORBIDDEN,
     ErrorCode.NOT_FOUND,
-    ErrorCode.VALIDATION_ERROR,
 )
 _READ_ERRORS = error_responses(*_READ_CODES)
 _WRITE_ERRORS = error_responses(*_READ_CODES, ErrorCode.OVERLAPPING_WINDOWS)

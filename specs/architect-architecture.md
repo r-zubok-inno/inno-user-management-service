@@ -796,7 +796,7 @@ Where the two differ, this section wins; "Plan deltas" lists the edits.
 
 #### A-2. Error codes derived from guards
 
-- **Decision:** a guard's codes are declared once, in `_GUARD_CODES`, and found through the route's dependency tree. Codes
+- **Decision:** a guard's codes are declared once, in `GUARD_CODES`, and found through the route's dependency tree. Codes
   raised by services stay in the route's `error_responses(...)`: the tree cannot show them.
 - **The `description` of an error response is data:** a comma-separated list of `ErrorCode` names. Free text raises
   `ValueError` when the schema is built. This is intended; the schema unit test fails in CI.

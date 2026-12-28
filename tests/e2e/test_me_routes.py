@@ -2,10 +2,13 @@ from http import HTTPStatus
 
 from httpx import AsyncClient
 from pytest import mark
+from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.core.errors import ErrorCode
 from src.core.security import PasswordHasher
 from src.models.enums import Role
+from src.models.identity import Profile
 from tests.conftest import STRONG_PASSWORD
 from tests.e2e.conftest import bearer
 from tests.helpers import create_player_profile, create_user
@@ -55,6 +58,26 @@ async def test__me__returns_user_and_profile(
         "trainer_id": None,
         "impersonated_by": None,
     }
+
+
+@mark.parametrize(("method", "body"), [("GET", None), ("PATCH", {"school": "North"})])
+async def test__me__user_without_profile_row_is_not_found(
+    method: str,
+    body: dict[str, str] | None,
+    client: AsyncClient,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+) -> None:
+    user = await create_user(db_session, hasher, email="player@example.com")
+    headers = bearer((await _login(client, "player@example.com"))["access_token"])
+    # The service creates both rows together: only damaged data reaches this state.
+    async with db_session.begin():
+        await db_session.execute(delete(Profile).where(Profile.user_id == user.id))
+
+    response = await client.request(method, _ME, json=body, headers=headers)
+
+    assert response.status_code == HTTPStatus.NOT_FOUND
+    assert response.json()["error_code"] == ErrorCode.NOT_FOUND
 
 
 async def test__me__requires_authentication(client: AsyncClient) -> None:
