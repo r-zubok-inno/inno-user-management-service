@@ -128,7 +128,7 @@ _MATRIX = [
     Row(
         HTTPMethod.POST, "/me/email-change", _ACCEPTED, _ACCEPTED, _ACCEPTED, _NO, _ACCEPTED, _EMAIL
     ),
-    Row(HTTPMethod.POST, "/me/avatar/upload-url", _BAD, _BAD, _BAD, _BAD, _BAD, {}),
+    Row(HTTPMethod.PUT, "/me/avatar", _BAD, _BAD, _BAD, _BAD, _BAD, {}),
     Row(HTTPMethod.POST, "/me/avatar/confirm", _BAD, _BAD, _BAD, _BAD, _BAD, {}),
     Row(HTTPMethod.GET, "/admin/users", _NO, _NO, _NO, _NO, _OK),
     Row(HTTPMethod.GET, _ADMIN, _NO, _NO, _NO, _NO, _GONE),

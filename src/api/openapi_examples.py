@@ -164,6 +164,13 @@ EXAMPLES: dict[type[BaseModel], dict[str, Any]] = {
     me.ChangePasswordRequest: {"current_password": _PASSWORD, "new_password": _PASSWORD},
     me.EmailChangeRequest: {"new_email": "new@example.com", "current_password": _PASSWORD},
     me.UploadUrlRequest: _UPLOAD_REQUEST,
+    me.AvatarUploadResponse: {
+        "upload_url": "https://storage.example.com/upload",
+        "avatar_key": _UPLOAD_KEY,
+        "required_headers": {"Content-Type": "image/png"},
+        "expires_at": _AT,
+    },
+    me.ConfirmAvatarRequest: {"avatar_key": _UPLOAD_KEY},
     me.ProfileResponse: _PROFILE,
     me.MeResponse: {
         "user": _USER_BRIEF,
