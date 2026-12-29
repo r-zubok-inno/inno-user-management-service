@@ -23,6 +23,7 @@ from src.repositories.availability import AvailabilityRepository
 from src.repositories.branding import BrandingRepository
 from src.repositories.coaches import CoachRepository
 from src.repositories.erasure import ErasureRepository
+from src.repositories.events import EventRepository
 from src.repositories.idempotency import IdempotencyRepository
 from src.repositories.impersonation import ImpersonationRepository
 from src.repositories.one_time_tokens import OneTimeTokenRepository
@@ -44,6 +45,7 @@ from src.services.commitments import CommitmentGuard
 from src.services.contexts import ContextService
 from src.services.email_change import EmailChangeService
 from src.services.erasure import ErasureService
+from src.services.events import EventService
 from src.services.impersonation import ImpersonationService
 from src.services.players import PlayerService
 from src.services.principal_cache import PrincipalCache
@@ -177,6 +179,14 @@ class ServiceBuilder:
             uow=self._uow(),
             tenancy=TenancyRepository(self._session),
             storage=self._deps.storage,
+        )
+
+    def events(self) -> EventService:
+        return EventService(
+            uow=self._uow(),
+            events=EventRepository(self._session),
+            users=UserRepository(self._session),
+            clock=self._deps.clock,
         )
 
     def players(self) -> PlayerService:

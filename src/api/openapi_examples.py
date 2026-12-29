@@ -8,6 +8,7 @@ from src.api.v1.admin import schemas as admin
 from src.api.v1.auth import schemas as auth
 from src.api.v1.common import availability
 from src.api.v1.common import schemas as common
+from src.api.v1.events import schemas as events
 from src.api.v1.me import approval_schemas, coach_schemas, player_schemas
 from src.api.v1.me import schemas as me
 from src.api.v1.public import schemas as public
@@ -117,6 +118,14 @@ _PROFILE = {
     "timezone": "Europe/Minsk",
     "avatar_url": None,
 }
+_NEW_EVENT = {
+    "title": "Junior drills",
+    "starts_at": "2026-12-20T16:00:00+03:00",
+    "ends_at": "2026-12-20T17:00:00+03:00",
+    "timezone": "Europe/Minsk",
+    "price_cents": 2500,
+}
+_EVENT = {**_NEW_EVENT, "id": _ID, "trainer_id": _TRAINER_ID, "token_price": None}
 _UPLOAD_REQUEST = {"content_type": "image/png", "size_bytes": 204800}
 _REASON = {"reason": "support ticket 4711"}
 
@@ -159,6 +168,10 @@ EXAMPLES: dict[type[BaseModel], dict[str, Any]] = {
         "timezone": "Europe/Minsk",
         "windows": [{"id": _ID, **_WINDOW}],
     },
+    # events
+    events.CreateEvent: _NEW_EVENT,
+    events.EventResponse: _EVENT,
+    common.CursorPage[events.EventResponse]: {"items": [_EVENT], "next_cursor": None},
     # me
     me.UpdateMe: {"first_name": "Nina", "timezone": "Europe/Minsk"},
     me.ChangePasswordRequest: {"current_password": _PASSWORD, "new_password": _PASSWORD},

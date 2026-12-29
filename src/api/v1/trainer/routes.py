@@ -11,15 +11,21 @@ from src.api.deps import (
     require_role,
     require_tenant_scope,
 )
-from src.api.providers import get_availability_service, get_trainer_players_service
+from src.api.providers import (
+    get_availability_service,
+    get_event_service,
+    get_trainer_players_service,
+)
 from src.api.v1.common.availability import AvailabilityResponse, to_availability_response
 from src.api.v1.common.responses import error_responses
+from src.api.v1.events.schemas import CreateEvent, EventResponse
 from src.api.v1.trainer.branding import router as branding_router
 from src.api.v1.trainer.coaches import router as coaches_router
 from src.api.v1.trainer.share_links import router as share_links_router
 from src.core.errors import ErrorCode
 from src.models.enums import Role
 from src.services.availability import AvailabilityService
+from src.services.events import EventService, NewEvent
 from src.services.trainer_players import TrainerPlayersService
 
 # Router-level dependencies make every route here trainer-only and tenant-scoped.
@@ -94,3 +100,25 @@ async def coach_availability(
     coach_id: UUID, scope: _ScopeDep, service: _AvailabilityDep
 ) -> AvailabilityResponse:
     return to_availability_response(await service.get_for_trainer_coach(scope.trainer_id, coach_id))
+
+
+@router.post(
+    "/events",
+    response_model=EventResponse,
+    status_code=HTTPStatus.CREATED,
+    summary="Create an event",
+    operation_id="trainer_create_event",
+    responses=error_responses(
+        ErrorCode.UNAUTHENTICATED,
+        ErrorCode.FORBIDDEN,
+        ErrorCode.NOT_FOUND,
+        ErrorCode.VALIDATION_ERROR,
+    ),
+)
+async def create_event(
+    body: CreateEvent,
+    scope: _ScopeDep,
+    service: Annotated[EventService, Depends(get_event_service)],
+) -> EventResponse:
+    event = await service.create(scope.trainer_id, NewEvent(**body.model_dump()))
+    return EventResponse.model_validate(event)

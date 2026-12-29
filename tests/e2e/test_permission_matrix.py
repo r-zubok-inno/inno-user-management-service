@@ -97,6 +97,8 @@ _MATRIX = [
     Row(HTTPMethod.GET, f"/trainer/coaches/{_MISSING}/availability", _GONE, _NO, _NO, _NO, _NO),
     Row(HTTPMethod.DELETE, f"/trainer/players/{_MISSING}", _GONE, _NO, _NO, _NO, _NO),
     Row(HTTPMethod.GET, f"/trainer/players/{_MISSING}/availability", _GONE, _NO, _NO, _NO, _NO),
+    Row(HTTPMethod.POST, "/trainer/events", _BAD, _NO, _NO, _NO, _NO, {}),
+    Row(HTTPMethod.GET, "/events", _NO, _NO, _OK, _OK, _NO),
     Row(HTTPMethod.GET, "/me/coach-profile", _NO, _OK, _NO, _NO, _NO),
     Row(HTTPMethod.PATCH, "/me/coach-profile", _NO, _BAD, _NO, _NO, _NO, {"is_public": None}),
     Row(HTTPMethod.GET, "/me/contexts", _NO, _OK, _OK, _OK, _NO),

@@ -16,6 +16,7 @@ from src.core.context import RequestContext
 from src.core.ports import JobName
 from src.core.security import PasswordHasher, decrypt_delivery
 from src.models.approvals import PurchaseApproval
+from src.models.commerce import Event as CommerceEvent
 from src.models.enums import (
     ApprovalStatus,
     LinkSource,
@@ -321,3 +322,27 @@ async def interleave(
     release.set()
     for task in (writer_task, other_task):
         await wait_for(task, _TIMEOUT_SECONDS)
+
+
+async def create_event(
+    session: AsyncSession,
+    trainer: User,
+    *,
+    starts_at: datetime,
+    price_cents: int | None = 2500,
+    token_price: int | None = None,
+) -> CommerceEvent:
+    """One hour long. A token price replaces the money price."""
+    event = CommerceEvent(
+        id=uuid7(),
+        trainer_id=trainer.id,
+        title="Junior drills",
+        starts_at=starts_at,
+        ends_at=starts_at + timedelta(hours=1),
+        timezone="UTC",
+        price_cents=None if token_price else price_cents,
+        token_price=token_price,
+    )
+    async with session.begin():
+        session.add(event)
+    return event
