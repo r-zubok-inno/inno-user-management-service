@@ -68,6 +68,9 @@ class RsvpGateway(Protocol):
         ...
 
 
+EVENT_RSVP = "event_rsvp"  # purchase subject type
+
+
 class PurchaseNotChargedError(DomainError):
     """The only failure that proves no charge exists for the `approval_id`.
 
@@ -94,6 +97,8 @@ class PurchaseGateway(Protocol):
         self,
         *,
         approval_id: UUID,
+        player_profile_id: UUID,
+        trainer_id: UUID,
         subject_type: str,
         subject_id: UUID,
         amount_cents: int | None,

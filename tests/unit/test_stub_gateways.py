@@ -38,6 +38,8 @@ async def test__purchase_stub__refuses_to_complete_as_not_charged() -> None:
     with raises(PurchaseNotChargedError) as raised:
         await gateway.complete(
             approval_id=uuid4(),
+            player_profile_id=uuid4(),
+            trainer_id=uuid4(),
             subject_type="event",
             subject_id=uuid4(),
             amount_cents=100,
