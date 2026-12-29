@@ -1,7 +1,7 @@
 from asyncio import sleep
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from uuid import UUID
+from uuid import NAMESPACE_OID, UUID, uuid5
 
 
 @dataclass
@@ -11,12 +11,16 @@ class FakeRsvpGateway:
     delay_seconds: float = 0.0
     on_call: Callable[[], None] | None = None
 
-    async def count_future_paid_commitments(
+    async def future_paid_commitment_ids(
         self, *, player_profile_id: UUID, trainer_ids: Sequence[UUID]
-    ) -> int:
+    ) -> Sequence[UUID]:
         self.calls.append((player_profile_id, tuple(trainer_ids)))
         if self.on_call is not None:
             self.on_call()
         if self.delay_seconds:
             await sleep(self.delay_seconds)
-        return sum((player_profile_id, trainer_id) in self.blocked for trainer_id in trainer_ids)
+        return [
+            uuid5(NAMESPACE_OID, f"{player_profile_id}:{trainer_id}")
+            for trainer_id in trainer_ids
+            if (player_profile_id, trainer_id) in self.blocked
+        ]

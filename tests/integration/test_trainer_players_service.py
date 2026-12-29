@@ -218,14 +218,14 @@ async def test__end_link__lost_race_with_other_unlink_returns_without_second_aud
     class _RacingRsvp:
         """Another request ends the link while the RSVP call is in flight (no transaction open)."""
 
-        async def count_future_paid_commitments(
+        async def future_paid_commitment_ids(
             self, *, player_profile_id: UUID, trainer_ids: Sequence[UUID]
-        ) -> bool:
+        ) -> Sequence[UUID]:
             async with db_session.begin():
                 await db_session.execute(
                     update(TrainerPlayerLink).values(status=LinkStatus.INACTIVE)
                 )
-            return False
+            return []
 
     racing_builder = ServiceBuilder(
         session=db_session, queue=job_queue, deps=replace(service_deps, rsvp=_RacingRsvp())

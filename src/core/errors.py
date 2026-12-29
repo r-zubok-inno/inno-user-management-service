@@ -64,7 +64,7 @@ class DomainError(Exception):
         code: ErrorCode,
         message: str,
         *,
-        details: Sequence[ErrorDetailData] | Mapping[str, str] | None = None,
+        details: Sequence[ErrorDetailData] | Mapping[str, str | list[str]] | None = None,
         headers: Mapping[str, str] | None = None,
     ) -> None:
         super().__init__(message)

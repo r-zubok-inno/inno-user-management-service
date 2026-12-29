@@ -77,7 +77,7 @@ class ErrorResponse(BaseModel):
     error: str
     error_code: ErrorCode
     message: str
-    details: list[ErrorDetail] | dict[str, str] | None = None
+    details: list[ErrorDetail] | dict[str, str | list[str]] | None = None
     request_id: str
 
 

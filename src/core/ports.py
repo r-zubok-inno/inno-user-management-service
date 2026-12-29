@@ -61,10 +61,10 @@ class RsvpGateway(Protocol):
     awaiting it and must bound it with a timeout (see `PlayerService`).
     """
 
-    async def count_future_paid_commitments(
+    async def future_paid_commitment_ids(
         self, *, player_profile_id: UUID, trainer_ids: Sequence[UUID]
-    ) -> int:
-        """Number of RSVPs that block removal; 0 means none."""
+    ) -> Sequence[UUID]:
+        """Ids of the RSVPs that block removal; empty means none."""
         ...
 
 

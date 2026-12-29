@@ -632,18 +632,20 @@ async def test__players__remove_trainer_succeeds_when_a_concurrent_unlink_wins(
     player_id = created.profile.id
 
     # The RSVP call sits between the two transactions, so the other unlink lands there.
-    async def _unlink_meanwhile(*, player_profile_id: UUID, trainer_ids: Sequence[UUID]) -> bool:
+    async def _unlink_meanwhile(
+        *, player_profile_id: UUID, trainer_ids: Sequence[UUID]
+    ) -> list[UUID]:
         async with db_session.begin():
             await db_session.execute(
                 update(TrainerPlayerLink)
                 .where(TrainerPlayerLink.player_profile_id == player_profile_id)
                 .values(status=LinkStatus.INACTIVE)
             )
-        return False
+        return []
 
     commitments_check = mocker.patch.object(
         rsvp,
-        "count_future_paid_commitments",
+        "future_paid_commitment_ids",
         side_effect=_unlink_meanwhile,
     )
 
