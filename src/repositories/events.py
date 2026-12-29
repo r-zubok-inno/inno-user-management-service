@@ -2,11 +2,12 @@ from collections.abc import Sequence
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.pagination import PageRequest
-from src.models.commerce import Event
+from src.models.commerce import Event, Rsvp
+from src.models.enums import RsvpStatus
 from src.repositories.keyset import keyset_after
 
 
@@ -39,3 +40,15 @@ class EventRepository:
             .limit(page.fetch_size)
         )
         return result.scalars().all()
+
+    async def is_booked(self, player_profile_id: UUID, event_id: UUID) -> bool:
+        result = await self._session.execute(
+            select(
+                exists().where(
+                    Rsvp.player_profile_id == player_profile_id,
+                    Rsvp.event_id == event_id,
+                    Rsvp.status == RsvpStatus.CONFIRMED,
+                )
+            )
+        )
+        return bool(result.scalar_one())

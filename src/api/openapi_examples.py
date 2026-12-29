@@ -172,6 +172,8 @@ EXAMPLES: dict[type[BaseModel], dict[str, Any]] = {
     events.CreateEvent: _NEW_EVENT,
     events.EventResponse: _EVENT,
     common.CursorPage[events.EventResponse]: {"items": [_EVENT], "next_cursor": None},
+    events.RsvpPending: {"approval_id": _ID, "status": "pending", "expires_at": _AT},
+    events.RsvpConfirmed: {"event_id": _ID, "player_profile_id": _ID, "status": "confirmed"},
     # me
     me.UpdateMe: {"first_name": "Nina", "timezone": "Europe/Minsk"},
     me.ChangePasswordRequest: {"current_password": _PASSWORD, "new_password": _PASSWORD},

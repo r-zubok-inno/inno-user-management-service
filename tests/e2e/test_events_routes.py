@@ -1,3 +1,4 @@
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from http import HTTPStatus
 
@@ -5,9 +6,13 @@ from httpx import AsyncClient
 from pytest import mark
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.core.ports import JobName
 from src.core.security import PasswordHasher
+from src.models.identity import User
 from tests.e2e.conftest import bearer, login
 from tests.fakes.clock import FrozenClock
+from tests.fakes.purchases import FakePurchaseGateway
+from tests.fakes.queue import InMemoryJobQueue
 from tests.helpers import (
     create_event,
     create_player_profile,
@@ -17,6 +22,14 @@ from tests.helpers import (
 )
 
 pytestmark = mark.integration
+
+
+@dataclass(frozen=True)
+class Family:
+    trainer: User
+    parent: dict[str, str]
+    child: dict[str, str]
+
 
 _EVENTS = "/api/v1/events"
 _TRAINER_EVENTS = "/api/v1/trainer/events"
@@ -92,3 +105,142 @@ async def test__events__child_sees_only_upcoming_events_of_the_linked_trainer(
 
     assert response.status_code == HTTPStatus.OK, response.text
     assert [item["id"] for item in response.json()["items"]] == [upcoming_id]
+
+
+async def test__rsvp__child_request_waits_for_the_parent_and_is_idempotent(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    clock: FrozenClock,
+    purchases: FakePurchaseGateway,
+    job_queue: InMemoryJobQueue,
+) -> None:
+    family = await _family(client, db_session, hasher, clock)
+    url = await _rsvp_url(db_session, family, clock)
+
+    first = await client.post(url, headers=family.child)
+    second = await client.post(url, headers=family.child)
+
+    assert first.status_code == HTTPStatus.ACCEPTED, first.text
+    assert set(first.json()) == {"approval_id", "status", "expires_at"}
+    assert first.json()["status"] == "pending"
+    assert second.json()["approval_id"] == first.json()["approval_id"]
+    assert purchases.calls == []
+    assert [job.job for job in job_queue.sent] == [JobName.NOTIFY_PARENT_APPROVAL_REQUEST]
+
+
+async def test__rsvp__child_token_spend_without_approval_books_at_once(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    clock: FrozenClock,
+    purchases: FakePurchaseGateway,
+) -> None:
+    family = await _family(client, db_session, hasher, clock, token_approval=False)
+    url = await _rsvp_url(db_session, family, clock, token_price=3)
+
+    response = await client.post(url, headers=family.child)
+
+    assert response.status_code == HTTPStatus.CREATED, response.text
+    assert response.json()["status"] == "confirmed"
+    assert len(purchases.calls) == 1
+
+
+@mark.parametrize(
+    ("verified", "status", "charges"),
+    [(True, HTTPStatus.CREATED, 1), (False, HTTPStatus.FORBIDDEN, 0)],
+)
+async def test__rsvp__adult_books_only_with_a_verified_email(
+    verified: bool,
+    status: HTTPStatus,
+    charges: int,
+    client: AsyncClient,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    clock: FrozenClock,
+    purchases: FakePurchaseGateway,
+) -> None:
+    family = await _family(client, db_session, hasher, clock, parent_verified=verified)
+    url = await _rsvp_url(db_session, family, clock)
+
+    response = await client.post(url, headers=family.parent)
+
+    assert response.status_code == status, response.text
+    assert len(purchases.calls) == charges
+    if not verified:
+        assert response.json()["error_code"] == "EMAIL_NOT_VERIFIED"
+
+
+@mark.parametrize(
+    ("own_trainer", "starts_in", "status"),
+    [(False, 1, HTTPStatus.NOT_FOUND), (True, -1, HTTPStatus.CONFLICT)],
+    ids=["another_trainer", "started"],
+)
+async def test__rsvp__unavailable_event_is_refused(
+    own_trainer: bool,
+    starts_in: int,
+    status: HTTPStatus,
+    client: AsyncClient,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    clock: FrozenClock,
+) -> None:
+    family = await _family(client, db_session, hasher, clock)
+    if not own_trainer:
+        family = replace(
+            family,
+            trainer=await create_trainer(db_session, hasher, email="o@example.com", slug="other"),
+        )
+    url = await _rsvp_url(db_session, family, clock, starts_in=starts_in)
+
+    response = await client.post(url, headers=family.parent)
+
+    assert response.status_code == status, response.text
+
+
+async def _family(
+    client: AsyncClient,
+    session: AsyncSession,
+    hasher: PasswordHasher,
+    clock: FrozenClock,
+    *,
+    parent_verified: bool = True,
+    token_approval: bool = True,
+) -> Family:
+    """A parent with an own profile and a child login, both linked to one trainer."""
+    trainer = await create_trainer(session, hasher)
+    parent = await create_user(
+        session, hasher, email="parent@example.com", email_verified=parent_verified
+    )
+    child = await create_user(session, hasher, email="child@example.com")
+    own = await create_player_profile(session, parent)
+    kid = await create_player_profile(
+        session, parent, display_name="Kid", is_dependent=True, login_user=child
+    )
+    if not token_approval:
+        async with session.begin():
+            kid.token_spend_requires_approval = False
+    await link_player(session, trainer, own, linked_at=clock.now())
+    await link_player(session, trainer, kid, linked_at=clock.now())
+    parent_tokens = await login(client, "parent@example.com")
+    child_tokens = await login(client, "child@example.com")
+    return Family(
+        trainer, bearer(parent_tokens["access_token"]), bearer(child_tokens["access_token"])
+    )
+
+
+async def _rsvp_url(
+    session: AsyncSession,
+    family: Family,
+    clock: FrozenClock,
+    *,
+    starts_in: int = 1,
+    token_price: int | None = None,
+) -> str:
+    event = await create_event(
+        session,
+        family.trainer,
+        starts_at=clock.now() + timedelta(days=starts_in),
+        token_price=token_price,
+    )
+    return f"{_EVENTS}/{event.id}/rsvp"

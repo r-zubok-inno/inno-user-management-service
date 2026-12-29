@@ -18,6 +18,7 @@ from src.services.factory import ServiceBuilder
 from src.services.impersonation import ImpersonationService
 from src.services.players import PlayerService
 from src.services.registration import RegistrationService
+from src.services.rsvps import RsvpService
 from src.services.share_links import ShareLinkService
 from src.services.trainer_players import TrainerPlayersService
 
@@ -61,6 +62,10 @@ async def get_email_change_service(builder: BuilderDep) -> EmailChangeService:
 
 async def get_event_service(builder: BuilderDep) -> EventService:
     return builder.events()
+
+
+async def get_rsvp_service(builder: BuilderDep) -> RsvpService:
+    return builder.rsvps()
 
 
 async def get_player_service(builder: BuilderDep) -> PlayerService:

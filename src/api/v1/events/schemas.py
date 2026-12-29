@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Self
+from typing import Literal, Self
 from uuid import UUID
 
 from pydantic import (
@@ -47,3 +47,15 @@ class EventResponse(BaseModel):
     timezone: str
     price_cents: int | None
     token_price: int | None
+
+
+class RsvpPending(BaseModel):
+    approval_id: UUID
+    status: Literal["pending"]
+    expires_at: datetime
+
+
+class RsvpConfirmed(BaseModel):
+    event_id: UUID
+    player_profile_id: UUID
+    status: Literal["confirmed"]

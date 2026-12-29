@@ -51,6 +51,7 @@ from src.services.players import PlayerService
 from src.services.principal_cache import PrincipalCache
 from src.services.profile import ProfileService
 from src.services.registration import RegistrationService
+from src.services.rsvps import RsvpService
 from src.services.sessions import SessionService
 from src.services.share_links import ShareLinkService
 from src.services.tenancy import TenantContextService
@@ -186,6 +187,17 @@ class ServiceBuilder:
             uow=self._uow(),
             events=EventRepository(self._session),
             users=UserRepository(self._session),
+            clock=self._deps.clock,
+        )
+
+    def rsvps(self) -> RsvpService:
+        return RsvpService(
+            uow=self._uow(),
+            events=EventRepository(self._session),
+            players=PlayerRepository(self._session),
+            users=UserRepository(self._session),
+            approvals=self.approvals(),
+            purchases=self._deps.purchases,
             clock=self._deps.clock,
         )
 
