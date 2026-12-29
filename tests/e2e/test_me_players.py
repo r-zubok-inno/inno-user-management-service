@@ -562,7 +562,7 @@ async def test__me_players__child_login_rejects_an_unusable_username(
     assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
 
 
-@mark.parametrize("source", [LinkSource.SHARE_LINK, LinkSource.PARENT])
+@mark.parametrize("source", [LinkSource.SHARE_LINK, LinkSource.ADMIN])
 async def test__me_players__link_source_follows_the_parents_own_link(
     client: AsyncClient,
     db_session: AsyncSession,

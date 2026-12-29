@@ -39,7 +39,8 @@ class LinkStatus(StrEnum):
 
 class LinkSource(StrEnum):
     SHARE_LINK = "share_link"
-    PARENT = "parent"
+    PARENT = "parent"  # read only: rows written before 0008
+    ADMIN = "admin"
 
 
 class Gender(StrEnum):

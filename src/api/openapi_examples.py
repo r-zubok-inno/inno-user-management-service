@@ -43,7 +43,7 @@ _LINK = {
     "business_name": "Acme Tennis",
     "status": "active",
     "linked_at": _AT,
-    "source": "parent",
+    "source": "admin",
 }
 _PLAYER = {
     "id": _ID,
