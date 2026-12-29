@@ -16,6 +16,7 @@ from src.services.email_change import EmailChangeService
 from src.services.events import EventService
 from src.services.factory import ServiceBuilder
 from src.services.impersonation import ImpersonationService
+from src.services.payment_methods import PaymentMethodService
 from src.services.players import PlayerService
 from src.services.registration import RegistrationService
 from src.services.rsvps import RsvpService
@@ -66,6 +67,10 @@ async def get_event_service(builder: BuilderDep) -> EventService:
 
 async def get_rsvp_service(builder: BuilderDep) -> RsvpService:
     return builder.rsvps()
+
+
+async def get_payment_method_service(builder: BuilderDep) -> PaymentMethodService:
+    return builder.payment_methods()
 
 
 async def get_player_service(builder: BuilderDep) -> PlayerService:

@@ -9,7 +9,12 @@ from src.api.v1.auth import schemas as auth
 from src.api.v1.common import availability
 from src.api.v1.common import schemas as common
 from src.api.v1.events import schemas as events
-from src.api.v1.me import approval_schemas, coach_schemas, player_schemas
+from src.api.v1.me import (
+    approval_schemas,
+    coach_schemas,
+    payment_method_schemas,
+    player_schemas,
+)
 from src.api.v1.me import schemas as me
 from src.api.v1.public import schemas as public
 from src.api.v1.trainer import branding_schemas, share_link_schemas
@@ -126,6 +131,7 @@ _NEW_EVENT = {
     "price_cents": 2500,
 }
 _EVENT = {**_NEW_EVENT, "id": _ID, "trainer_id": _TRAINER_ID, "token_price": None}
+_PAYMENT_METHOD = {"id": _ID, "created_at": _AT}
 _UPLOAD_REQUEST = {"content_type": "image/png", "size_bytes": 204800}
 _REASON = {"reason": "support ticket 4711"}
 
@@ -174,6 +180,13 @@ EXAMPLES: dict[type[BaseModel], dict[str, Any]] = {
     common.CursorPage[events.EventResponse]: {"items": [_EVENT], "next_cursor": None},
     events.RsvpPending: {"approval_id": _ID, "status": "pending", "expires_at": _AT},
     events.RsvpConfirmed: {"event_id": _ID, "player_profile_id": _ID, "status": "confirmed"},
+    # payment methods
+    payment_method_schemas.AddPaymentMethod: {"provider_token": "pm_example1234567890"},
+    payment_method_schemas.PaymentMethodResponse: _PAYMENT_METHOD,
+    common.CursorPage[payment_method_schemas.PaymentMethodResponse]: {
+        "items": [_PAYMENT_METHOD],
+        "next_cursor": None,
+    },
     # me
     me.UpdateMe: {"first_name": "Nina", "timezone": "Europe/Minsk"},
     me.ChangePasswordRequest: {"current_password": _PASSWORD, "new_password": _PASSWORD},

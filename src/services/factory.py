@@ -27,6 +27,7 @@ from src.repositories.events import EventRepository
 from src.repositories.idempotency import IdempotencyRepository
 from src.repositories.impersonation import ImpersonationRepository
 from src.repositories.one_time_tokens import OneTimeTokenRepository
+from src.repositories.payment_methods import PaymentMethodRepository
 from src.repositories.players import PlayerRepository
 from src.repositories.refresh_tokens import RefreshTokenRepository
 from src.repositories.share_links import ShareLinkRepository
@@ -47,6 +48,7 @@ from src.services.email_change import EmailChangeService
 from src.services.erasure import ErasureService
 from src.services.events import EventService
 from src.services.impersonation import ImpersonationService
+from src.services.payment_methods import PaymentMethodService
 from src.services.players import PlayerService
 from src.services.principal_cache import PrincipalCache
 from src.services.profile import ProfileService
@@ -199,6 +201,13 @@ class ServiceBuilder:
             approvals=self.approvals(),
             purchases=self._deps.purchases,
             clock=self._deps.clock,
+        )
+
+    def payment_methods(self) -> PaymentMethodService:
+        return PaymentMethodService(
+            uow=self._uow(),
+            methods=PaymentMethodRepository(self._session),
+            users=UserRepository(self._session),
         )
 
     def players(self) -> PlayerService:
