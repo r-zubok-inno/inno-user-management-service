@@ -57,6 +57,7 @@ class Row:
     super_admin: int
     body: dict[str, object] | None = None
     headers: dict[str, str] = field(default_factory=dict)
+    anonymous: int = HTTPStatus.UNAUTHORIZED
 
 
 _MISSING = UUID("00000000-0000-7000-8000-000000000000")
@@ -131,7 +132,16 @@ _MATRIX = [
     Row(HTTPMethod.POST, "/me/avatar/confirm", _BAD, _BAD, _BAD, _BAD, _BAD, {}),
     Row(HTTPMethod.GET, "/admin/users", _NO, _NO, _NO, _NO, _OK),
     Row(HTTPMethod.GET, _ADMIN, _NO, _NO, _NO, _NO, _GONE),
-    Row(HTTPMethod.GET, f"{_ADMIN}/availability", _NO, _NO, _NO, _NO, _GONE),
+    Row(
+        HTTPMethod.GET,
+        f"{_ADMIN}/availability",
+        _GONE,
+        _GONE,
+        _GONE,
+        _GONE,
+        _GONE,
+        anonymous=_GONE,
+    ),
     Row(HTTPMethod.PATCH, _ADMIN, _NO, _NO, _NO, _NO, _GONE, {}),
     Row(HTTPMethod.DELETE, _ADMIN, _NO, _NO, _NO, _NO, _GONE, {}),
     Row(HTTPMethod.POST, "/admin/users/trainers", _NO, _NO, _NO, _NO, _BAD, {}),
@@ -207,7 +217,7 @@ async def test__permission_matrix__status_per_role(
     caller: Caller,
 ) -> None:
     headers = await _sign_in(client, db_session, hasher, clock, caller)
-    expected = HTTPStatus.UNAUTHORIZED if caller is Caller.ANONYMOUS else getattr(row, caller)
+    expected = row.anonymous if caller is Caller.ANONYMOUS else getattr(row, caller)
 
     response = await client.request(
         row.method, f"/api/v1{row.path}", headers=headers | row.headers, json=row.body

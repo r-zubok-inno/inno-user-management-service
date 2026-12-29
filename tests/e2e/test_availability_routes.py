@@ -192,6 +192,26 @@ async def test__availability__admin_reads_a_coach_week_and_nothing_else(
     assert [response.status_code for response in hidden] == [HTTPStatus.NOT_FOUND] * 3
 
 
+async def test__availability__admin_route_is_hidden_from_impersonation_and_bad_tokens(
+    client: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher
+) -> None:
+    trainer = await create_trainer(db_session, hasher)
+    admin = await create_admin(db_session, hasher)
+    trainer_id = trainer.id
+    url = f"/api/v1/admin/users/{trainer_id}/availability"
+    started = await client.post(
+        f"/api/v1/admin/users/{trainer_id}/impersonate",
+        json={"reason": "ticket 4711"},
+        headers=await _headers(client, admin.email),
+    )
+
+    impersonating = await client.get(url, headers=bearer(started.json()["access_token"]))
+    bad_token = await client.get(url, headers=bearer("not-a-token"))
+
+    assert [r.status_code for r in (impersonating, bad_token)] == [HTTPStatus.NOT_FOUND] * 2
+    assert impersonating.json()["error_code"] == "NOT_FOUND"
+
+
 async def test__availability__admin_reads_a_suspended_coach_week(
     client: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher
 ) -> None:

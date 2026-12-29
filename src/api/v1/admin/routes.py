@@ -5,6 +5,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query
 
 from src.api.deps import Principal, RequestContextDep, require_admin
+from src.api.hidden import HiddenRoute
 from src.api.providers import (
     get_admin_service,
     get_availability_service,
@@ -37,6 +38,7 @@ from src.services.availability import AvailabilityService
 from src.services.impersonation import ImpersonationService
 
 router = APIRouter(prefix="/admin", tags=["admin"])
+_hidden = APIRouter(route_class=HiddenRoute)
 
 _AdminDep = Annotated[Principal, Depends(require_admin)]
 
@@ -108,12 +110,12 @@ async def get_user(user_id: UUID, _: _AdminDep, service: _AdminServiceDep) -> Ad
     return to_detail(await service.get_user(user_id))
 
 
-@router.get(
+@_hidden.get(
     "/users/{user_id}/availability",
     response_model=AvailabilityResponse,
     summary="Availability of a coach",
     operation_id="admin_coach_availability",
-    responses=error_responses(*_COMMON_ERRORS, ErrorCode.NOT_FOUND),
+    responses=error_responses(ErrorCode.NOT_FOUND),
 )
 async def coach_availability(
     user_id: UUID,
@@ -121,6 +123,9 @@ async def coach_availability(
     service: Annotated[AvailabilityService, Depends(get_availability_service)],
 ) -> AvailabilityResponse:
     return to_availability_response(await service.get_coach_week(user_id))
+
+
+router.include_router(_hidden)
 
 
 @router.patch(
