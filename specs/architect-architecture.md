@@ -508,7 +508,8 @@ child's profile data is kept; only parent erasure removes it today, which also e
 **Tenancy rules**
 
 - A player context comes from an active link on the own profile, or for a child login on the profile it logs in as.
-  Links on dependents alone give the parent no context (P2-D11). A coach context comes from the active coach row. The
+  Links on dependents alone give the parent no context (P2-D11). Redemption links only the listed profiles, so a parent
+  who wants a context must list the own profile (changed 2026-12-29). A coach context comes from the active coach row. The
   trainer user must be `active`. `TenantContextService` is the single place that decides this.
 - Tenant routes take `trainer_id` from `require_tenant_scope` only. Another tenant's row is `404`.
 - Occupancy-creating paths lock the trainer row `FOR SHARE` (TASK-002 R-02). Anonymous redemption locks trainer, then
@@ -534,11 +535,21 @@ child's profile data is kept; only parent erasure removes it today, which also e
 
 | Port (`core/ports.py`) | Production adapter today | Rule for a real adapter |
 |:---|:---|:---|
-| `ObjectStorage` | `UnconfiguredObjectStorage`: I/O raises `502 NOT_AVAILABLE`, `url_for` returns `None` (P2-D5) | a presigned upload must not overwrite an existing object; raise `ObjectStorageError` on failure |
-| `RsvpGateway` | `NoCommitmentsRsvpGateway` (P2-D6) | called with no DB lock held, bounded to 3 s by `CommitmentGuard` |
+| `ObjectStorage` | `S3ObjectStorage` when `S3_BUCKET` is set, else `UnconfiguredObjectStorage` (`502 NOT_AVAILABLE`) | a presigned upload must not overwrite an existing object; raise `ObjectStorageError` on failure |
+| `RsvpGateway` | `NoCommitmentsRsvpGateway`; `LocalRsvpGateway` outside production | returns blocking RSVP ids; called with no DB lock held, bounded to 3 s by `CommitmentGuard` |
 
-Adapters present in `src/integrations/` are `arq_queue.py`, `console_email.py` and `stub_gateways.py`. The
-`smtp_email` and `s3_storage` modules named in the core decisions above are not written yet.
+Adapters present in `src/integrations/` are `arq_queue.py`, `console_email.py`, `s3_storage.py`,
+`local_commerce.py` and `stub_gateways.py`. The `smtp_email` module named in the core decisions above is not written yet.
+
+**Local commerce adapter** (`ENVIRONMENT != production`; a ledger that moves no money)
+
+- `LocalPurchaseGateway` and `LocalRsvpGateway` use their own sessions. `approval_id` is the idempotency key; `cancel`
+  writes a tombstone so a late `complete` cannot book.
+- `rsvps` has **no foreign keys**: the adapter inserts while the caller holds `FOR UPDATE` on the parent user, and an
+  FK check would wait on that lock until the gateway timeout.
+- An approve holds two pooled connections (request and adapter). With the default pool (5 + 10 overflow), more than
+  about 7 concurrent approves in one process wait. Accepted for a stand-in.
+- The gate fails open: `ENVIRONMENT` defaults to `local`, so a production deployment must set it to `production`.
 
 **Avatar storage and purge (OI-03.1)**
 
@@ -575,7 +586,7 @@ The parent row stays locked during the gateway call (bounded to 5 s).
 
 | Port | Rule | Until the adapter exists |
 |:---|:---|:---|
-| `PurchaseGateway` (Epic-02/05) | `complete` idempotent by `approval_id`; does not use the caller's database session; `PurchaseNotChargedError` only when nothing can have been charged; after `cancel` answers `NOT_CHARGED`, `complete` must refuse | approve is `502`, deny works |
+| `PurchaseGateway` (Epic-02/05; local ledger outside production) | `complete` idempotent by `approval_id`; does not use the caller's database session; `PurchaseNotChargedError` only when nothing can have been charged; after `cancel` answers `NOT_CHARGED`, `complete` must refuse | approve is `502`, deny works |
 | `CampSubmissionReader` (Epic-08) | the payload is undefined, so it only answers whether a submission is readable; registration still refuses (P4-D9) | `502` |
 | `ObjectStorage.read` / `write` | `read` returns at most `max_bytes`; keys under `uploads/` are never public; `avatars/` holds unvalidated bytes until confirm, so no public read of that prefix (`url_for` returns an expiring signed URL for a confirmed avatar); serve SVG with `Content-Security-Policy: default-src 'none'`; a presigned upload cannot overwrite | logo upload is `502`, `logo_url` is `null` |
 
@@ -719,8 +730,8 @@ row is still the limit then, the next step is to derive `use_count` from `share_
 
 #### G-5. Boundaries that expose less
 
-- `RsvpGateway` returns a **count** (`count_future_paid_commitments(...) -> int`), not RSVP ids. Only the count is
-  published (GAP-D5), so ids would cross the Epic-02 boundary unused.
+- `RsvpGateway` returns the blocking RSVP **ids** (`future_paid_commitment_ids`), published with the count
+  (changed 2026-12-29; replaces the count-only rule GAP-D5).
 - `COACH_ALREADY_ASSIGNED` names the trainer only to the coach concerned (redemption), never to the inviting trainer.
 - A dependent's inherited `share_link_id` (GAP-D6) records origin, not a redemption. Conversion figures come from
   `share_link_events` and `use_count`, never from counting `trainer_player_links`.
@@ -765,7 +776,7 @@ Rollback: 0007 downgrades cleanly but loses `objects_purged_at` and `last_purge_
 - **CONFIRM (DPO):** a `user_erasures` row, with its email hash, stays past `legal_retention_until` until the user's files
   are purged (G-1). Without an `ObjectStorage` adapter this is every row.
 - **API spec deltas (`/api-designer`):** listed in plan Task 11.
-- OI-03.1 is closed when Task 1 ships; a real `ObjectStorage` adapter is still missing.
+- OI-03.1 is closed when Task 1 ships; the `ObjectStorage` adapter is `s3_storage.py`.
 
 ### [TASK-001] Admin coach availability and generated OpenAPI error codes (2026-12-28)
 
