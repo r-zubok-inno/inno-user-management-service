@@ -120,6 +120,7 @@ class ErasureService:
             await self._erasure.scrub_reasons(user_ids)  # D-10
             await self._erasure.scrub_approvals(user_ids)
             await self._erasure.delete_availability([p.id for p in profiles], user_ids)
+            await self._erasure.delete_payment_methods(user_ids)
             dependents = sum(1 for profile in profiles if profile.is_dependent)
             self._audit.record(
                 "user.erased",

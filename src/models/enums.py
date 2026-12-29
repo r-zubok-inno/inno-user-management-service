@@ -59,3 +59,8 @@ class ApprovalStatus(StrEnum):
     APPROVED = "approved"
     DENIED = "denied"
     EXPIRED = "expired"
+
+
+class RsvpStatus(StrEnum):
+    CONFIRMED = "confirmed"
+    CANCELLED = "cancelled"

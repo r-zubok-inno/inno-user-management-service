@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from datetime import date, datetime
 from typing import Any, cast
 from uuid import UUID
@@ -15,6 +16,7 @@ from sqlalchemy import (
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.models.approvals import IdempotencyKey, PurchaseApproval
+from src.models.commerce import PaymentMethod
 from src.models.enums import ApprovalStatus, AvailabilitySubject, LinkStatus
 from src.models.identity import ImpersonationSession, OneTimeToken, UserErasure, UserStatusChange
 from src.models.profiles import (
@@ -105,6 +107,11 @@ class ErasureRepository:
             .where(TrainerPlayerLink.player_profile_id.in_(profile_ids))
             .values(status=LinkStatus.INACTIVE)
             .execution_options(synchronize_session=False)
+        )
+
+    async def delete_payment_methods(self, user_ids: Sequence[UUID]) -> None:
+        await self._session.execute(
+            delete(PaymentMethod).where(PaymentMethod.user_id.in_(user_ids))
         )
 
     async def delete_availability(self, profile_ids: list[UUID], user_ids: list[UUID]) -> None:

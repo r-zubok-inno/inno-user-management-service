@@ -231,7 +231,8 @@ async def clean_committed_data(migrated_engine: AsyncEngine) -> AsyncIterator[No
 async def _truncate(connection: AsyncConnection) -> None:
     await connection.execute(
         text(
-            "TRUNCATE idempotency_keys, purchase_approvals, audit_log, user_erasures, "
+            "TRUNCATE rsvps, payment_methods, events, idempotency_keys, purchase_approvals, "
+            "audit_log, user_erasures, "
             "impersonation_sessions, user_status_changes, "
             "availability_windows, share_link_events, trainer_player_links, "
             "share_links, player_profiles, coach_profiles, trainer_profiles, one_time_tokens, "

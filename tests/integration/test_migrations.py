@@ -15,6 +15,7 @@ from src.db.base import Base
 from src.models import (  # noqa: F401  (register tables on Base.metadata)
     approvals,
     audit,
+    commerce,
     identity,
     profiles,
 )
@@ -44,6 +45,9 @@ _EXPECTED_TABLES = {
     "user_status_changes",
     "purchase_approvals",
     "idempotency_keys",
+    "events",
+    "rsvps",
+    "payment_methods",
 }
 _INSERT_USER = text(
     "INSERT INTO users (id, email, password_hash, role, status) "
