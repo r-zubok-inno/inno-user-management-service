@@ -1,5 +1,8 @@
+from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from src.core.availability import Window, has_overlap
 from src.core.errors import DomainError, ErrorCode
@@ -25,6 +28,14 @@ class Week:
     windows: list[AvailabilityWindow]
 
 
+@dataclass(frozen=True)
+class AvailabilitySchedule:
+    """A subject's weekly windows: wall clock in `timezone`."""
+
+    timezone: str
+    windows: Sequence[Window]
+
+
 class AvailabilityService:
     def __init__(
         self,
@@ -40,6 +51,33 @@ class AvailabilityService:
         self._players = players
         self._coaches = coaches
         self._users = users
+
+    @staticmethod
+    def check_conflict(subject: AvailabilitySchedule, start: datetime, end: datetime) -> bool:
+        """FR-042, pure. `start` and `end` are aware, in the event's timezone.
+
+        True when [start, end) overlaps an unavailable window or is not fully covered by
+        available ones. Comparison is on instants: windows come from the subject's zone.
+        """
+        if start.utcoffset() is None or end.utcoffset() is None:
+            raise ValueError("start and end must be timezone aware")
+        # UTC first: same-zone datetimes compare by wall clock, which is wrong across DST.
+        begins, ends = start.astimezone(UTC), end.astimezone(UTC)
+        if begins >= ends:
+            raise ValueError("start must be before end")
+        spans = _spans(subject, begins, ends)
+        if any(not free and low < ends and begins < high for low, high, free in spans):
+            return True
+        covered_until = begins
+        for low, high, free in spans:
+            if not free:
+                continue
+            if low > covered_until:
+                break
+            covered_until = max(covered_until, high)
+            if covered_until >= ends:
+                return False
+        return True
 
     async def get_own(self, user_id: UUID, role: Role) -> Week:
         async with self._uow.begin():
@@ -132,3 +170,25 @@ def _check_windows(windows: list[Window]) -> None:
 
 def _not_found() -> DomainError:
     return DomainError(ErrorCode.NOT_FOUND, "Not found.")
+
+
+def _spans(
+    subject: AvailabilitySchedule, begins: datetime, ends: datetime
+) -> list[tuple[datetime, datetime, bool]]:
+    """Windows as dated UTC spans around the slot, ordered by start."""
+    zone = ZoneInfo(subject.timezone)
+    day = begins.astimezone(zone).date() - timedelta(days=1)
+    last = ends.astimezone(zone).date() + timedelta(days=1)
+    spans: list[tuple[datetime, datetime, bool]] = []
+    while day <= last:
+        spans.extend(
+            (
+                datetime.combine(day, window.start_time, zone).astimezone(UTC),
+                datetime.combine(day, window.end_time, zone).astimezone(UTC),
+                window.is_available,
+            )
+            for window in subject.windows
+            if window.weekday == day.weekday()
+        )
+        day += timedelta(days=1)
+    return sorted(spans)
