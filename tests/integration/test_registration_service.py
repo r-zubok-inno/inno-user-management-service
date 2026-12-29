@@ -261,8 +261,8 @@ async def test__redeem__links_own_and_dependent_profiles_once(
     child = await create_player_profile(db_session, parent, display_name="Kid", is_dependent=True)
     service = builder.registration()
 
-    first = await _redeem(service, static_link, parent, (child.id,))
-    second = await _redeem(service, static_link, parent, (child.id,))
+    first = await _redeem(service, static_link, parent, (own.id, child.id))
+    second = await _redeem(service, static_link, parent, (own.id, child.id))
 
     assert (first.trainer_id, first.linked_player_profile_ids, first.already_linked) == (
         trainer.id,
@@ -271,6 +271,39 @@ async def test__redeem__links_own_and_dependent_profiles_once(
     )
     assert (second.linked_player_profile_ids, second.already_linked) == ([], True)
     assert await _use_count(db_session, static_link.id) == 1
+
+
+async def test__redeem__links_only_the_listed_profiles(
+    db_session: AsyncSession,
+    builder: ServiceBuilder,
+    static_link: ShareLink,
+    hasher: PasswordHasher,
+) -> None:
+    parent = await create_user(db_session, hasher, email_verified=True)
+    await create_player_profile(db_session, parent)
+    child = await create_player_profile(db_session, parent, display_name="Kid", is_dependent=True)
+
+    result = await _redeem(builder.registration(), static_link, parent, (child.id,))
+
+    links = await _rows(db_session, TrainerPlayerLink)
+    assert result.linked_player_profile_ids == [child.id]
+    assert [link.player_profile_id for link in links] == [child.id]
+
+
+async def test__redeem__parent_with_dependents_must_list_profiles(
+    db_session: AsyncSession,
+    builder: ServiceBuilder,
+    static_link: ShareLink,
+    hasher: PasswordHasher,
+) -> None:
+    parent = await create_user(db_session, hasher, email_verified=True)
+    await create_player_profile(db_session, parent, display_name="Kid", is_dependent=True)
+
+    with raises(DomainError) as refused:
+        await _redeem(builder.registration(), static_link, parent)
+
+    assert refused.value.code is ErrorCode.VALIDATION_ERROR
+    assert await _rows(db_session, TrainerPlayerLink) == []
 
 
 async def test__redeem__reactivates_an_ended_link(

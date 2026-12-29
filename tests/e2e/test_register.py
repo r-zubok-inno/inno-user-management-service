@@ -13,7 +13,14 @@ from src.models.profiles import ShareLink
 from tests.conftest import STRONG_PASSWORD
 from tests.e2e.conftest import bearer, login
 from tests.fakes.camps import FakeCampSubmissionReader
-from tests.helpers import create_admin, create_share_link, create_trainer, create_user, read
+from tests.helpers import (
+    create_admin,
+    create_player_profile,
+    create_share_link,
+    create_trainer,
+    create_user,
+    read,
+)
 
 pytestmark = mark.integration
 
@@ -67,6 +74,26 @@ async def test__register__signed_in_player_gets_200_without_a_body(
     assert response.status_code == HTTPStatus.OK, response.text
     assert (body["trainer_id"], body["already_linked"]) == (str(trainer.id), False)
     assert len(body["linked_player_profile_ids"]) == 1
+
+
+async def test__register__signed_in_parent_must_list_owned_profiles(
+    client: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher, link: ShareLink
+) -> None:
+    parent = await create_user(db_session, hasher, email_verified=True)
+    await create_player_profile(db_session, parent, display_name="Kid", is_dependent=True)
+    tokens = await login(client, "player@example.com")
+    headers = bearer(tokens["access_token"])
+    params = {"share_code": link.code}
+
+    empty = await client.post(_URL, params=params, headers=headers, json={"player_profile_ids": []})
+    omitted = await client.post(_URL, params=params, headers=headers)
+    foreign = await client.post(
+        _URL, params=params, headers=headers, json={"player_profile_ids": [str(uuid4())]}
+    )
+
+    assert empty.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+    assert omitted.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+    assert foreign.status_code == HTTPStatus.NOT_FOUND
 
 
 async def test__register__existing_email_is_409_with_the_next_action(
