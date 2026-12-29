@@ -5,6 +5,10 @@ from pydantic import SecretStr, ValidationError
 from pytest import mark, raises
 
 from src.core.config import Settings
+from src.integrations.s3_storage import S3ObjectStorage, build_object_storage
+from src.integrations.stub_gateways import UnconfiguredObjectStorage
+from tests.conftest import START
+from tests.fakes.clock import FrozenClock
 
 _VALID: dict[str, str] = {
     "database_url": "postgresql+asyncpg://user:pw@localhost/db",
@@ -61,3 +65,25 @@ def test__settings__erasure_retention_years_outside_1_to_10_is_rejected(years: i
 
 def _build(values: dict[str, str]) -> Settings:
     return Settings(_env_file=None, **cast("dict[str, Any]", values))
+
+
+def test__settings__bucket_requires_a_public_base_url() -> None:
+    with raises(ValidationError):
+        _build(_VALID | {"s3_bucket": "identity"})
+
+
+def test__object_storage__is_refusing_without_a_bucket() -> None:
+    storage = build_object_storage(_build(_VALID), FrozenClock(START))
+
+    assert isinstance(storage, UnconfiguredObjectStorage)
+
+
+def test__object_storage__is_s3_with_a_bucket() -> None:
+    settings = _build(
+        _VALID | {"s3_bucket": "identity", "s3_public_base_url": "https://cdn.example.com"}
+    )
+
+    storage = build_object_storage(settings, FrozenClock(START))
+
+    assert isinstance(storage, S3ObjectStorage)
+    assert storage.url_for("logos/a.png") == "https://cdn.example.com/logos/a.png"

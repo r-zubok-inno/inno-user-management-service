@@ -1,7 +1,8 @@
 from datetime import timedelta
 from functools import lru_cache
+from typing import Self
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _MIN_SECRET_LENGTH = 32
@@ -37,6 +38,15 @@ class Settings(BaseSettings):
     erasure_retention_years: int = Field(default=7, ge=1, le=10)
     principal_cache_ttl_seconds: int = 30
 
+    # Object storage. Without a bucket every storage call is refused.
+    s3_bucket: str | None = None
+    s3_region: str = "us-east-1"
+    s3_endpoint_url: str | None = None
+    s3_public_endpoint_url: str | None = None
+    s3_public_base_url: str | None = None
+    s3_access_key_id: SecretStr | None = None
+    s3_secret_access_key: SecretStr | None = None
+
     argon2_time_cost: int = 3
     argon2_memory_cost_kib: int = 65536
     argon2_parallelism: int = 4
@@ -55,6 +65,12 @@ class Settings(BaseSettings):
         if len(secret.get_secret_value()) < _MIN_SALT_LENGTH:
             raise ValueError(f"must be at least {_MIN_SALT_LENGTH} characters")
         return secret
+
+    @model_validator(mode="after")
+    def _check_s3(self) -> Self:
+        if self.s3_bucket and not self.s3_public_base_url:
+            raise ValueError("s3_public_base_url is required when s3_bucket is set")
+        return self
 
     @property
     def impersonation_ttl(self) -> timedelta:
