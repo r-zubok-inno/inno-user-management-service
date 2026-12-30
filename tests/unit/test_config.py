@@ -3,12 +3,23 @@ from typing import Any, cast
 
 from pydantic import SecretStr, ValidationError
 from pytest import mark, raises
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.config import Settings
+from src.integrations.local_commerce import (
+    LocalPurchaseGateway,
+    LocalRsvpGateway,
+    build_commerce_gateways,
+)
 from src.integrations.s3_storage import S3ObjectStorage, build_object_storage
-from src.integrations.stub_gateways import UnconfiguredObjectStorage
+from src.integrations.stub_gateways import (
+    NoCommitmentsRsvpGateway,
+    UnavailablePurchaseGateway,
+    UnconfiguredObjectStorage,
+)
 from tests.conftest import START
 from tests.fakes.clock import FrozenClock
+from tests.fakes.session import borrow
 
 _VALID: dict[str, str] = {
     "database_url": "postgresql+asyncpg://user:pw@localhost/db",
@@ -87,3 +98,30 @@ def test__object_storage__is_s3_with_a_bucket() -> None:
 
     assert isinstance(storage, S3ObjectStorage)
     assert storage.url_for("logos/a.png") == "https://cdn.example.com/logos/a.png"
+
+
+def test__settings__local_commerce_is_off_by_default() -> None:
+    assert _build(_VALID).local_commerce_enabled is False
+
+
+@mark.parametrize("environment", ["production", "Production", "prod"])
+def test__settings__local_commerce_is_refused_in_production(environment: str) -> None:
+    with raises(ValidationError):
+        _build({**_VALID, "environment": environment, "local_commerce_enabled": "true"})
+
+
+@mark.parametrize(
+    ("enabled", "rsvp_type", "purchases_type"),
+    [
+        ("true", LocalRsvpGateway, LocalPurchaseGateway),
+        ("false", NoCommitmentsRsvpGateway, UnavailablePurchaseGateway),
+    ],
+)
+def test__commerce_gateways__follow_the_opt_in(
+    enabled: str, rsvp_type: type, purchases_type: type
+) -> None:
+    settings = _build(_VALID | {"local_commerce_enabled": enabled})
+
+    rsvp, purchases = build_commerce_gateways(settings, borrow(AsyncSession()), FrozenClock(START))
+
+    assert (type(rsvp), type(purchases)) == (rsvp_type, purchases_type)

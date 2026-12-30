@@ -4,7 +4,13 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Response
 
-from src.api.deps import Principal, TenantScope, require_role, require_tenant_scope
+from src.api.deps import (
+    Principal,
+    RequestContextDep,
+    TenantScope,
+    require_role,
+    require_tenant_scope,
+)
 from src.api.providers import get_event_service, get_rsvp_service
 from src.api.v1.common.pagination import PageDep
 from src.api.v1.common.responses import error_responses
@@ -66,8 +72,11 @@ async def rsvp_event(
     principal: Annotated[Principal, Depends(require_role(Role.PLAYER))],
     scope: Annotated[TenantScope, Depends(require_tenant_scope)],
     service: Annotated[RsvpService, Depends(get_rsvp_service)],
+    ctx: RequestContextDep,
 ) -> RsvpPending | RsvpConfirmed:
-    outcome = await service.request(principal.user_id, scope.trainer_id, event_id)
+    outcome = await service.request(
+        principal.user_id, scope.trainer_id, event_id, act_user_id=principal.act, ctx=ctx
+    )
     if outcome.approval is None:
         return RsvpConfirmed(
             event_id=outcome.event_id,

@@ -3,17 +3,24 @@ from datetime import timedelta
 from http import HTTPStatus
 
 from httpx import AsyncClient
-from pytest import mark
+from pytest import mark, raises
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.core.errors import DomainError, ErrorCode
 from src.core.ports import JobName
 from src.core.security import PasswordHasher
+from src.models.enums import LinkStatus, UserStatus
 from src.models.identity import User
+from src.models.profiles import TrainerPlayerLink
+from src.services.events import NewEvent
+from src.services.factory import ServiceBuilder, ServiceDeps
 from tests.e2e.conftest import bearer, login
 from tests.fakes.clock import FrozenClock
 from tests.fakes.purchases import FakePurchaseGateway
 from tests.fakes.queue import InMemoryJobQueue
 from tests.helpers import (
+    audit_rows,
     create_event,
     create_player_profile,
     create_trainer,
@@ -69,8 +76,9 @@ async def test__events__trainer_creates_an_event(
         {"price_cents": None},
         {"timezone": "Mars/Olympus"},
         {"starts_at": "2026-12-20T16:00:00"},
+        {"starts_at": "2026-12-01T16:00:00+03:00"},
     ],
-    ids=["empty_span", "both_prices", "no_price", "unknown_zone", "naive_time"],
+    ids=["empty_span", "both_prices", "no_price", "unknown_zone", "naive_time", "past_start"],
 )
 async def test__events__invalid_event_is_422(
     change: dict[str, str | int | None],
@@ -196,6 +204,85 @@ async def test__rsvp__unavailable_event_is_refused(
     response = await client.post(url, headers=family.parent)
 
     assert response.status_code == status, response.text
+
+
+async def test__events__upcoming_are_ordered_by_start_across_pages(
+    client: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher, clock: FrozenClock
+) -> None:
+    family = await _family(client, db_session, hasher, clock)
+    later = await create_event(db_session, family.trainer, starts_at=clock.now() + timedelta(2))
+    sooner = await create_event(db_session, family.trainer, starts_at=clock.now() + timedelta(1))
+    expected = [str(sooner.id), str(later.id)]
+
+    first = (await client.get(_EVENTS, params={"limit": 1}, headers=family.parent)).json()
+    second = (
+        await client.get(
+            _EVENTS, params={"limit": 1, "cursor": first["next_cursor"]}, headers=family.parent
+        )
+    ).json()
+
+    assert [item["id"] for item in first["items"] + second["items"]] == expected
+
+
+async def test__events__creation_is_audited(
+    client: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher
+) -> None:
+    trainer = await create_trainer(db_session, hasher)
+    trainer_id = trainer.id
+    headers = bearer((await login(client, trainer.email))["access_token"])
+
+    created = (await client.post(_TRAINER_EVENTS, json=_NEW, headers=headers)).json()
+    rows = await audit_rows(db_session, "event.created")
+
+    assert [(row.actor_user_id, str(row.target_id)) for row in rows] == [
+        (trainer_id, created["id"])
+    ]
+
+
+async def test__rsvp__link_ended_before_the_charge_books_nothing(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    clock: FrozenClock,
+    purchases: FakePurchaseGateway,
+) -> None:
+    family = await _family(client, db_session, hasher, clock)
+    url = await _rsvp_url(db_session, family, clock)
+    async with db_session.begin():
+        await db_session.execute(update(TrainerPlayerLink).values(status=LinkStatus.INACTIVE))
+
+    response = await client.post(url, headers=family.parent)
+
+    assert response.status_code == HTTPStatus.NOT_FOUND, response.text
+    assert purchases.calls == []
+
+
+async def test__events__a_deactivated_trainer_cannot_create(
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    service_deps: ServiceDeps,
+    clock: FrozenClock,
+) -> None:
+    """The route guards answer first over HTTP; this covers a status change after them."""
+    trainer = await create_trainer(db_session, hasher, status=UserStatus.INACTIVE)
+    service = ServiceBuilder(
+        session=db_session, queue=InMemoryJobQueue(), deps=service_deps
+    ).events()
+    starts_at = clock.now() + timedelta(days=1)
+    new = NewEvent(
+        title="Junior drills",
+        starts_at=starts_at,
+        ends_at=starts_at + timedelta(hours=1),
+        timezone="UTC",
+        price_cents=2500,
+        token_price=None,
+    )
+
+    with raises(DomainError) as refused:
+        await service.create(trainer.id, new)
+
+    assert refused.value.code is ErrorCode.NOT_FOUND
+    assert await audit_rows(db_session, "event.created") == []
 
 
 async def _family(

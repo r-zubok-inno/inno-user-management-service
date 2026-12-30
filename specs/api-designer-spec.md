@@ -101,7 +101,7 @@ Token failures (`401`) never say which check failed, except the specified codes.
 | `INVALID_AGE` | 422 | dependent age outside 1-18 |
 | `OVERLAPPING_WINDOWS` | 422 | availability overlap (service check or GiST) |
 | `WEAK_PASSWORD` | 422 | policy D-05 (`details[]` carries zxcvbn feedback keys, no password echo) |
-| `UPLOAD_REJECTED` | 422 | confirm: size/type/virus-scan/SVG sanitiser failure |
+| `UPLOAD_REJECTED` | 422 | confirm: size/type/virus-scan/SVG sanitiser failure (no scanner is wired in yet) |
 | `IDEMPOTENCY_KEY_REUSED` | 422 | same key, different payload |
 | `RATE_LIMITED` | 429 | any limit; `Retry-After` header |
 | `NOT_AVAILABLE` | 502 | cross-epic gateway stub (Epic-02/05/08) or booking service failure; object storage not configured, failed or timed out; purchase not confirmed; camp registration (`camp_submission_id`) until Epic-08; player removal when links keep changing (retry) |
@@ -831,7 +831,7 @@ Upload request: `UploadUrlRequest` shape with `content_type: LogoContentType`, `
 
 | Type | Rule |
 |:---|:---|
-| all | at most 2 MiB (2 097 152 bytes); virus scan is clean; content matches the type declared at upload-url |
+| all | at most 2 MiB (2 097 152 bytes); virus scan is clean (no scanner is wired in yet, so every file passes); content matches the type declared at upload-url |
 | PNG, WebP | header declares a width and height from 1 to 4 096 px; animation (APNG, animated WebP) is refused |
 | SVG | passes the sanitiser below |
 
@@ -1045,25 +1045,25 @@ Access token claims: `sub=target`, `act=admin`, `exp <= 60 min`, `jti`. The refr
 
 ## Module: Events and payment methods (`src/api/v1/events/`, `src/api/v1/me/payment_methods.py`)
 
-A minimal slice until Epic-02 and Epic-05. Outside production a local ledger adapter records bookings and **moves no money**; production keeps the refusing stubs.
+A minimal slice until Epic-02 and Epic-05. With `LOCAL_COMMERCE_ENABLED=true` a local ledger adapter records bookings and **moves no money**; otherwise the refusing stubs stay. Event creation, direct bookings and payment method changes write an audit row.
 
 ### [TASK-001] POST /trainer/events  and  GET /events (2026-12-29)
 
 **Roles:** trainer creates; player (including a child login) lists the upcoming events of the current trainer.
-`CreateEvent`: `title` (1-120), `starts_at`, `ends_at` (aware, end after start), `timezone` (IANA), exactly one of `price_cents` and `token_price`.
-**Response:** `201 EventResponse` (`id`, `trainer_id` and the fields above); `200 CursorPage[EventResponse]`.
+`CreateEvent`: `title` (1-120), `starts_at`, `ends_at` (aware, end after start; `starts_at` in the future, else `422`), `timezone` (IANA), exactly one of `price_cents` and `token_price`.
+**Response:** `201 EventResponse` (`id`, `trainer_id` and the fields above); `200 CursorPage[EventResponse]`, ordered by `starts_at`.
 **Status codes:** 200/201; 401; 403; 404; 422.
 
 ### [TASK-001] POST /events/{event_id}/rsvp (2026-12-29)
 
 **Roles:** player. This is the purchase call. No request body.
 **Response:** `202 {approval_id, status: "pending", expires_at}` for a child login whose purchase needs approval (a repeat returns the same approval); `201 {event_id, player_profile_id, status: "confirmed"}` for an adult, or for a child spending tokens with `token_spend_requires_approval=false`.
-**Status codes:** 201; 202; 401; 403 `FORBIDDEN`, `EMAIL_NOT_VERIFIED`; 404; 409 `INVALID_STATE_TRANSITION` (event started or already booked); 502 `NOT_AVAILABLE`.
+**Status codes:** 201; 202; 401; 403 `FORBIDDEN`, `EMAIL_NOT_VERIFIED`; 404; 409 `INVALID_STATE_TRANSITION` (event started, already booked through an approval, or parent approval turned on during the request, where a repeat returns `202`; repeating a direct booking returns `201` again); 502 `NOT_AVAILABLE`.
 There is no cancel endpoint: a player with a future paid RSVP cannot be unlinked until the event starts.
 
 ### [TASK-001] GET, POST /me/payment-methods, DELETE /me/payment-methods/{method_id} (2026-12-29)
 
-**Roles:** adult player only; a child login gets `403 CHILD_FORBIDDEN`.
+**Roles:** adult player only; a child login gets `403 CHILD_FORBIDDEN`; POST under impersonation is `403 IMPERSONATION_FORBIDDEN`.
 `AddPaymentMethod`: `provider_token` matching `^pm_[A-Za-z0-9]{8,64}$`; card numbers are refused and never echoed. `PaymentMethodResponse`: `id`, `created_at`.
 **Status codes:** GET 200; POST 201, or 200 when the token is already stored; DELETE 204; 401; 403; 404; 422. DELETE deactivates the row; erasure deletes it.
 

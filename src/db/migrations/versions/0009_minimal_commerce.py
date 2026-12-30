@@ -54,7 +54,7 @@ def upgrade() -> None:
             ondelete="RESTRICT",
         ),
     )
-    op.create_index("ix_events_trainer_created", "events", ["trainer_id", "created_at"])
+    op.create_index("ix_events_trainer_starts", "events", ["trainer_id", "starts_at", "id"])
 
     # No foreign keys: see `Rsvp`.
     op.create_table(

@@ -189,6 +189,7 @@ class ServiceBuilder:
             uow=self._uow(),
             events=EventRepository(self._session),
             users=UserRepository(self._session),
+            audit=self._audit(),
             clock=self._deps.clock,
         )
 
@@ -200,6 +201,7 @@ class ServiceBuilder:
             users=UserRepository(self._session),
             approvals=self.approvals(),
             purchases=self._deps.purchases,
+            audit=self._audit(),
             clock=self._deps.clock,
         )
 
@@ -208,6 +210,7 @@ class ServiceBuilder:
             uow=self._uow(),
             methods=PaymentMethodRepository(self._session),
             users=UserRepository(self._session),
+            audit=self._audit(),
         )
 
     def players(self) -> PlayerService:

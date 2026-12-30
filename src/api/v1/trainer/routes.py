@@ -117,8 +117,12 @@ async def coach_availability(
 )
 async def create_event(
     body: CreateEvent,
+    principal: Annotated[Principal, Depends(require_role(Role.TRAINER))],
     scope: _ScopeDep,
+    ctx: RequestContextDep,
     service: Annotated[EventService, Depends(get_event_service)],
 ) -> EventResponse:
-    event = await service.create(scope.trainer_id, NewEvent(**body.model_dump()))
+    event = await service.create(
+        scope.trainer_id, NewEvent(**body.model_dump()), act_user_id=principal.act, ctx=ctx
+    )
     return EventResponse.model_validate(event)

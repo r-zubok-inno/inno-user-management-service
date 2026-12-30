@@ -28,11 +28,12 @@ Object storage is S3-compatible: `S3_BUCKET`, `S3_PUBLIC_BASE_URL` (required wit
 - lifecycle expiry on `uploads/`;
 - `Content-Security-Policy: default-src 'none'` on SVG responses, set at the CDN or proxy (S3 cannot set it).
 
-No virus scanner is wired in.
+No virus scanner is wired in: with `S3_BUCKET` set, uploads are accepted unscanned and startup logs
+`storage.virus_scan_disabled`.
 
-Purchases: unless `ENVIRONMENT=production`, a local ledger adapter confirms bookings and **moves no money**. It is off
-in production, where approving a purchase or booking returns `502 NOT_AVAILABLE`. The default `ENVIRONMENT` is
-`local`, so set it explicitly in any deployment. No camp service exists: registering with `camp_submission_id`
+Purchases: with `LOCAL_COMMERCE_ENABLED=true` a local ledger adapter confirms bookings and **moves no money**. It is
+off by default, and the service refuses to start with it when `ENVIRONMENT` is `production` or `prod`. Without it,
+approving a purchase or booking returns `502 NOT_AVAILABLE`. No camp service exists: registering with `camp_submission_id`
 returns `502 NOT_AVAILABLE`.
 
 The worker (`arq`) must run for email and cleanup. Email goes to `ConsoleEmailSender` only: no mail

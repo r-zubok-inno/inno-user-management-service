@@ -7,9 +7,18 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.core.config import Settings
 from src.core.errors import ErrorCode
-from src.core.ports import EVENT_RSVP, ChargeState, Clock, PurchaseNotChargedError
+from src.core.ports import (
+    EVENT_RSVP,
+    ChargeState,
+    Clock,
+    PurchaseGateway,
+    PurchaseNotChargedError,
+    RsvpGateway,
+)
 from src.db.session import SessionFactory
+from src.integrations.stub_gateways import NoCommitmentsRsvpGateway, UnavailablePurchaseGateway
 from src.models.commerce import Event, Rsvp
 from src.models.enums import RsvpStatus
 
@@ -95,6 +104,15 @@ class LocalRsvpGateway:
         )
         async with self._sessions() as session:
             return list((await session.execute(statement)).scalars())
+
+
+def build_commerce_gateways(
+    settings: Settings, sessions: SessionFactory, clock: Clock
+) -> tuple[RsvpGateway, PurchaseGateway]:
+    """The local adapters move no money: without the explicit opt-in the refusing stubs stay."""
+    if not settings.local_commerce_enabled:
+        return NoCommitmentsRsvpGateway(), UnavailablePurchaseGateway()
+    return LocalRsvpGateway(sessions, clock), LocalPurchaseGateway(sessions, clock)
 
 
 async def _by_approval(session: AsyncSession, approval_id: UUID) -> Rsvp | None:

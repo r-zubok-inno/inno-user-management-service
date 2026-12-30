@@ -16,6 +16,7 @@ from src.core.context import RequestContext
 from src.core.ports import JobName
 from src.core.security import PasswordHasher, decrypt_delivery
 from src.models.approvals import PurchaseApproval
+from src.models.audit import AuditLog
 from src.models.commerce import Event as CommerceEvent
 from src.models.enums import (
     ApprovalStatus,
@@ -346,3 +347,9 @@ async def create_event(
     async with session.begin():
         session.add(event)
     return event
+
+
+async def audit_rows(session: AsyncSession, action: str) -> list[AuditLog]:
+    async with session.begin():
+        result = await session.execute(select(AuditLog).where(AuditLog.action == action))
+    return list(result.scalars())

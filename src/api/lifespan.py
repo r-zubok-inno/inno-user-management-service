@@ -13,13 +13,9 @@ from src.core.logging import configure_logging
 from src.core.security import AccessTokenCodec, PasswordHasher
 from src.db.session import create_engine, create_session_factory
 from src.integrations.arq_queue import ArqJobQueue
-from src.integrations.local_commerce import LocalPurchaseGateway, LocalRsvpGateway
+from src.integrations.local_commerce import build_commerce_gateways
 from src.integrations.s3_storage import build_object_storage
-from src.integrations.stub_gateways import (
-    NoCommitmentsRsvpGateway,
-    UnavailableCampSubmissionReader,
-    UnavailablePurchaseGateway,
-)
+from src.integrations.stub_gateways import UnavailableCampSubmissionReader
 
 
 @asynccontextmanager
@@ -30,8 +26,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     engine = create_engine(settings.database_url)
     arq_pool = await create_pool(RedisSettings.from_dsn(settings.redis_url))
     session_factory = create_session_factory(engine)
-    # The local adapters move no money, so production keeps the refusing stubs.
-    local_commerce = settings.environment != "production"
+    rsvp, purchases = build_commerce_gateways(settings, session_factory, clock)
     app.state.app_state = AppState(
         settings=settings,
         session_factory=session_factory,
@@ -51,16 +46,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         ),
         job_queue_factory=lambda: ArqJobQueue(arq_pool),
         object_storage=build_object_storage(settings, clock),
-        rsvp=(
-            LocalRsvpGateway(session_factory, clock)
-            if local_commerce
-            else NoCommitmentsRsvpGateway()
-        ),
-        purchases=(
-            LocalPurchaseGateway(session_factory, clock)
-            if local_commerce
-            else UnavailablePurchaseGateway()
-        ),
+        rsvp=rsvp,
+        purchases=purchases,
         camps=UnavailableCampSubmissionReader(),
         engine=engine,
     )

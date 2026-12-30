@@ -33,7 +33,7 @@ class Event(TimestampMixin, Base):
             "AND coalesce(price_cents, token_price) > 0",
             name="price",
         ),
-        Index("ix_events_trainer_created", "trainer_id", "created_at"),
+        Index("ix_events_trainer_starts", "trainer_id", "starts_at", "id"),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid7)

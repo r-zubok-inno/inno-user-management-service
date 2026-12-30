@@ -7,6 +7,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _MIN_SECRET_LENGTH = 32
 _MIN_SALT_LENGTH = 16
+_PRODUCTION_NAMES = frozenset({"prod", "production"})
 
 
 class Settings(BaseSettings):
@@ -16,6 +17,8 @@ class Settings(BaseSettings):
     database_url: str
     redis_url: str
     frontend_base_url: str = "http://localhost:3000"
+    # Books priced seats in a local ledger that moves NO money. Refused in production.
+    local_commerce_enabled: bool = False
     # Proxies whose X-Forwarded-For is trusted for the client IP (rate limits, ip_hash). Comma list
     # of IPs/CIDRs. Never "*" in production: any caller could then spoof its IP.
     forwarded_allow_ips: str = "127.0.0.1"
@@ -70,6 +73,13 @@ class Settings(BaseSettings):
     def _check_s3(self) -> Self:
         if self.s3_bucket and not self.s3_public_base_url:
             raise ValueError("s3_public_base_url is required when s3_bucket is set")
+        return self
+
+    @model_validator(mode="after")
+    def _check_local_commerce(self) -> Self:
+        is_production = self.environment.strip().lower() in _PRODUCTION_NAMES
+        if self.local_commerce_enabled and is_production:
+            raise ValueError("local_commerce_enabled is not allowed in production")
         return self
 
     @property

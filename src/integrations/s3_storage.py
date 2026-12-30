@@ -10,6 +10,7 @@ from anyio import to_thread
 from boto3 import client as boto_client
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
+from structlog import get_logger
 
 from src.core.config import Settings
 from src.core.ports import (
@@ -24,6 +25,7 @@ from src.integrations.stub_gateways import UnconfiguredObjectStorage
 _HEAD_BYTES = 16
 _URL_TTL_SECONDS = 600
 _MISSING = frozenset({"404", "NoSuchKey", "NotFound"})
+_logger = get_logger(__name__)
 
 
 @dataclass(frozen=True)
@@ -66,23 +68,27 @@ class S3ObjectStorage:
     async def presign_upload(
         self, *, key: str, content_type: str, size_bytes: int, expires_in: timedelta
     ) -> PresignedUpload:
-        url = self._signer.generate_presigned_url(
-            "put_object",
-            Params={
-                "Bucket": self._bucket,
-                "Key": key,
-                "ContentType": content_type,
-                "ContentLength": size_bytes,
-                "IfNoneMatch": "*",
-            },
-            ExpiresIn=int(expires_in.total_seconds()),
+        # In a thread: signing may first refresh role credentials over the network.
+        url = await _call(
+            partial(
+                self._signer.generate_presigned_url,
+                "put_object",
+                Params={
+                    "Bucket": self._bucket,
+                    "Key": key,
+                    "ContentType": content_type,
+                    "ContentLength": size_bytes,
+                    "IfNoneMatch": "*",
+                },
+                ExpiresIn=int(expires_in.total_seconds()),
+            )
         )
         headers = {
             "Content-Type": content_type,
             "Content-Length": str(size_bytes),
             "If-None-Match": "*",
         }
-        return PresignedUpload(url, headers, self._clock.now() + expires_in)
+        return PresignedUpload(cast("str", url), headers, self._clock.now() + expires_in)
 
     async def describe(self, key: str) -> StoredObject | None:
         head = await _call(partial(self._client.head_object, Bucket=self._bucket, Key=key))
@@ -146,11 +152,16 @@ class S3ObjectStorage:
     def url_for(self, key: str) -> str | None:
         if not key.startswith("avatars/"):
             return f"{self._public_base_url}/{key}"
-        url = self._signer.generate_presigned_url(
-            "get_object",
-            Params={"Bucket": self._bucket, "Key": key},
-            ExpiresIn=_URL_TTL_SECONDS,
-        )
+        try:
+            url = self._signer.generate_presigned_url(
+                "get_object",
+                Params={"Bucket": self._bucket, "Key": key},
+                ExpiresIn=_URL_TTL_SECONDS,
+            )
+        except (BotoCoreError, ClientError) as exc:
+            # A missing download link must not fail the whole profile response.
+            _logger.warning("storage.signing_failed", error_type=type(exc).__name__)
+            return None
         return cast("str", url)
 
 
@@ -158,6 +169,7 @@ def build_object_storage(settings: Settings, clock: Clock) -> ObjectStorage:
     """Without a bucket every storage call is refused."""
     if settings.s3_bucket is None or settings.s3_public_base_url is None:
         return UnconfiguredObjectStorage()
+    _logger.warning("storage.virus_scan_disabled")
     key_id, secret = settings.s3_access_key_id, settings.s3_secret_access_key
     return S3ObjectStorage(
         S3StorageConfig(

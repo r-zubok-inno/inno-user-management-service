@@ -536,20 +536,24 @@ child's profile data is kept; only parent erasure removes it today, which also e
 | Port (`core/ports.py`) | Production adapter today | Rule for a real adapter |
 |:---|:---|:---|
 | `ObjectStorage` | `S3ObjectStorage` when `S3_BUCKET` is set, else `UnconfiguredObjectStorage` (`502 NOT_AVAILABLE`) | a presigned upload must not overwrite an existing object; raise `ObjectStorageError` on failure |
-| `RsvpGateway` | `NoCommitmentsRsvpGateway`; `LocalRsvpGateway` outside production | returns blocking RSVP ids; called with no DB lock held, bounded to 3 s by `CommitmentGuard` |
+| `RsvpGateway` | `NoCommitmentsRsvpGateway`; `LocalRsvpGateway` with `LOCAL_COMMERCE_ENABLED` | returns blocking RSVP ids; called with no DB lock held, bounded to 3 s by `CommitmentGuard` |
 
 Adapters present in `src/integrations/` are `arq_queue.py`, `console_email.py`, `s3_storage.py`,
 `local_commerce.py` and `stub_gateways.py`. The `smtp_email` module named in the core decisions above is not written yet.
 
-**Local commerce adapter** (`ENVIRONMENT != production`; a ledger that moves no money)
+**Local commerce adapter** (`LOCAL_COMMERCE_ENABLED=true`; a ledger that moves no money)
 
 - `LocalPurchaseGateway` and `LocalRsvpGateway` use their own sessions. `approval_id` is the idempotency key; `cancel`
   writes a tombstone so a late `complete` cannot book.
 - `rsvps` has **no foreign keys**: the adapter inserts while the caller holds `FOR UPDATE` on the parent user, and an
   FK check would wait on that lock until the gateway timeout.
-- An approve holds two pooled connections (request and adapter). With the default pool (5 + 10 overflow), more than
+- An approve or a direct booking holds two pooled connections (request and adapter). With the default pool (5 + 10 overflow), more than
   about 7 concurrent approves in one process wait. Accepted for a stand-in.
-- The gate fails open: `ENVIRONMENT` defaults to `local`, so a production deployment must set it to `production`.
+- Off by default. `Settings` refuses the flag when `ENVIRONMENT` is `production` or `prod`.
+- A direct booking holds the owner, child profile and link rows `FOR UPDATE` across the gateway call, rechecks the
+  token approval setting of a child, and writes
+  `rsvp.booked` in that transaction. The adapter commits separately, so if this commit fails a retry writes the row.
+  A real Epic-02 adapter must keep both properties: idempotent `complete`, and no lock that needs those rows.
 
 **Avatar storage and purge (OI-03.1)**
 

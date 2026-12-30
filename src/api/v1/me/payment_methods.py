@@ -4,7 +4,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Response
 
-from src.api.deps import Principal, require_parent
+from src.api.deps import Principal, RequestContextDep, forbid_impersonation, require_parent
 from src.api.providers import get_payment_method_service
 from src.api.v1.common.pagination import PageDep
 from src.api.v1.common.responses import error_responses
@@ -44,6 +44,8 @@ async def list_payment_methods(
     status_code=HTTPStatus.CREATED,
     summary="Add a payment method token",
     operation_id="payment_methods_add",
+    # A stored method outlives the impersonation session.
+    dependencies=[Depends(forbid_impersonation)],
     responses={
         HTTPStatus.OK.value: {"model": PaymentMethodResponse},
         **error_responses(
@@ -55,9 +57,13 @@ async def list_payment_methods(
     },
 )
 async def add_payment_method(
-    body: AddPaymentMethod, response: Response, principal: _ParentDep, service: _ServiceDep
+    body: AddPaymentMethod,
+    response: Response,
+    principal: _ParentDep,
+    service: _ServiceDep,
+    ctx: RequestContextDep,
 ) -> PaymentMethodResponse:
-    method, is_new = await service.add(principal.user_id, body.provider_token)
+    method, is_new = await service.add(principal.user_id, body.provider_token, ctx=ctx)
     if not is_new:
         response.status_code = HTTPStatus.OK
     return PaymentMethodResponse.model_validate(method)
@@ -72,7 +78,7 @@ async def add_payment_method(
     responses=error_responses(ErrorCode.UNAUTHENTICATED, ErrorCode.FORBIDDEN, ErrorCode.NOT_FOUND),
 )
 async def remove_payment_method(
-    method_id: UUID, principal: _ParentDep, service: _ServiceDep
+    method_id: UUID, principal: _ParentDep, service: _ServiceDep, ctx: RequestContextDep
 ) -> Response:
-    await service.remove(principal.user_id, method_id)
+    await service.remove(principal.user_id, method_id, act_user_id=principal.act, ctx=ctx)
     return Response(status_code=HTTPStatus.NO_CONTENT)

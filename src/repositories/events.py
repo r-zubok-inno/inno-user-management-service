@@ -2,7 +2,7 @@ from collections.abc import Sequence
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import exists, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.pagination import PageRequest
@@ -34,21 +34,20 @@ class EventRepository:
             .where(
                 Event.trainer_id == trainer_id,
                 Event.ends_at > now,
-                keyset_after(Event.created_at, Event.id, page.after),
+                keyset_after(Event.starts_at, Event.id, page.after),
             )
-            .order_by(Event.created_at, Event.id)
+            .order_by(Event.starts_at, Event.id)
             .limit(page.fetch_size)
         )
         return result.scalars().all()
 
-    async def is_booked(self, player_profile_id: UUID, event_id: UUID) -> bool:
+    async def booking_key(self, player_profile_id: UUID, event_id: UUID) -> UUID | None:
+        """Idempotency key of the confirmed booking, if the player has one."""
         result = await self._session.execute(
-            select(
-                exists().where(
-                    Rsvp.player_profile_id == player_profile_id,
-                    Rsvp.event_id == event_id,
-                    Rsvp.status == RsvpStatus.CONFIRMED,
-                )
+            select(Rsvp.approval_id).where(
+                Rsvp.player_profile_id == player_profile_id,
+                Rsvp.event_id == event_id,
+                Rsvp.status == RsvpStatus.CONFIRMED,
             )
         )
-        return bool(result.scalar_one())
+        return result.scalar_one_or_none()

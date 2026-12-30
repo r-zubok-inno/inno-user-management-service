@@ -39,3 +39,10 @@ class AuditService:
                 occurred_at=self._clock.now(),
             )
         )
+
+    async def has_entry(
+        self, action: str, *, target_type: str, target_id: UUID, key: str, value: str
+    ) -> bool:
+        return await self._repository.has_entry(
+            action, target_type=target_type, target_id=target_id, key=key, value=value
+        )
