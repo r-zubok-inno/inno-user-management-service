@@ -49,7 +49,7 @@ GUARD_CODES: dict[object, tuple[ErrorCode, ...]] = {
     require_parent: (ErrorCode.CHILD_FORBIDDEN,),
 }
 # Operations served by `HiddenRoute`.
-_HIDDEN_OPERATIONS = frozenset({"admin_coach_availability"})
+_HIDDEN_OPERATIONS = frozenset({"admin_coach_availability", "trainer_coach_availability"})
 
 
 def install_openapi(app: FastAPI) -> None:
