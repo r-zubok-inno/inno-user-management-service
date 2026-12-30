@@ -47,10 +47,15 @@ class EmailTemplate(StrEnum):
 
 
 class EmailDeliveryError(Exception):
-    """Raised by an EmailSender when delivery failed and a retry may succeed."""
+    """Raised by an EmailSender when delivery failed and a retry may succeed.
+
+    The message must not contain the recipient address: ARQ can keep job exceptions in Redis.
+    """
 
 
 class EmailSender(Protocol):
+    """Reports delivery failures only as EmailDeliveryError (architect L-2)."""
+
     async def send(self, *, to: str, template: EmailTemplate, link: str) -> None: ...
 
 

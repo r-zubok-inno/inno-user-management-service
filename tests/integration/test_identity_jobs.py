@@ -459,7 +459,10 @@ async def test__notify_parent_share_link_blocked__mails_only_the_parent(
 ) -> None:
     parent = await create_user(db_session, hasher, email=parent_email)
     child_user = await create_user(db_session, hasher, email="kid@example.com")
-    await create_player_profile(db_session, parent, is_dependent=True, login_user=child_user)
+    profile = await create_player_profile(
+        db_session, parent, is_dependent=True, login_user=child_user
+    )
+    profile_id = str(profile.id)
     sender = RecordingEmailSender()
     expected = [
         SentEmail(
@@ -470,10 +473,50 @@ async def test__notify_parent_share_link_blocked__mails_only_the_parent(
     ][:mails]
 
     await notify_parent_share_link_blocked(
-        _ctx(session_factory_for_jobs, sender, settings, clock), child_user_id=str(child_user.id)
+        _ctx(session_factory_for_jobs, sender, settings, clock),
+        player_profile_id=profile_id,
+        share_link_id=str(uuid4()),
     )
 
     assert sender.sent == expected
+
+
+async def test__notify_parent_share_link_blocked__inactive_profile_sends_nothing(
+    db_session: AsyncSession,
+    settings: Settings,
+    clock: FrozenClock,
+    hasher: PasswordHasher,
+    session_factory_for_jobs: object,
+) -> None:
+    parent = await create_user(db_session, hasher, email="parent@example.com")
+    profile = await create_player_profile(db_session, parent, is_dependent=True)
+    profile_id = str(profile.id)
+    # Deactivated after the job was queued, before it ran.
+    async with db_session.begin():
+        profile.is_active = False
+    sender = RecordingEmailSender()
+
+    await notify_parent_share_link_blocked(
+        _ctx(session_factory_for_jobs, sender, settings, clock),
+        player_profile_id=profile_id,
+        share_link_id=str(uuid4()),
+    )
+
+    assert sender.sent == []
+
+
+async def test__notify_parent_share_link_blocked__missing_profile_sends_nothing(
+    settings: Settings, clock: FrozenClock, session_factory_for_jobs: object
+) -> None:
+    sender = RecordingEmailSender()
+
+    await notify_parent_share_link_blocked(
+        _ctx(session_factory_for_jobs, sender, settings, clock),
+        player_profile_id=str(uuid4()),
+        share_link_id=str(uuid4()),
+    )
+
+    assert sender.sent == []
 
 
 async def test__expire_purchase_approvals__flips_due_rows_and_audits_once(
