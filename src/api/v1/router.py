@@ -2,6 +2,7 @@ from fastapi import APIRouter
 
 from src.api.v1.admin.routes import router as admin_router
 from src.api.v1.auth.routes import router as auth_router
+from src.api.v1.content.routes import router as content_router
 from src.api.v1.events.routes import router as events_router
 from src.api.v1.me.approvals import router as approvals_router
 from src.api.v1.me.availability import router as availability_router
@@ -22,5 +23,6 @@ api_router.include_router(payment_methods_router)
 api_router.include_router(availability_router)
 api_router.include_router(trainer_router)
 api_router.include_router(events_router)
+api_router.include_router(content_router)
 api_router.include_router(admin_router)
 api_router.include_router(public_router)

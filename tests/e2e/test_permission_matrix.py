@@ -109,6 +109,7 @@ _MATRIX = [
     Row(HTTPMethod.POST, "/trainer/events", _BAD, _NO, _NO, _NO, _NO, {}),
     Row(HTTPMethod.GET, "/events", _NO, _NO, _OK, _OK, _NO),
     Row(HTTPMethod.POST, f"/events/{_MISSING}/rsvp", _NO, _NO, _GONE, _GONE, _NO),
+    Row(HTTPMethod.GET, "/content", _NO, _NO, _OK, _OK, _NO),
     Row(HTTPMethod.GET, "/me/payment-methods", _NO, _NO, _OK, _NO, _NO),
     Row(HTTPMethod.POST, "/me/payment-methods", _NO, _NO, _BAD, _NO, _NO, {}),
     Row(HTTPMethod.DELETE, f"/me/payment-methods/{_MISSING}", _NO, _NO, _GONE, _NO, _NO),

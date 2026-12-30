@@ -23,6 +23,7 @@ from src.repositories.audit import AuditRepository
 from src.repositories.availability import AvailabilityRepository
 from src.repositories.branding import BrandingRepository
 from src.repositories.coaches import CoachRepository
+from src.repositories.content import ContentRepository
 from src.repositories.erasure import ErasureRepository
 from src.repositories.events import EventRepository
 from src.repositories.idempotency import IdempotencyRepository
@@ -44,6 +45,7 @@ from src.services.branding import BrandingService
 from src.services.child_login import ChildLoginService
 from src.services.coaches import CoachService
 from src.services.commitments import CommitmentGuard
+from src.services.content import ContentService
 from src.services.contexts import ContextService
 from src.services.email_change import EmailChangeService
 from src.services.erasure import ErasureService
@@ -184,6 +186,9 @@ class ServiceBuilder:
             tenancy=TenancyRepository(self._session),
             storage=self._deps.storage,
         )
+
+    def content(self) -> ContentService:
+        return ContentService(uow=self._uow(), content=ContentRepository(self._session))
 
     def events(self) -> EventService:
         return EventService(
