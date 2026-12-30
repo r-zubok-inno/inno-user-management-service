@@ -7,13 +7,13 @@ from structlog import get_logger
 
 from src.api.deps import get_request_context
 from src.api.errors import domain_error_response
+from src.api.middleware import IMPERSONATED_BY_HEADER
 from src.api.state import AppState
 from src.core.errors import DomainError, ErrorCode
 from src.core.security import AccessClaims, ExpiredTokenError
 from src.repositories.audit import AuditRepository
 from src.services.audit import AuditService
 
-IMPERSONATED_BY_HEADER = "X-Impersonated-By"
 _logger = get_logger(__name__)
 
 
@@ -29,6 +29,8 @@ async def impersonation_audit_middleware(
     claims = _impersonation_claims(request, state)
     if claims is None or claims.act is None:
         return await call_next(request)
+    # Error rendering reads this: a 500 is built outside this middleware.
+    request.state.impersonated_by = str(claims.act)
     try:
         await _record_request(request, state, claims, claims.act)
     # asyncpg connect failures and timeouts are OSError, which SQLAlchemy does not wrap.

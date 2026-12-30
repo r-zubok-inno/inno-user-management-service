@@ -6,7 +6,7 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from structlog import get_logger
 
-from src.api.middleware import REQUEST_ID_HEADER
+from src.api.middleware import IMPERSONATED_BY_HEADER, REQUEST_ID_HEADER
 from src.api.v1.common.schemas import ErrorDetail, ErrorResponse
 from src.core.errors import DomainError, ErrorCode, ErrorDetailData
 
@@ -106,8 +106,12 @@ def _render(
         details=details,
         request_id=request_id,
     )
+    response_headers = {**headers, REQUEST_ID_HEADER: request_id}
+    impersonated_by: str | None = getattr(request.state, "impersonated_by", None)
+    if impersonated_by is not None:
+        response_headers[IMPERSONATED_BY_HEADER] = impersonated_by
     return JSONResponse(
         status_code=status.value,
         content=body.model_dump(mode="json"),
-        headers={**headers, REQUEST_ID_HEADER: request_id},
+        headers=response_headers,
     )
