@@ -11,7 +11,7 @@ _RSVP_TIMEOUT_SECONDS = 3.0
 class CommitmentGuard:
     """One rule for ending a trainer-player link, parent or trainer initiated (TASK-002 OI-02.1).
 
-    Callers must not hold DB locks while awaiting it.
+    Called once without locks and again under the link lock; the call is bounded by a timeout.
     """
 
     def __init__(self, rsvp: RsvpGateway) -> None:

@@ -1,7 +1,7 @@
 """RSVP, parent approval and dependent removal through the real local adapters."""
 
 from asyncio import gather
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import timedelta
@@ -13,14 +13,15 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from src.core.errors import DomainError, ErrorCode
+from src.core.ports import RsvpGateway
 from src.core.security import PasswordHasher
 from src.db.session import create_session_factory
 from src.integrations.local_commerce import LocalPurchaseGateway, LocalRsvpGateway
 from src.models.approvals import PurchaseApproval
 from src.models.commerce import Event, Rsvp
-from src.models.enums import ApprovalStatus, RsvpStatus, UserStatus
+from src.models.enums import ApprovalStatus, LinkStatus, RsvpStatus, UserStatus
 from src.models.identity import User
-from src.models.profiles import PlayerProfile
+from src.models.profiles import PlayerProfile, TrainerPlayerLink
 from src.repositories.idempotency import IdempotencyRepository
 from src.services.approvals import ApprovalView
 from src.services.audit import AuditService
@@ -257,6 +258,39 @@ async def test__rsvp_flow__failed_direct_booking_leaves_no_booking(
     assert await _rsvps(migrated_engine) == []
 
 
+@mark.parametrize("path", ["parent_unlink", "parent_delete", "trainer_unlink"])
+async def test__rsvp_flow__booking_made_after_the_first_check_blocks_the_unlink(
+    path: str, migrated_engine: AsyncEngine, family: Family, local_deps: ServiceDeps
+) -> None:
+    approval_id = await _request_rsvp(migrated_engine, local_deps, family)
+
+    async def book() -> None:
+        async with _builder(migrated_engine, local_deps) as builder:
+            await builder.approvals().approve(
+                family.parent_id, approval_id, idempotency_key="key-1"
+            )
+
+    racing = replace(local_deps, rsvp=_BookAfterFirstCheck(local_deps.rsvp, book))
+
+    async with _builder(migrated_engine, racing) as builder:
+        with raises(DomainError) as blocked:
+            if path == "parent_unlink":
+                await builder.players().remove_trainer(
+                    family.parent_id, family.kid_id, family.trainer_id
+                )
+            elif path == "parent_delete":
+                await builder.players().delete(family.parent_id, family.kid_id)
+            else:
+                await builder.trainer_players().end_link(
+                    trainer_id=family.trainer_id, player_profile_id=family.kid_id
+                )
+
+    async with AsyncSession(migrated_engine) as session:
+        link_status = (await session.execute(select(TrainerPlayerLink.status))).scalar_one()
+    assert blocked.value.code is ErrorCode.ACTIVE_COMMITMENTS
+    assert link_status is LinkStatus.ACTIVE
+
+
 @asynccontextmanager
 async def _builder(engine: AsyncEngine, deps: ServiceDeps) -> AsyncIterator[ServiceBuilder]:
     async with AsyncSession(engine, expire_on_commit=False) as session:
@@ -282,3 +316,23 @@ async def _request_rsvp(engine: AsyncEngine, deps: ServiceDeps, family: Family) 
 async def _rsvps(engine: AsyncEngine) -> list[Rsvp]:
     async with AsyncSession(engine) as session:
         return list((await session.execute(select(Rsvp))).scalars())
+
+
+class _BookAfterFirstCheck:
+    """Books right after the unlocked check answered "nothing blocks"."""
+
+    def __init__(self, inner: RsvpGateway, book: Callable[[], Awaitable[None]]) -> None:
+        self._inner = inner
+        self._book = book
+        self._is_booked = False
+
+    async def future_paid_commitment_ids(
+        self, *, player_profile_id: UUID, trainer_ids: Sequence[UUID]
+    ) -> Sequence[UUID]:
+        found = await self._inner.future_paid_commitment_ids(
+            player_profile_id=player_profile_id, trainer_ids=trainer_ids
+        )
+        if not self._is_booked:
+            self._is_booked = True
+            await self._book()
+        return found

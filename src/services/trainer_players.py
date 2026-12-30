@@ -38,10 +38,8 @@ class TrainerPlayersService:
         act_user_id: UUID | None = None,
         ctx: RequestContext | None = None,
     ) -> None:
-        """Idempotent. The RSVP call runs with no transaction open (decision P2-D6).
-
-        A booking made on the RSVP side after the check is the same check-then-act gap as the
-        parent unlink; Epic-02 must close it on its side.
+        """Idempotent. Commitments are checked without locks, then again under the link lock
+        (01.04#3).
         """
         async with self._uow.begin():
             link = await self._players.get_link(trainer_id, player_profile_id)
@@ -57,6 +55,8 @@ class TrainerPlayersService:
             profile = await self._players.get_profile(player_profile_id)
             if profile is None:
                 raise DomainError(ErrorCode.NOT_FOUND, "Not found.")
+            # Again under the link lock: a booking may have landed since the unlocked check.
+            await self._commitments.ensure_none(player_profile_id, [trainer_id])
             link.status = LinkStatus.INACTIVE
             self._audit.record(
                 _AUDIT_LINK_ENDED,

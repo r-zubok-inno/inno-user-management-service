@@ -292,8 +292,8 @@ async def test__players__delete_checks_all_trainers_in_one_call_outside_a_transa
 
     await service.delete(parent_id, player_id)
 
-    assert rsvp.calls == [(player_id, tuple(trainer_ids))]
-    assert in_transaction == [False]
+    assert rsvp.calls == [(player_id, tuple(trainer_ids))] * 2
+    assert in_transaction == [False, True]
 
 
 async def test__players__delete_with_a_slow_rsvp_service_is_not_available(
@@ -539,8 +539,8 @@ async def test__players__remove_trainer_checks_commitments_outside_a_transaction
 
     await service.remove_trainer(parent_id, player_id, trainer_id)
 
-    assert rsvp.calls == [(player_id, (trainer_id,))]
-    assert in_transaction == [False]
+    assert rsvp.calls == [(player_id, (trainer_id,))] * 2
+    assert in_transaction == [False, True]
 
 
 async def test__players__trainer_link_changes_invalidate_the_child_login(

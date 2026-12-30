@@ -57,8 +57,9 @@ class EmailSender(Protocol):
 class RsvpGateway(Protocol):
     """Epic-02 boundary (decision P2-D6): blocks removing a dependent from trainers.
 
-    One call covers every trainer link of the player. Callers must not hold DB locks while
-    awaiting it and must bound it with a timeout (see `PlayerService`).
+    One call covers every trainer link of the player. The unlink calls it again while
+    holding the link lock, so it must only read, take no identity locks, see committed bookings,
+    and be bounded by a timeout.
     """
 
     async def future_paid_commitment_ids(

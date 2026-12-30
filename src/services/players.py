@@ -168,13 +168,11 @@ class PlayerService:
             return await self._view(profile)
 
     async def delete(self, owner_id: UUID, player_id: UUID) -> None:
-        """Soft delete; a child login is disabled with it. The RSVP call runs outside every DB
-        transaction.
+        """Soft delete; a child login is disabled with it.
 
         Phase 1 reads the active trainer ids without locks, phase 2 checks commitments with no
         connection held, phase 3 locks and deactivates. If a link appeared between phases 1 and 3
-        the check is repeated. A booking made on the RSVP side after phase 2 is a known
-        check-then-act gap that Epic-02 must close on its own side.
+        the check is repeated. Phase 3 repeats the check under the link locks.
         """
         for _ in range(_DELETE_ATTEMPTS):
             async with self._uow.begin():
@@ -186,6 +184,8 @@ class PlayerService:
                 profile = await self._owned(owner_id, player_id, for_update=True)
                 links = await self._players.active_links(profile.id, for_update=True)
                 if {link.trainer_id for link in links} <= checked:
+                    # Again under the link locks: a booking may have landed since phase 2.
+                    await self._commitments.ensure_none(player_id, sorted(checked))
                     for link in links:
                         link.status = LinkStatus.INACTIVE
                     profile.is_active = False
@@ -231,7 +231,7 @@ class PlayerService:
         return added, is_new
 
     async def remove_trainer(self, owner_id: UUID, player_id: UUID, trainer_id: UUID) -> None:
-        """Soft unlink. The RSVP call runs with no transaction open, as in `delete`."""
+        """Soft unlink. Commitments are checked twice, as in `delete`."""
         async with self._uow.begin():
             await self.forbid_child(owner_id)
             await self._owned(owner_id, player_id)
@@ -244,6 +244,8 @@ class PlayerService:
             link = await self._players.get_link(trainer_id, player_id, for_update=True)
             if link is None or link.status is LinkStatus.INACTIVE:
                 return  # lost a race with another unlink: the end state is the requested one
+            # Again under the link lock: a booking may have landed since the unlocked check.
+            await self._commitments.ensure_none(player_id, [trainer_id])
             link.status = LinkStatus.INACTIVE
             login_user_id = profile.login_user_id
         if login_user_id is not None:
