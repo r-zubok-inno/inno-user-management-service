@@ -13,7 +13,7 @@ from src.models.enums import UserStatus
 from src.models.identity import User
 from tests.e2e.conftest import bearer, login
 from tests.fakes.clock import FrozenClock
-from tests.helpers import create_admin, create_trainer, create_user
+from tests.helpers import audit_rows, create_admin, create_trainer, create_user
 
 pytestmark = mark.integration
 
@@ -251,7 +251,7 @@ async def test__impersonate__expired_access_token_reports_the_session_state(
     assert response.headers["X-Impersonated-By"]  # audited by the middleware
 
 
-async def test__impersonate__long_expired_token_is_not_audited(
+async def test__impersonate__long_expired_token_is_still_audited(
     client: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher, clock: FrozenClock
 ) -> None:
     await create_admin(db_session, hasher)
@@ -260,8 +260,10 @@ async def test__impersonate__long_expired_token_is_not_audited(
         _IMPERSONATE.format(user_id=target.id), json=_REASON, headers=await _admin_headers(client)
     )
 
-    clock.advance(timedelta(minutes=15 + 60))
+    clock.advance(timedelta(days=30))
     response = await client.get("/api/v1/me", headers=bearer(started.json()["access_token"]))
 
+    rows = await audit_rows(db_session, "impersonation.request")
     assert response.status_code == HTTPStatus.UNAUTHORIZED
-    assert "X-Impersonated-By" not in response.headers
+    assert response.headers["X-Impersonated-By"]
+    assert [row.metadata_ for row in rows] == [{"method": "GET", "path": "/api/v1/me"}]

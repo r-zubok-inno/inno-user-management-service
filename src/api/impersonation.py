@@ -49,12 +49,7 @@ def _impersonation_claims(request: Request, state: AppState) -> AccessClaims | N
     try:
         claims = state.codec.decode(token)
     except ExpiredTokenError as expired:
-        # Audited (NFR-007), but only for one session length: an old token must not be able
-        # to grow the append-only audit log forever.
-        audit_until = expired.claims.expires_at + state.settings.impersonation_ttl
-        if state.clock.now() >= audit_until:
-            return None
-        claims = expired.claims
+        claims = expired.claims  # signature verified; audited whatever its age (01.07#5)
     except DomainError:
         return None  # the route dependency produces the 401
     return claims if claims.act is not None else None
