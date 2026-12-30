@@ -8,6 +8,7 @@ from datetime import timedelta
 from uuid import UUID
 
 from pytest import fixture, mark, raises
+from pytest_mock import MockerFixture
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
@@ -20,7 +21,9 @@ from src.models.commerce import Event, Rsvp
 from src.models.enums import ApprovalStatus, RsvpStatus, UserStatus
 from src.models.identity import User
 from src.models.profiles import PlayerProfile
+from src.repositories.idempotency import IdempotencyRepository
 from src.services.approvals import ApprovalView
+from src.services.audit import AuditService
 from src.services.factory import ServiceBuilder, ServiceDeps
 from tests.fakes.clock import FrozenClock
 from tests.fakes.queue import InMemoryJobQueue
@@ -214,6 +217,43 @@ async def test__rsvp_flow__a_user_without_a_player_profile_is_not_found(
             await builder.rsvps().request(family.trainer_id, family.trainer_id, family.event_id)
 
     assert refused.value.code is ErrorCode.NOT_FOUND
+    assert await _rsvps(migrated_engine) == []
+
+
+async def test__rsvp_flow__failed_approval_leaves_no_booking(
+    migrated_engine: AsyncEngine,
+    family: Family,
+    local_deps: ServiceDeps,
+    mocker: MockerFixture,
+) -> None:
+    approval_id = await _request_rsvp(migrated_engine, local_deps, family)
+    mocker.patch.object(IdempotencyRepository, "complete", side_effect=RuntimeError("boom"))
+
+    async with _builder(migrated_engine, local_deps) as builder:
+        with raises(RuntimeError):
+            await builder.approvals().approve(
+                family.parent_id, approval_id, idempotency_key="key-1"
+            )
+
+    async with AsyncSession(migrated_engine) as session:
+        status = (await session.execute(select(PurchaseApproval.status))).scalar_one()
+    assert status is ApprovalStatus.PENDING
+    assert await _rsvps(migrated_engine) == []
+
+
+async def test__rsvp_flow__failed_direct_booking_leaves_no_booking(
+    migrated_engine: AsyncEngine,
+    family: Family,
+    local_deps: ServiceDeps,
+    mocker: MockerFixture,
+) -> None:
+    await _allow_token_spend(migrated_engine, family)
+    mocker.patch.object(AuditService, "has_entry", side_effect=RuntimeError("boom"))
+
+    async with _builder(migrated_engine, local_deps) as builder:
+        with raises(RuntimeError):
+            await builder.rsvps().request(family.child_id, family.trainer_id, family.event_id)
+
     assert await _rsvps(migrated_engine) == []
 
 

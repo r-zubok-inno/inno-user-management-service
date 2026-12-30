@@ -16,6 +16,7 @@ from src.core.ports import (
 from src.core.rate_limit import RateLimiter
 from src.core.security import AccessTokenCodec, PasswordHasher
 from src.db.session import UnitOfWork
+from src.integrations.local_commerce import LocalPurchaseGateway
 from src.repositories.admin import AdminRepository
 from src.repositories.approvals import ApprovalRepository
 from src.repositories.audit import AuditRepository
@@ -112,7 +113,7 @@ class ServiceBuilder:
             idempotency=IdempotencyRepository(self._session),
             users=UserRepository(self._session),
             players=PlayerRepository(self._session),
-            purchases=self._deps.purchases,
+            purchases=self._purchases(),
             audit=self._audit(),
             clock=self._deps.clock,
         )
@@ -200,7 +201,7 @@ class ServiceBuilder:
             players=PlayerRepository(self._session),
             users=UserRepository(self._session),
             approvals=self.approvals(),
-            purchases=self._deps.purchases,
+            purchases=self._purchases(),
             audit=self._audit(),
             clock=self._deps.clock,
         )
@@ -306,6 +307,12 @@ class ServiceBuilder:
             clock=deps.clock,
             settings=deps.settings,
         )
+
+    def _purchases(self) -> PurchaseGateway:
+        gateway = self._deps.purchases
+        if isinstance(gateway, LocalPurchaseGateway):
+            return gateway.joined(self._session)
+        return gateway
 
     def _erasure(self) -> ErasureService:
         deps = self._deps

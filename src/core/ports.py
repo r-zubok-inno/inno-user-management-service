@@ -87,7 +87,9 @@ class PurchaseGateway(Protocol):
     """Epic-02/05 boundary (P4-D2): executes a purchase the parent approved.
 
     The adapter MUST be idempotent by `approval_id`: the caller's commit can fail after this
-    call succeeded. It MUST NOT use the caller's database session.
+    call succeeded. An adapter for an external
+    service MUST NOT use the caller's database session; the local ledger adapter joins it so
+    both commit or roll back together.
 
     Raise `PurchaseNotChargedError` when nothing was charged. Every other exception means the
     outcome is unknown: the approval cannot be denied or expired until it is settled.
