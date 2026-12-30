@@ -1,4 +1,5 @@
 from asyncio import Event, create_task, sleep, wait_for
+from collections.abc import Sequence
 from uuid import UUID, uuid7
 
 from pytest import mark, raises
@@ -8,10 +9,11 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from src.core.errors import DomainError, ErrorCode
 from src.core.security import PasswordHasher
-from src.models.enums import LinkSource, LinkStatus, ShareLinkKind
+from src.models.enums import LinkSource, LinkStatus, ShareLinkKind, UserStatus
 from src.models.profiles import ShareLink, TrainerPlayerLink
 from src.repositories.coaches import CoachRepository
 from src.repositories.erasure import ErasureRepository
+from src.repositories.players import PlayerRepository
 from src.repositories.users import UserRepository
 from src.services.factory import ServiceBuilder, ServiceDeps
 from tests.fakes.clock import FrozenClock
@@ -262,6 +264,62 @@ async def test__avatar_confirm__waits_for_an_in_flight_erasure_and_saves_nothing
     assert raised.value.code is ErrorCode.UNAUTHENTICATED
     assert profile is not None
     assert profile.avatar_key is None
+
+
+async def test__erase_child_login__does_not_deadlock_with_the_parent_deleting_the_dependent(
+    migrated_engine: AsyncEngine,
+    clean_committed_data: None,
+    hasher: PasswordHasher,
+    service_deps: ServiceDeps,
+    job_queue: InMemoryJobQueue,
+    mocker: MockerFixture,
+) -> None:
+    async with AsyncSession(migrated_engine, expire_on_commit=False) as setup:
+        admin = await create_admin(setup, hasher)
+        parent = await create_user(setup, hasher, email="parent@example.com")
+        child = await create_user(setup, hasher, email="child@example.com")
+        kid = await create_player_profile(setup, parent, is_dependent=True, login_user=child)
+    reached, release = Event(), Event()
+    original = PlayerRepository.active_links
+
+    # Parks delete while it holds the profile lock and before it locks the child user.
+    async def _paused(
+        players: PlayerRepository, player_id: UUID, *, for_update: bool = False
+    ) -> Sequence[TrainerPlayerLink]:
+        links = await original(players, player_id, for_update=for_update)
+        if for_update:
+            reached.set()
+            await release.wait()
+        return links
+
+    mocker.patch.object(PlayerRepository, "active_links", _paused)
+    async with (
+        AsyncSession(migrated_engine, expire_on_commit=False) as deleter,
+        AsyncSession(migrated_engine, expire_on_commit=False) as eraser,
+    ):
+        delete = create_task(
+            ServiceBuilder(session=deleter, queue=job_queue, deps=service_deps)
+            .players()
+            .delete(parent.id, kid.id)
+        )
+        await wait_for(reached.wait(), _TIMEOUT_SECONDS)
+        erase = create_task(
+            ServiceBuilder(session=eraser, queue=job_queue, deps=service_deps)
+            .admin()
+            .erase(admin_id=admin.id, user_id=child.id, reason=None, ctx=make_ctx())
+        )
+        await sleep(_BLOCKED_SECONDS)
+        erase_was_blocked = not erase.done()
+        release.set()
+        await wait_for(delete, _TIMEOUT_SECONDS)
+        await wait_for(erase, _TIMEOUT_SECONDS)
+
+    async with AsyncSession(migrated_engine) as check:
+        erased = await UserRepository(check).get_by_id(child.id)
+
+    assert erase_was_blocked
+    assert erased is not None
+    assert erased.status is UserStatus.DELETED
 
 
 async def _committed_admin_and_trainer(

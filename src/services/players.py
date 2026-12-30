@@ -181,6 +181,8 @@ class PlayerService:
                 checked = {link.trainer_id for link in await self._players.active_links(profile.id)}
             await self._commitments.ensure_none(player_id, sorted(checked))
             async with self._uow.begin():
+                # Owner row first, as in erasure, so the two cannot deadlock.
+                await self._lock_active_owner(owner_id)
                 profile = await self._owned(owner_id, player_id, for_update=True)
                 links = await self._players.active_links(profile.id, for_update=True)
                 if {link.trainer_id for link in links} <= checked:
