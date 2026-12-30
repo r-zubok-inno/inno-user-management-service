@@ -3277,3 +3277,39 @@ The Major finding and all six Minor findings are fixed, and every gate passes. T
 - Mutations in a scratch copy, each caught: owner lock removed from `delete` (race test fails with a Postgres error on the profile lock); `player_profile_id` clause removed from `scrub_approvals`; `response_body` clause removed.
 - Not run: coverage, k6, `pip-audit`.
 - DoD: 9 changed files are uncommitted, including this file. Commit them before merge.
+
+---
+
+# Review of the committed fixes (`8abd952..c9e616a`: `3f3a625`, `020b4f2`, `c9e616a`) — 2026-12-30
+
+## Summary
+The deadlock fix and the six Minor fixes are committed, the working tree was clean before this review, and every gate passes on the committed state. No new code issues found.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- None.
+
+### Notes (no action needed)
+- `c9e616a` is titled as a review and verify record, but it also holds the spec corrections (`specs/api-designer-spec.md`, `specs/architect-architecture.md`).
+- `verify-report.md` still shows "Uncommitted changes: WARN" because it was written before the commits. These commits resolve that item.
+
+### Decisions still to confirm before merge
+- **DPO:** erasing a child login irreversibly anonymises the dependent profile the parent manages.
+- **Security owner:** expired impersonation tokens of any age are audited before any rate limit, so a leaked token can grow `audit_log` without bound.
+
+### Positive Notes
+- `PlayerService.delete` and child erasure both lock the parent's `users` row first, so the lock-order comment in `src/services/erasure.py` is now correct for delete.
+- The behaviour fix and its race test are in one commit, separate from the refactor and the documents.
+
+## Verification Evidence
+- `uv run pytest -q`: 1497 passed, 1 warning (243 s).
+- `ruff check .` passed; `ruff format --check .` 278 files formatted; `mypy .` no issues in 274 files; `git diff --check 943e84e HEAD` clean.
+- Not run: coverage, k6, `pip-audit`. The mutation checks from the previous review were not repeated.
+- DoD: this section is the only uncommitted change.

@@ -1162,3 +1162,34 @@ The test gap from the eleventh review is closed: in a scratch copy, removing the
 Notes (non-blocking):
 1. Expired impersonation tokens are now audited whatever their age (01.07#5, `src/api/impersonation.py`). The holder of an old, validly signed token can keep adding rows to the append-only audit log.
 2. Full-tier items not run: no CI configuration in the repo, branch has no upstream, `gh` is not installed. `grep` for TODO/FIXME/HACK in `src` and `tests` found none.
+
+---
+
+## Verification Report: dependent-delete retry and owner-lock tests
+
+**Tier:** Standard
+**Date:** 2026-12-30
+**Branch:** feature/epic-01-final (`c9e616a` plus uncommitted changes)
+**Scope:** 3 new tests in `tests/integration/test_player_service.py`; gates run on the whole project.
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL | `tests/integration/test_player_service.py`, `tasks/TASK-001/code-reviewer-findings.md`, and now this report |
+| 2 | File naming | PASS | All files in `tasks/TASK-*/` and `specs/` are skill-prefixed, or README/MANIFEST |
+| 3 | Context Summary present | PASS | Emitted in chat |
+| 4 | Tests | PASS | `uv run pytest --cov=src`: 1500 passed, 1 warning, 250 s; the 3 new tests also pass alone |
+| 5 | Lint | PASS | `uv run ruff check .`: all checks passed |
+| 6 | Format | PASS | `uv run ruff format --check .`: 278 files already formatted |
+| 7 | Types | PASS | `uv run mypy .`: no issues in 274 source files |
+| 8 | Coverage | PASS | TOTAL 99% (74 of 6563 lines missed); `services/players.py` 99% (line 118 missed) |
+| 9 | OWASP (manual) | PASS | The uncommitted code change is test-only. Committed `src/` was not re-reviewed in this run |
+| 10 | GOLDEN-PRINCIPLES (manual) | PASS | Uncommitted test diff only |
+
+**Result:** FAIL on the DoD Minimum only (uncommitted files); all code gates pass
+
+### Blocking Issues
+- Commit the changes (not requested in this run).
+
+### Not run
+- Full-tier CI and PR items, k6, `pip-audit`. `git diff --check` is clean; no TODO/FIXME/HACK in `src/` or `tests/`.
+- The 3 new tests have no recorded code review.
