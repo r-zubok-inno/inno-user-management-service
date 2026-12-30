@@ -208,14 +208,15 @@ class PlayerService:
             await self.forbid_child(owner_id)
             await self._lock_active_owner(owner_id)
             profile = await self._owned(owner_id, player_id, for_update=True)
-            if trainer_id not in await self._tenancy.player_trainer_ids(owner_id):
-                raise _not_found()
             # Blocks erasure and deactivation of the trainer until commit (TASK-002 R-02).
             if not await self._users.lock_active_trainer_for_share(trainer_id):
                 raise _not_found()
             link = await self._players.get_link(trainer_id, profile.id, for_update=True)
             is_new = link is None or link.status is LinkStatus.INACTIVE
             if is_new:
+                # Only a new or restored link needs the parent's own link (01.04#1).
+                if trainer_id not in await self._tenancy.player_trainer_ids(owner_id):
+                    raise _not_found()
                 share_link_id = await self._players.own_share_link_id(owner_id, trainer_id)
                 now = self._clock.now()
                 if link is None:

@@ -789,3 +789,39 @@ def _run_during_unlocked_check(
         return await original(player_profile_id=player_profile_id, trainer_ids=trainer_ids)
 
     mocker.patch.object(rsvp, "future_paid_commitment_ids", _interleaved)
+
+
+async def test__players__add_trainer_reports_existing_link_without_a_parent_link(
+    db_session: AsyncSession,
+    builder: ServiceBuilder,
+    trainer: User,
+    hasher: PasswordHasher,
+    clock: FrozenClock,
+) -> None:
+    parent = await create_user(db_session, hasher, email="unlinked@example.com")
+    child = await create_player_profile(db_session, parent, is_dependent=True)
+    await link_player(db_session, trainer, child, linked_at=clock.now())
+    parent_id, player_id, trainer_id = parent.id, child.id, trainer.id
+
+    link, is_new = await builder.players().add_trainer(parent_id, player_id, trainer_id)
+
+    assert (link.trainer_id, is_new) == (trainer_id, False)
+
+
+async def test__players__add_trainer_does_not_restore_an_ended_link_without_a_parent_link(
+    db_session: AsyncSession,
+    builder: ServiceBuilder,
+    trainer: User,
+    hasher: PasswordHasher,
+    clock: FrozenClock,
+) -> None:
+    parent = await create_user(db_session, hasher, email="unlinked@example.com")
+    child = await create_player_profile(db_session, parent, is_dependent=True)
+    await link_player(db_session, trainer, child, linked_at=clock.now())
+    parent_id, player_id, trainer_id = parent.id, child.id, trainer.id
+    await builder.trainer_players().end_link(trainer_id=trainer_id, player_profile_id=player_id)
+
+    with raises(DomainError) as raised:
+        await builder.players().add_trainer(parent_id, player_id, trainer_id)
+
+    assert raised.value.code is ErrorCode.NOT_FOUND

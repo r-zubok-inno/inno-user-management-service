@@ -631,3 +631,20 @@ async def test__me_players__deactivated_trainer_is_hidden_until_reactivated(
     assert [link["trainer_id"] for link in listed.json()["items"][0]["links"]] == [visible_id]
     assert [link["trainer_id"] for link in single.json()["links"]] == [visible_id]
     assert {link["trainer_id"] for link in restored.json()["links"]} == {hidden_id, visible_id}
+
+
+async def test__me_players__add_already_linked_trainer_without_parent_link_returns_200(
+    client: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher, clock: FrozenClock
+) -> None:
+    trainer = await create_trainer(db_session, hasher)
+    parent = await create_user(db_session, hasher, email="unlinked@example.com")
+    child = await create_player_profile(db_session, parent, is_dependent=True)
+    await link_player(db_session, trainer, child, linked_at=clock.now())
+    path = f"{_PLAYERS}/{child.id}/trainers"
+    body = {"trainer_id": str(trainer.id)}
+    tokens = await login(client, "unlinked@example.com")
+
+    response = await client.post(path, json=body, headers=bearer(tokens["access_token"]))
+
+    assert response.status_code == HTTPStatus.OK
+    assert response.json()["trainer_id"] == body["trainer_id"]
