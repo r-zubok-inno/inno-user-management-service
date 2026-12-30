@@ -130,12 +130,13 @@ async def get_principal(
             # Raises IMPERSONATION_EXPIRED unless the session is still open.
             await _require_open_impersonation(state, session, expired.claims, expired.claims.act)
         raise
+    # Never cached (01.12#1): a deactivation must bite even if cache invalidation was lost.
+    async with session.begin():
+        status = await UserRepository(session).get_status(claims.user_id)
+    if status is not UserStatus.ACTIVE:
+        raise _unauthenticated()
     user_state = await _load_state(state, session, claims.user_id, claims.trainer_id)
-    if (
-        user_state is None
-        or user_state.status is not UserStatus.ACTIVE
-        or user_state.role is not claims.role
-    ):
+    if user_state is None or user_state.role is not claims.role:
         raise _unauthenticated()
     if claims.act is not None:
         await _require_open_impersonation(state, session, claims, claims.act)

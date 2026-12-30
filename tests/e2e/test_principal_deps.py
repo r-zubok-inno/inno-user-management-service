@@ -353,3 +353,20 @@ async def test__require_role__super_admin_is_not_a_player_bypass() -> None:
 
     assert response.status_code == HTTPStatus.FORBIDDEN
     assert response.json()["error_code"] == ErrorCode.FORBIDDEN
+
+
+async def test__principal__status_change_is_seen_despite_a_warm_cache(
+    probe: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher, codec: AccessTokenCodec
+) -> None:
+    user = await create_user(db_session, hasher, role=Role.PLAYER)
+    headers = bearer(await _token(codec, user.id, Role.PLAYER))
+    warm = await probe.get("/probe/gated", headers=headers)
+    async with db_session.begin():
+        # Direct write: no cache invalidation happens.
+        await db_session.execute(
+            update(User).where(User.id == user.id).values(status=UserStatus.INACTIVE)
+        )
+
+    after = await probe.get("/probe/gated", headers=headers)
+
+    assert (warm.status_code, after.status_code) == (HTTPStatus.OK, HTTPStatus.UNAUTHORIZED)
