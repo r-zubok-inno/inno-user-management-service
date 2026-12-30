@@ -1099,3 +1099,38 @@ The test gap from the eleventh review is closed: in a scratch copy, removing the
 ### Non-blocking, open
 - The five findings of the 2026-12-28 review are addressed in the diff but still unchecked in `code-reviewer-findings.md`.
 - Older unchecked findings in that file were not re-probed.
+
+---
+
+## Verification Report: partial-criteria fixes and the 7 refusal-path tests
+
+**Tier:** Standard
+**Date:** 2026-12-30
+**Branch:** feature/epic-01-partials (`263f159` plus uncommitted changes; 0 commits behind `development`)
+**Worktree:** `.worktrees/epic-01-partials`
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL | 30 files: 25 modified and 4 untracked before this report, plus this report |
+| 2 | File naming | PASS | `tasks/` and `specs/` files are skill-prefixed (README/MANIFEST exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run --frozen pytest -q --cov=src`: 1478 passed, 1 warning (test JWT key length), 283 s |
+| 5 | Lint | PASS | `ruff check .`: all checks passed |
+| 6 | Format | PASS | `ruff format --check .`: 270 files already formatted |
+| 7 | mypy | PASS | `mypy .`: no issues in 266 source files |
+| 8 | Coverage | PASS | 99% total; `rsvps.py` 99% (line 158 missed), `payment_methods` and `events` services 100% |
+| 9 | OWASP review | PASS | Manual review of the uncommitted `src/` diff: ownership checks, row locks, impersonation block, production guard on local commerce, exception type only in logs. Committed part relies on earlier reviews. No tracked `.env` or `secrets/`; `pip-audit` not run |
+| 10 | GOLDEN-PRINCIPLES review | WARN | `RsvpService.request` and `_book` exceed the ~30-line guideline; not blocking |
+
+**Result:** FAIL on the DoD Minimum only (uncommitted files); all automated gates pass
+
+### Blocking Issues
+- Commit the changes, including the 4 untracked files (not requested in this run).
+
+### Non-blocking, open
+- The last entry in `code-reviewer-findings.md` records 1471 tests; the 7 newer tests have no recorded review.
+- `rsvps.py` line 158 (child profile gone during the recheck) has no test.
+- Midnight availability conflicts need a product decision; provider-token retention needs a DPO decision.
+- `url_for` can block the event loop while role credentials refresh.
+- A database that ran the earlier version of migration 0009 must be recreated or downgraded first.
+- `git diff --check` clean; no TODO/FIXME/HACK in `src/` or `tests/`.
