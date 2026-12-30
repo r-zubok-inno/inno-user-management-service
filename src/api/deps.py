@@ -217,12 +217,19 @@ async def forbid_impersonation(
         raise DomainError(ErrorCode.IMPERSONATION_FORBIDDEN, "Not available while impersonating.")
 
 
-async def require_admin(
-    principal: Annotated[Principal, Depends(get_gated_principal)],
-) -> Principal:
-    """`act` is checked first: an impersonated token never has role super_admin (TASK-003 D-03)."""
+async def forbid_impersonated_admin(
+    principal: Annotated[Principal, Depends(get_principal)],
+) -> None:
+    """Runs before the password gate, so an impersonated caller always gets the same 403."""
     if principal.act is not None:
         raise DomainError(ErrorCode.IMPERSONATION_FORBIDDEN, "Not available while impersonating.")
+
+
+async def require_admin(
+    _: Annotated[None, Depends(forbid_impersonated_admin)],
+    principal: Annotated[Principal, Depends(get_gated_principal)],
+) -> Principal:
+    """An impersonated token never has role super_admin (TASK-003 D-03)."""
     if principal.role is not Role.SUPER_ADMIN:
         raise DomainError(ErrorCode.FORBIDDEN, "Operation not permitted.")
     return principal

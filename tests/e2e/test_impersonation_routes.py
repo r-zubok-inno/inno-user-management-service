@@ -7,13 +7,15 @@ from pytest import mark
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.api.state import AppState
 from src.core.errors import ErrorCode
 from src.core.security import AccessTokenCodec, PasswordHasher
+from src.main import create_app
 from src.models.enums import UserStatus
 from src.models.identity import User
 from tests.e2e.conftest import bearer, login
 from tests.fakes.clock import FrozenClock
-from tests.helpers import audit_rows, create_admin, create_trainer, create_user
+from tests.helpers import app_routes, audit_rows, create_admin, create_trainer, create_user
 
 pytestmark = mark.integration
 
@@ -267,3 +269,42 @@ async def test__impersonate__long_expired_token_is_still_audited(
     assert response.status_code == HTTPStatus.UNAUTHORIZED
     assert response.headers["X-Impersonated-By"]
     assert [row.metadata_ for row in rows] == [{"method": "GET", "path": "/api/v1/me"}]
+
+
+@mark.parametrize("must_change_password", [False, True])
+async def test__impersonate__every_admin_route_is_403(
+    must_change_password: bool,
+    client: AsyncClient,
+    app_state: AppState,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+) -> None:
+    await create_admin(db_session, hasher)
+    target = await create_user(
+        db_session,
+        hasher,
+        email="player@example.com",
+        must_change_password=must_change_password,
+    )
+    started = await client.post(
+        _IMPERSONATE.format(user_id=target.id), json=_REASON, headers=await _admin_headers(client)
+    )
+    headers = bearer(started.json()["access_token"])
+    routes = [
+        route
+        for route in app_routes(create_app(app_state))
+        if route.path.startswith("/api/v1/admin/")
+    ]
+
+    answers = {}
+    for route in routes:
+        path = route.path.replace("{user_id}", str(target.id))
+        response = await client.request(route.method, path, headers=headers, json={})
+        answers[f"{route.method} {route.path}"] = (
+            response.status_code,
+            response.json()["error_code"],
+        )
+
+    expected = (HTTPStatus.FORBIDDEN, ErrorCode.IMPERSONATION_FORBIDDEN)
+    assert answers == dict.fromkeys(answers, expected)
+    assert len(answers) == len(routes) > 0
