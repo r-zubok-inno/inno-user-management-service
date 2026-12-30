@@ -6,14 +6,14 @@ Identity, authentication, RBAC and trainer-tenancy service (Epic-01). It issues 
 
 | File | Purpose | Depends On | Last Updated |
 |------|---------|------------|--------------|
-| architect-architecture.md | System design, components, data flow | - | 2026-12-28 (TASK-001, Epic-01 audit gap fixes G-1..G-6, load results; NFR-001/004 not met; admin coach availability and OpenAPI error codes A-1, A-2, implemented; 2026-12-29 S3 and local commerce adapters) |
-| api-designer-spec.md | Endpoints, schemas, authentication | architect-architecture | 2026-12-28 (TASK-001, P4 contract, logo limits, SVG rules; gap fixes, register locking; admin coach availability, generated error codes and examples; 2026-12-29 Epic-01 partial criteria: events, RSVP, payment methods, `PUT /me/avatar`) |
+| architect-architecture.md | System design, components, data flow | - | 2026-12-28 (TASK-001, Epic-01 audit gap fixes G-1..G-6, load results; NFR-001/004 not met; admin coach availability and OpenAPI error codes A-1, A-2, implemented; 2026-12-29 S3 and local commerce adapters; 2026-12-30 final Epic-01 criteria) |
+| api-designer-spec.md | Endpoints, schemas, authentication | architect-architecture | 2026-12-28 (TASK-001, P4 contract, logo limits, SVG rules; gap fixes, register locking; admin coach availability, generated error codes and examples; 2026-12-29 Epic-01 partial criteria: events, RSVP, payment methods, `PUT /me/avatar`; 2026-12-30 `GET /content`, child erasure, 403/404 rules) |
 | docs-generator-implementation.md | Build process, deployment, tooling | - | - |
 
 ## Key Decisions
 
 - Layered, layer-first `src/` (api -> services -> repositories -> models); services own transactions
-- Tenant = JWT `trainer_id` claim, also stored on the refresh row; switch-context rotates the pair; link validity is checked per request (30 s cache)
+- Tenant = JWT `trainer_id` claim, also stored on the refresh row; switch-context rotates the pair; link validity is checked per request (30 s cache); user status is read from Postgres per request
 - One-time tokens in Postgres `one_time_tokens`, consumed with an atomic conditional UPDATE; issuing a new one supersedes the previous one
 - Append-only `audit_log` (no FKs, INSERT/SELECT grant only); impersonation audit is fail-closed
 - Jobs: ARQ behind the `JobQueue` Protocol, enqueued after commit with a deterministic job_id; outbox is the upgrade path
@@ -26,7 +26,7 @@ Identity, authentication, RBAC and trainer-tenancy service (Epic-01). It issues 
 - P2 rules (TASK-001, `P2-D1..D25` in `tasks/TASK-001/writing-plans-plan-p2.md`): availability and coach assignment (D1-D3); deferred to P4: `Idempotency-Key`, parent notification (D4, D8; P4 delivered the key on approve/deny only, not on `POST /me/players`); object store and RSVP are stubs (D5, D6); profile schema and tenant validity (D9-D11); child login in P2 (D7); registration and redemption (D12-D19); email change is refused under impersonation and for child logins, 3/hour, revokes sessions (D20-D23); avatar validation (D24, D25)
 - P4 rules (TASK-001, `P4-D1..D10` in `tasks/TASK-001/writing-plans-plan-p4.md`): child purchases need parent approval, expiring after 48 h; an unknown charge outcome blocks expiry until settled; only validated logo bytes are published; camp conversion is a port and stub only
 - Avatar objects of erased users are purged by the prefix `avatars/{user_id}/`, not by the stored key (OI-03.1)
-- Epic-01 gap fixes (TASK-001, G-1..G-6 in `architect-architecture.md`; implemented): object purge tracked by `user_erasures.objects_purged_at`; bounded audit of expired impersonation tokens; token purge with `SKIP LOCKED`; verified parent required for every approve; a signup locks the static share link last
+- Epic-01 gap fixes (TASK-001, G-1..G-6 in `architect-architecture.md`; implemented): object purge tracked by `user_erasures.objects_purged_at`; audit of expired impersonation tokens (unbounded since 2026-12-30); token purge with `SKIP LOCKED`; verified parent required for every approve; a signup locks the static share link last
 - Remaining gaps (TASK-001, A-1/A-2 in `architect-architecture.md`; implemented): super_admin reads a coach's week through its own `/admin` route; guard error codes in OpenAPI are derived from the dependency tree, service codes stay on the route
 
 ## Tech Stack

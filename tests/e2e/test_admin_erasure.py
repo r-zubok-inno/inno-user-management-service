@@ -306,14 +306,6 @@ async def test__erase__requires_admin_and_rejects_impersonated_principal(
     assert response.json()["error_code"] == ErrorCode.IMPERSONATION_FORBIDDEN
 
 
-async def test__openapi__erasure_lists_child_login_conflict(client: AsyncClient) -> None:
-    schema = (await client.get("/api/v1/openapi.json")).json()
-
-    erase = schema["paths"]["/api/v1/admin/users/{user_id}"]["delete"]
-
-    assert "CHILD_LOGIN_ERASURE_UNSUPPORTED" in erase["responses"]["409"]["description"]
-
-
 async def _admin_id(session: AsyncSession) -> UUID:
     async def query(inner: AsyncSession) -> UUID:
         statement = select(User.id).where(User.email == "admin@example.com")
@@ -426,3 +418,50 @@ async def test__erase_parent__expires_a_marked_approval_and_keeps_the_marker(
     statement = select(PurchaseApproval.status, PurchaseApproval.charge_unconfirmed_at)
     rows = await read(db_session, lambda s: s.execute(statement))
     assert [tuple(row) for row in rows] == [(ApprovalStatus.EXPIRED, expected_marked_at)]
+
+
+async def test__erase_child_login__scrubs_the_approvals_and_stored_responses_about_the_child(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    clock: FrozenClock,
+) -> None:
+    expected_approvals = [(ApprovalStatus.DENIED, None), (ApprovalStatus.EXPIRED, None)]
+    expected_keys = ["sibling"]
+    headers = await _admin(client, db_session, hasher)
+    trainer = await create_trainer(db_session, hasher)
+    parent = await create_user(db_session, hasher, email=_PARENT_EMAIL)
+    child_login = await create_user(db_session, hasher, email=_CHILD_LOGIN)
+    kid = await create_player_profile(db_session, parent, is_dependent=True, login_user=child_login)
+    sibling = await create_player_profile(
+        db_session, parent, is_dependent=True, display_name="Sibling"
+    )
+    for status in (ApprovalStatus.PENDING, ApprovalStatus.DENIED):
+        await create_approval(
+            db_session,
+            trainer,
+            kid,
+            requested_at=clock.now(),
+            status=status,
+            parent_note="secret note",
+        )
+    async with db_session.begin():
+        db_session.add_all(
+            IdempotencyKey(
+                principal_id=parent.id,
+                key=key,
+                endpoint="POST /a",
+                request_hash="h",
+                response_body={"player_profile_id": str(profile.id), "parent_note": "note"},
+            )
+            for key, profile in (("kid", kid), ("sibling", sibling))
+        )
+
+    response = await client.delete(f"{_USERS}/{child_login.id}", headers=headers)
+
+    assert response.status_code == HTTPStatus.OK, response.text
+    statement = select(PurchaseApproval.status, PurchaseApproval.parent_note)
+    rows = await read(db_session, lambda s: s.execute(statement))
+    keys = await read(db_session, lambda s: s.scalars(select(IdempotencyKey.key)))
+    assert sorted(tuple(row) for row in rows) == expected_approvals
+    assert list(keys) == expected_keys

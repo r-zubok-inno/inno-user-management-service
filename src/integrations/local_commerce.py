@@ -1,6 +1,8 @@
 """Stand-in for Epic-02/05 while they do not exist. Records bookings; moves NO money."""
 
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
+from typing import Self
 from uuid import UUID
 
 from sqlalchemy import select
@@ -24,11 +26,20 @@ from src.models.enums import RsvpStatus
 
 
 class LocalPurchaseGateway:
-    """Own session per call (port rule). Idempotent by `approval_id` through its unique index."""
+    """Local ledger. Joins the caller's transaction, so booking and approval commit together.
 
-    def __init__(self, sessions: SessionFactory, clock: Clock) -> None:
+    Without a caller it uses its own transaction. Idempotent by `approval_id`.
+    """
+
+    def __init__(
+        self, sessions: SessionFactory, clock: Clock, *, caller: AsyncSession | None = None
+    ) -> None:
         self._sessions = sessions
         self._clock = clock
+        self._caller = caller
+
+    def joined(self, session: AsyncSession) -> Self:
+        return type(self)(self._sessions, self._clock, caller=session)
 
     async def complete(
         self,
@@ -43,7 +54,7 @@ class LocalPurchaseGateway:
     ) -> None:
         if subject_type != EVENT_RSVP:
             raise _not_charged(ErrorCode.NOT_AVAILABLE, "This purchase type is not available yet.")
-        async with self._sessions() as session, session.begin():
+        async with self._transaction() as session:
             row = await _by_approval(session, approval_id)
             if row is None:
                 event = await session.get(Event, subject_id)
@@ -72,7 +83,7 @@ class LocalPurchaseGateway:
 
     async def cancel(self, *, approval_id: UUID) -> ChargeState:
         """A tombstone takes the unique key, so a late `complete` cannot book."""
-        async with self._sessions() as session, session.begin():
+        async with self._transaction() as session:
             await session.execute(
                 insert(Rsvp)
                 .values(approval_id=approval_id, status=RsvpStatus.CANCELLED)
@@ -81,6 +92,16 @@ class LocalPurchaseGateway:
             row = await _by_approval(session, approval_id)
         charged = row is not None and row.status is RsvpStatus.CONFIRMED
         return ChargeState.CHARGED if charged else ChargeState.NOT_CHARGED
+
+    @asynccontextmanager
+    async def _transaction(self) -> AsyncIterator[AsyncSession]:
+        if self._caller is not None and self._caller.in_transaction():
+            # Savepoint: a refusal or database error leaves the caller's transaction usable.
+            async with self._caller.begin_nested():
+                yield self._caller
+            return
+        async with self._sessions() as session, session.begin():
+            yield session
 
 
 class LocalRsvpGateway:

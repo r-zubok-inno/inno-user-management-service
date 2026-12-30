@@ -8,6 +8,7 @@ from src.api.v1.admin import schemas as admin
 from src.api.v1.auth import schemas as auth
 from src.api.v1.common import availability
 from src.api.v1.common import schemas as common
+from src.api.v1.content import schemas as content
 from src.api.v1.events import schemas as events
 from src.api.v1.me import (
     approval_schemas,
@@ -135,6 +136,13 @@ _PAYMENT_METHOD = {"id": _ID, "created_at": _AT}
 _UPLOAD_REQUEST = {"content_type": "image/png", "size_bytes": 204800}
 _REASON = {"reason": "support ticket 4711"}
 
+_CONTENT = {
+    "id": _ID,
+    "trainer_id": _TRAINER_ID,
+    "title": "Warm-up",
+    "body": "Text",
+    "created_at": _AT,
+}
 EXAMPLES: dict[type[BaseModel], dict[str, Any]] = {
     # auth
     auth.LoginRequest: {"identifier": _EMAIL, "password": _PASSWORD},
@@ -175,6 +183,8 @@ EXAMPLES: dict[type[BaseModel], dict[str, Any]] = {
         "windows": [{"id": _ID, **_WINDOW}],
     },
     # events
+    content.ContentResponse: _CONTENT,
+    common.CursorPage[content.ContentResponse]: {"items": [_CONTENT], "next_cursor": None},
     events.CreateEvent: _NEW_EVENT,
     events.EventResponse: _EVENT,
     common.CursorPage[events.EventResponse]: {"items": [_EVENT], "next_cursor": None},

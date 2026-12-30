@@ -18,6 +18,7 @@ from src.core.security import PasswordHasher, decrypt_delivery
 from src.models.approvals import PurchaseApproval
 from src.models.audit import AuditLog
 from src.models.commerce import Event as CommerceEvent
+from src.models.content import ContentItem
 from src.models.enums import (
     ApprovalStatus,
     LinkSource,
@@ -353,3 +354,10 @@ async def audit_rows(session: AsyncSession, action: str) -> list[AuditLog]:
     async with session.begin():
         result = await session.execute(select(AuditLog).where(AuditLog.action == action))
     return list(result.scalars())
+
+
+async def create_content(session: AsyncSession, trainer: User, *, title: str) -> ContentItem:
+    item = ContentItem(id=uuid7(), trainer_id=trainer.id, title=title, body="Text")
+    async with session.begin():
+        session.add(item)
+    return item

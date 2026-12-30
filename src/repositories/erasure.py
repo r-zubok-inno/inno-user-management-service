@@ -101,6 +101,19 @@ class ErasureRepository:
         )
         return result.scalar_one_or_none()
 
+    async def child_login_profiles(self, login_user_id: UUID) -> list[PlayerProfile]:
+        """Dependent profiles this user signs in to but does not own."""
+        result = await self._session.execute(
+            select(PlayerProfile)
+            .where(
+                PlayerProfile.login_user_id == login_user_id,
+                PlayerProfile.owner_user_id != login_user_id,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        return list(result.scalars())
+
     async def deactivate_links(self, profile_ids: list[UUID]) -> None:
         await self._session.execute(
             update(TrainerPlayerLink)
@@ -170,9 +183,12 @@ class ErasureRepository:
             .execution_options(synchronize_session=False)
         )
 
-    async def scrub_approvals(self, user_ids: list[UUID]) -> None:
+    async def scrub_approvals(self, user_ids: list[UUID], profile_ids: list[UUID]) -> None:
         """Nothing stays open, no parent free text, and no stored response survives."""
-        theirs = PurchaseApproval.parent_user_id.in_(user_ids)
+        theirs = or_(
+            PurchaseApproval.parent_user_id.in_(user_ids),
+            PurchaseApproval.player_profile_id.in_(profile_ids),
+        )
         await self._session.execute(
             update(PurchaseApproval)
             .where(theirs, PurchaseApproval.status == ApprovalStatus.PENDING)
@@ -187,7 +203,15 @@ class ErasureRepository:
         )
         await self._session.execute(
             delete(IdempotencyKey)
-            .where(IdempotencyKey.principal_id.in_(user_ids))
+            .where(
+                or_(
+                    IdempotencyKey.principal_id.in_(user_ids),
+                    # A parent's stored response about this player carries the note.
+                    IdempotencyKey.response_body["player_profile_id"].astext.in_(
+                        [str(profile_id) for profile_id in profile_ids]
+                    ),
+                )
+            )
             .execution_options(synchronize_session=False)
         )
 

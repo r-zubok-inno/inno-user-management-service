@@ -48,6 +48,7 @@ _EXPECTED_TABLES = {
     "events",
     "rsvps",
     "payment_methods",
+    "content_items",
 }
 _INSERT_USER = text(
     "INSERT INTO users (id, email, password_hash, role, status) "

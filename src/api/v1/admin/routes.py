@@ -260,7 +260,6 @@ async def reactivate_user(
         ErrorCode.NOT_FOUND,
         ErrorCode.ALREADY_ERASED,
         ErrorCode.TENANT_NOT_EMPTY,
-        ErrorCode.CHILD_LOGIN_ERASURE_UNSUPPORTED,
     ),
 )
 async def erase_user(

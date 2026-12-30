@@ -51,9 +51,7 @@ class Event(TimestampMixin, Base):
 class Rsvp(TimestampMixin, Base):
     """Ledger of the local purchase adapter.
 
-    NO foreign keys on purpose: the adapter writes in its own transaction while the caller holds
-    FOR UPDATE on the parent user. An FK check needs KEY SHARE on that row and would wait until
-    the gateway timeout.
+    No foreign keys: cancellation tombstones have no player or event.
     """
 
     __tablename__ = "rsvps"

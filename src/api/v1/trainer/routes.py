@@ -11,6 +11,7 @@ from src.api.deps import (
     require_role,
     require_tenant_scope,
 )
+from src.api.hidden import HiddenRoute
 from src.api.providers import (
     get_availability_service,
     get_event_service,
@@ -34,6 +35,7 @@ router = APIRouter(
     tags=["trainer"],
     dependencies=[Depends(require_role(Role.TRAINER)), Depends(require_tenant_scope)],
 )
+_hidden = APIRouter(route_class=HiddenRoute)  # 01.10#1
 
 router.include_router(share_links_router)  # inherits the guards above
 router.include_router(coaches_router)
@@ -89,17 +91,20 @@ async def player_availability(
     )
 
 
-@router.get(
+@_hidden.get(
     "/coaches/{coach_id}/availability",
     response_model=AvailabilityResponse,
     summary="Availability of one of my coaches",
     operation_id="trainer_coach_availability",
-    responses=_READ_ERRORS,
+    responses=error_responses(ErrorCode.NOT_FOUND),
 )
 async def coach_availability(
     coach_id: UUID, scope: _ScopeDep, service: _AvailabilityDep
 ) -> AvailabilityResponse:
     return to_availability_response(await service.get_for_trainer_coach(scope.trainer_id, coach_id))
+
+
+router.include_router(_hidden)  # after the route; inherits the trainer guards
 
 
 @router.post(

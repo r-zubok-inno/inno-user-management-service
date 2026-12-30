@@ -57,8 +57,9 @@ class EmailSender(Protocol):
 class RsvpGateway(Protocol):
     """Epic-02 boundary (decision P2-D6): blocks removing a dependent from trainers.
 
-    One call covers every trainer link of the player. Callers must not hold DB locks while
-    awaiting it and must bound it with a timeout (see `PlayerService`).
+    One call covers every trainer link of the player. The unlink calls it again while
+    holding the link lock, so it must only read, take no identity locks, see committed bookings,
+    and be bounded by a timeout.
     """
 
     async def future_paid_commitment_ids(
@@ -87,7 +88,9 @@ class PurchaseGateway(Protocol):
     """Epic-02/05 boundary (P4-D2): executes a purchase the parent approved.
 
     The adapter MUST be idempotent by `approval_id`: the caller's commit can fail after this
-    call succeeded. It MUST NOT use the caller's database session.
+    call succeeded. An adapter for an external
+    service MUST NOT use the caller's database session; the local ledger adapter joins it so
+    both commit or roll back together.
 
     Raise `PurchaseNotChargedError` when nothing was charged. Every other exception means the
     outcome is unknown: the approval cannot be denied or expired until it is settled.

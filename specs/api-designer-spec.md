@@ -19,7 +19,7 @@
 | Idempotency | `Idempotency-Key` header (required on approvals approve/deny, P4; ignored on `POST /me/players`, where P4 did not deliver it, P2-D4). Same key + same body replays the stored response; same key + different body returns `422 IDEMPOTENCY_KEY_REUSED` |
 | Rate limit | Redis fixed window. `429` + `Retry-After` (seconds). Classes: login 10/min per IP and 5/min per email; password-reset request 5/hour per email; verify-resend 3/hour per user; email change 3/hour per user (P2-D22); `POST /auth/register` 10/min per IP; all other routes 300/min per principal (per IP on unauthenticated routes) |
 | Request id | Every response carries `X-Request-Id`. Error bodies echo it as `request_id` |
-| Impersonation | A response to a request whose token carries `act` has `X-Impersonated-By: <ADMIN_USER_ID>` (D-11). Admin routes, `POST /me/email-change` (P2-D20) and `POST /me/players/{player_id}/login` reject any principal with `act` (`403 IMPERSONATION_FORBIDDEN`) |
+| Impersonation | A response to a request whose token carries `act` has `X-Impersonated-By: <ADMIN_USER_ID>` (D-11). Every `/admin/*` route (also the hidden ones, and before the password-change gate), `POST /me/email-change` (P2-D20) and `POST /me/players/{player_id}/login` reject any principal with `act` (`403 IMPERSONATION_FORBIDDEN`) |
 | Forced password change | While `must_change_password=true`, every route except `POST /me/password`, `POST /auth/setup`, `POST /auth/logout`, `GET /me` returns `403 PASSWORD_CHANGE_REQUIRED` |
 | Content type | `application/json` only. Clients never send file bytes to this API (presigned upload); logo confirm reads and publishes the object server-side |
 | Status codes | `200` read/update/action with body; `201` create; `202` accepted (async or no-oracle); `204` no body (delete/logout) |
@@ -92,7 +92,6 @@ Token failures (`401`) never say which check failed, except the specified codes.
 | `APPROVAL_NOT_PENDING` | 409 | approve/deny a non-pending approval, including one past `expires_at` (lazily flipped to `expired` and committed; TASK-002 R-03) |
 | `TENANT_NOT_EMPTY` | 409 | erase a trainer who still has active player links, active coaches or redeemable share links; `details` = counts only (TASK-002 R-02) |
 | `TARGET_NOT_ACTIVE` | 409 | impersonate a target whose status is `pending`, `inactive` or `deleted` (TASK-002 R-04) |
-| `CHILD_LOGIN_ERASURE_UNSUPPORTED` | 409 | erase a child login on its own; `details.parent_user_id` (interim, TASK-003 M5) |
 | `USERNAME_TAKEN` | 409 | child login username |
 | `USER_ERASED` | 409 | reactivate a deleted user |
 | `ALREADY_ERASED` | 409 | second erasure |
@@ -753,6 +752,8 @@ class CoachSummary(BaseModel):
 `GET /trainer/coaches`: query `is_active`, `cursor`, `limit`; `CursorPage[CoachSummary]`. `GET …/availability`: `AvailabilityResponse`. `POST …/deactivate`: sets `coach_profiles.is_active=false`, writes audit `coach.deactivated` in the same transaction, deletes the coach's `principal:{user_id}` cache hash after commit (it holds one field per tenant context) (stale tenant access bounded to 30 s even without invalidation); returns `200 CoachSummary`.
 **Status codes:** 200; 404 (coach of another tenant); 409 `INVALID_STATE_TRANSITION` (already inactive).
 
+`GET /trainer/coaches/{coach_id}/availability` answers `404` to every refused caller (anonymous, bad or expired token, wrong role, pending password change, expired or closed impersonation), so the route is not disclosed (01.10#1). An open impersonation of the trainer is served as the trainer.
+
 A super_admin reads a coach's week through `GET /admin/users/{user_id}/availability` (module Admin), not this route.
 
 ### [TASK-002] DELETE /trainer/players/{player_id} (2026-12-15)
@@ -999,6 +1000,7 @@ class AdminUpdateUser(StrictRequest):
 ### [TASK-001] POST /admin/users/{user_id}/deactivate and /reactivate (2026-12-14; amended TASK-003, 2026-12-16)
 
 **FR:** FR-023. **Request:** `{"reason": str | None (max 500)}`. **Response:** `200 AdminUserDetail`.
+`status` is read from the database on every authenticated request and is not served from the principal cache (01.12#1).
 Deactivate: `status=inactive`, all refresh families revoked, principal cache entry `principal:{user_id}` deleted after commit. Deactivating a trainer also invalidates the `principal:{user_id}` hash of every user linked to that trainer (a hash holds one field per tenant context, so no `principal:*:{trainer_id}` keys exist and no `SCAN` is used); anything missed is bounded by the 30 s TTL. Historical rows untouched.
 **Reason storage (TASK-003, D-10):** the free-text `reason` is stored in `user_status_changes.reason`, never in `audit_log` (append-only, cannot be scrubbed). The `audit_log` row holds only `{"status_change_id": "<uuid>", "reason_provided": "true"|"false"}`. The reason is scrubbed (set to `NULL`) when the target user is erased.
 **Status codes:** 200; 401; 403 `FORBIDDEN` (caller is not `super_admin`), `IMPERSONATION_FORBIDDEN` (token carries `act`), `PASSWORD_CHANGE_REQUIRED`; 404; 409 `USER_ERASED` (reactivate a deleted user), `INVALID_STATE_TRANSITION`; 422.
@@ -1006,7 +1008,7 @@ Deactivate: `status=inactive`, all refresh families revoked, principal cache ent
 ### [TASK-001] GET /admin/users/{user_id}/availability (2026-12-28)
 
 **FR:** FR-041. `user_id` is `users.id`. **Response:** `200 AvailabilityResponse`.
-**Status codes:** 200; 404 for a target that is not an active coach (`coach_profiles.is_active`, so a suspended user's week stays readable) and for every refused caller (anonymous, bad or expired token, wrong role, impersonation, pending password change), so the route is not disclosed; 422; 429; 503. A super_admin with an expired token therefore gets no refresh signal here.
+**Status codes:** 200; 404 for a target that is not an active coach (`coach_profiles.is_active`, so a suspended user's week stays readable) and for every refused caller (anonymous, bad or expired token, wrong role, pending password change), so the route is not disclosed; `403 IMPERSONATION_FORBIDDEN` for an impersonated caller (01.07#7); 422; 429; 503. A super_admin with an expired token therefore gets no refresh signal here.
 
 ### [TASK-001] DELETE /admin/users/{user_id} (2026-12-14)
 
@@ -1022,7 +1024,7 @@ class ErasureResponse(BaseModel):
 ```
 
 One transaction: anonymise user, profile, owned dependents and child login users; clear `one_time_tokens.payload`; revoke families; insert `user_erasures` (hashed email); audit. No `DELETE FROM users`. Response never contains the original email.
-**Status codes:** 200; 404; 409 `ALREADY_ERASED`; 403 (target is super_admin or self); 409 `TENANT_NOT_EMPTY` (trainer targets only, TASK-002 R-02); `details` keys are `active_player_links`, `active_coaches`, `active_share_links` (counts as strings); 409 `CHILD_LOGIN_ERASURE_UNSUPPORTED` (child login target: its profile belongs to the parent; nothing is changed. Interim until the DPO confirms, TASK-003 M5).
+**Status codes:** 200; 404; 409 `ALREADY_ERASED`; 403 (target is super_admin or self); 409 `TENANT_NOT_EMPTY` (trainer targets only, TASK-002 R-02); `details` keys are `active_player_links`, `active_coaches`, `active_share_links` (counts as strings). A child login target is erased together with the dependent profile it signs in to (01.13#1): the profile is anonymised and its links deactivated, so the parent no longer has that dependent; the parent account stays (DPO confirmation pending). `erased_dependent_count` counts owned dependents only, so it is `0` here.
 
 ### [TASK-001] POST /admin/users/{user_id}/impersonate (2026-12-14)
 
@@ -1067,6 +1069,12 @@ There is no cancel endpoint: a player with a future paid RSVP cannot be unlinked
 `AddPaymentMethod`: `provider_token` matching `^pm_[A-Za-z0-9]{8,64}$`; card numbers are refused and never echoed. `PaymentMethodResponse`: `id`, `created_at`.
 **Status codes:** GET 200; POST 201, or 200 when the token is already stored; DELETE 204; 401; 403; 404; 422. DELETE deactivates the row; erasure deletes it.
 
+### [TASK-001] GET /content (2026-12-30)
+
+**Roles:** player (including a child login); read only, content of the current trainer (tenant from the token). There is no write API; Epic-04 owns authoring.
+**Response:** `200 CursorPage[ContentResponse]` (`id`, `trainer_id`, `title`, `body`, `created_at`), ordered by `created_at`.
+**Status codes:** 200; 401; 403 `FORBIDDEN`, `PASSWORD_CHANGE_REQUIRED`; 404 `CONTEXT_NOT_LINKED`; 422.
+
 ## Cross-cutting Contract Notes
 
 - **Token pair on `switch-context`** replaces the brainstorm's access-token-only response (ADR change in `architect-architecture.md`). Clients replace both tokens.
@@ -1095,6 +1103,7 @@ There is no cancel endpoint: a player with a future paid RSVP cannot be unlinked
 | P2 | GET, POST, DELETE | `/trainer/share-links[/{link_id}]` | trainer |
 | P2 | GET | `/trainer/players/{player_id}/availability`, `/trainer/coaches`, `/trainer/coaches/{coach_id}/availability` | trainer |
 | P2 | POST | `/trainer/coaches/{coach_id}/deactivate` | trainer |
+| P4 | GET | `/content` | player |
 | P3 | DELETE | `/trainer/players/{player_id}` (TASK-002, delivered) | trainer |
 | P2 | GET | `/public/share-links/{code}`, `/public/coaches/{coach_id}` | public |
 | P3 | GET | `/admin/users`, `/admin/users/{user_id}` (TASK-003, delivered) | super_admin |

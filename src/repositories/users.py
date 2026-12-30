@@ -20,6 +20,10 @@ class UserRepository:
     async def get_by_id(self, user_id: UUID) -> User | None:
         return await self._session.get(User, user_id)
 
+    async def get_status(self, user_id: UUID) -> UserStatus | None:
+        result = await self._session.execute(select(User.status).where(User.id == user_id))
+        return result.scalar_one_or_none()
+
     async def get_for_update(self, user_id: UUID) -> User | None:
         result = await self._session.execute(
             select(User)

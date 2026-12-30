@@ -15,6 +15,8 @@ from src.models.enums import Role, UserStatus
 @dataclass(frozen=True)
 class PrincipalState:
     role: Role
+    # Not read: `get_principal` queries status each request. Kept in the payload because
+    # instances of the previous release require the key during a rolling deploy.
     status: UserStatus
     must_change_password: bool
     email_verified: bool

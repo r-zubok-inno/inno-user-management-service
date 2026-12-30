@@ -14,6 +14,7 @@ from fastapi.dependencies.models import Dependant
 from fastapi.routing import iter_route_contexts
 
 from src.api.deps import (
+    forbid_impersonated_admin,
     forbid_impersonation,
     get_gated_principal,
     get_optional_principal,
@@ -42,12 +43,13 @@ GUARD_CODES: dict[object, tuple[ErrorCode, ...]] = {
     require_admin: (ErrorCode.FORBIDDEN, ErrorCode.IMPERSONATION_FORBIDDEN),
     require_tenant_scope: (ErrorCode.CONTEXT_NOT_LINKED,),
     forbid_impersonation: (ErrorCode.IMPERSONATION_FORBIDDEN,),
+    forbid_impersonated_admin: (ErrorCode.IMPERSONATION_FORBIDDEN,),
     ip_rate_limit: (ErrorCode.RATE_LIMITED,),
     register_rate_limit: (ErrorCode.RATE_LIMITED,),
     require_parent: (ErrorCode.CHILD_FORBIDDEN,),
 }
 # Operations served by `HiddenRoute`.
-_HIDDEN_OPERATIONS = frozenset({"admin_coach_availability"})
+_HIDDEN_OPERATIONS = frozenset({"admin_coach_availability", "trainer_coach_availability"})
 
 
 def install_openapi(app: FastAPI) -> None:
@@ -99,7 +101,8 @@ def _rewrite_errors(operation: dict[str, Any], guard_codes: set[str]) -> None:
         codes = {
             code
             for code in codes
-            if status_for(ErrorCode(code)) not in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN)
+            if code == ErrorCode.IMPERSONATION_FORBIDDEN.value
+            or status_for(ErrorCode(code)) not in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN)
         }
     grouped: dict[HTTPStatus, list[ErrorCode]] = {}
     for code in sorted(ErrorCode(name) for name in codes):

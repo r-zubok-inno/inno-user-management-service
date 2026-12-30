@@ -16,12 +16,14 @@ from src.core.ports import (
 from src.core.rate_limit import RateLimiter
 from src.core.security import AccessTokenCodec, PasswordHasher
 from src.db.session import UnitOfWork
+from src.integrations.local_commerce import LocalPurchaseGateway
 from src.repositories.admin import AdminRepository
 from src.repositories.approvals import ApprovalRepository
 from src.repositories.audit import AuditRepository
 from src.repositories.availability import AvailabilityRepository
 from src.repositories.branding import BrandingRepository
 from src.repositories.coaches import CoachRepository
+from src.repositories.content import ContentRepository
 from src.repositories.erasure import ErasureRepository
 from src.repositories.events import EventRepository
 from src.repositories.idempotency import IdempotencyRepository
@@ -43,6 +45,7 @@ from src.services.branding import BrandingService
 from src.services.child_login import ChildLoginService
 from src.services.coaches import CoachService
 from src.services.commitments import CommitmentGuard
+from src.services.content import ContentService
 from src.services.contexts import ContextService
 from src.services.email_change import EmailChangeService
 from src.services.erasure import ErasureService
@@ -112,7 +115,7 @@ class ServiceBuilder:
             idempotency=IdempotencyRepository(self._session),
             users=UserRepository(self._session),
             players=PlayerRepository(self._session),
-            purchases=self._deps.purchases,
+            purchases=self._purchases(),
             audit=self._audit(),
             clock=self._deps.clock,
         )
@@ -184,6 +187,9 @@ class ServiceBuilder:
             storage=self._deps.storage,
         )
 
+    def content(self) -> ContentService:
+        return ContentService(uow=self._uow(), content=ContentRepository(self._session))
+
     def events(self) -> EventService:
         return EventService(
             uow=self._uow(),
@@ -200,7 +206,7 @@ class ServiceBuilder:
             players=PlayerRepository(self._session),
             users=UserRepository(self._session),
             approvals=self.approvals(),
-            purchases=self._deps.purchases,
+            purchases=self._purchases(),
             audit=self._audit(),
             clock=self._deps.clock,
         )
@@ -306,6 +312,12 @@ class ServiceBuilder:
             clock=deps.clock,
             settings=deps.settings,
         )
+
+    def _purchases(self) -> PurchaseGateway:
+        gateway = self._deps.purchases
+        if isinstance(gateway, LocalPurchaseGateway):
+            return gateway.joined(self._session)
+        return gateway
 
     def _erasure(self) -> ErasureService:
         deps = self._deps

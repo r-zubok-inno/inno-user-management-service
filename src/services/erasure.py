@@ -72,13 +72,17 @@ class ErasureService:
     async def erase(
         self, *, admin_id: UUID, target_id: UUID, reason: str | None, ctx: RequestContext
     ) -> ErasureResult:
-        """Check order (R-02): 404, 403 (admin or self), ALREADY_ERASED, then the role rules:
-        CHILD_LOGIN_ERASURE_UNSUPPORTED (child login) or TENANT_NOT_EMPTY (trainer).
+        """Check order (R-02): 404, 403 (admin or self), ALREADY_ERASED, TENANT_NOT_EMPTY
+        (trainer). A child login is erased with the dependent profile it signs in to (01.13#1).
         """
         # One unusable random password for everything erased here; hashed outside the transaction.
         unusable_hash = await self._hasher.hash(token_urlsafe(32))
         async with self._uow.begin():
             now = self._clock.now()
+            # Parent row first, the order of profile delete and approvals: no deadlock.
+            parent_id = await self._erasure.parent_of_child_login(target_id)
+            if parent_id is not None:
+                await self._users.get_for_update(parent_id)
             target = await self._users.get_for_update(target_id)  # lock BEFORE counting (R-02)
             if target is None:
                 raise DomainError(ErrorCode.NOT_FOUND, "User not found.")
@@ -86,18 +90,6 @@ class ErasureService:
                 raise DomainError(ErrorCode.FORBIDDEN, "Operation not permitted.")
             if target.status is UserStatus.DELETED:
                 raise DomainError(ErrorCode.ALREADY_ERASED, "User was already erased.")
-            parent_id = await self._erasure.parent_of_child_login(target.id)
-            if parent_id is not None:
-                # Interim (TASK-003 M5, DPO to confirm): the child's profile belongs to the parent,
-                # so erasing the login alone would report success and keep the child's data.
-                raise DomainError(
-                    ErrorCode.CHILD_LOGIN_ERASURE_UNSUPPORTED,
-                    (
-                        "Erasing a child login on its own is not supported yet; "
-                        "nothing was changed. Refer the request to the Data Protection Officer."
-                    ),
-                    details={"parent_user_id": str(parent_id)},
-                )
             if target.role is Role.TRAINER:
                 occupancy = await self._tenancy.trainer_occupancy(target.id, now=now)
                 if not occupancy.is_empty:
@@ -106,8 +98,9 @@ class ErasureService:
                         "Trainer still has active players, coaches or share links.",
                         details=occupancy.as_error_details(),
                     )
-            profiles = await self._erasure.owned_profiles(target.id)
-            users = [target, *await self._child_logins(profiles)]
+            owned = await self._erasure.owned_profiles(target.id)
+            profiles = [*owned, *await self._erasure.child_login_profiles(target.id)]
+            users = [target, *await self._child_logins(owned)]
             ledger_ids: dict[UUID, UUID] = {}
             for user in users:
                 ledger_ids[user.id] = await self._anonymise_user(
@@ -118,10 +111,10 @@ class ErasureService:
             await self._impersonations.close_for_targets(user_ids, now, "erased")
             await self._erasure.purge_tokens(user_ids, now)
             await self._erasure.scrub_reasons(user_ids)  # D-10
-            await self._erasure.scrub_approvals(user_ids)
+            await self._erasure.scrub_approvals(user_ids, [p.id for p in profiles])
             await self._erasure.delete_availability([p.id for p in profiles], user_ids)
             await self._erasure.delete_payment_methods(user_ids)
-            dependents = sum(1 for profile in profiles if profile.is_dependent)
+            dependents = sum(1 for profile in owned if profile.is_dependent)
             self._audit.record(
                 "user.erased",
                 actor_user_id=admin_id,
@@ -143,9 +136,8 @@ class ErasureService:
                     job_id=f"{JobName.PURGE_ERASED_OBJECTS.value}:{user_id}",
                     user_id=str(user_id),
                 )
-        await invalidate_after_commit(
-            self._cache.invalidate_many(user_ids), user_count=len(user_ids)
-        )
+        cached = user_ids if parent_id is None else [*user_ids, parent_id]
+        await invalidate_after_commit(self._cache.invalidate_many(cached), user_count=len(cached))
         if old_slug is not None:
             await self._forget_public_branding(old_slug)
         return ErasureResult(

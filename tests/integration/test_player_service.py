@@ -1,4 +1,4 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import date, timedelta
 from typing import cast
 from uuid import UUID, uuid4
@@ -17,6 +17,7 @@ from src.models.identity import User
 from src.models.profiles import PlayerProfile, TrainerPlayerLink
 from src.repositories.users import UserRepository
 from src.services import commitments as commitments_module
+from src.services import players as players_module
 from src.services.factory import ServiceBuilder
 from src.services.players import FieldValue, NewDependent
 from src.services.principal_cache import PrincipalCache
@@ -292,8 +293,8 @@ async def test__players__delete_checks_all_trainers_in_one_call_outside_a_transa
 
     await service.delete(parent_id, player_id)
 
-    assert rsvp.calls == [(player_id, tuple(trainer_ids))]
-    assert in_transaction == [False]
+    assert rsvp.calls == [(player_id, tuple(trainer_ids))] * 2
+    assert in_transaction == [False, True]
 
 
 async def test__players__delete_with_a_slow_rsvp_service_is_not_available(
@@ -349,6 +350,104 @@ async def test__players__delete_deactivates_links_and_invalidates_the_child_logi
     ).all()
     assert list(statuses) == [LinkStatus.INACTIVE]
     invalidate.assert_awaited_once_with(child_id)
+
+
+async def test__players__delete_rechecks_commitments_for_a_link_added_during_the_check(
+    db_session: AsyncSession,
+    builder: ServiceBuilder,
+    parent: User,
+    trainer: User,
+    hasher: PasswordHasher,
+    rsvp: FakeRsvpGateway,
+    clock: FrozenClock,
+    mocker: MockerFixture,
+) -> None:
+    parent_id, trainer_id = parent.id, trainer.id
+    profile = await create_player_profile(db_session, parent, is_dependent=True)
+    player_id = profile.id
+    await link_player(db_session, trainer, profile, linked_at=clock.now())
+    second = await create_trainer(db_session, hasher, email="second@example.com", slug="other")
+    second_id = second.id
+
+    async def _link_once() -> None:
+        if not rsvp.calls:
+            await link_player(db_session, second, profile, linked_at=clock.now())
+
+    _run_during_unlocked_check(mocker, db_session, rsvp, _link_once)
+
+    await builder.players().delete(parent_id, player_id)
+
+    statuses = await db_session.scalars(
+        select(TrainerPlayerLink.status).where(TrainerPlayerLink.player_profile_id == player_id)
+    )
+    both = tuple(sorted([trainer_id, second_id]))
+    assert rsvp.calls == [(player_id, (trainer_id,)), (player_id, both), (player_id, both)]
+    assert list(statuses) == [LinkStatus.INACTIVE] * 2
+
+
+async def test__players__delete_gives_up_when_links_keep_changing(
+    db_session: AsyncSession,
+    builder: ServiceBuilder,
+    parent: User,
+    trainer: User,
+    hasher: PasswordHasher,
+    rsvp: FakeRsvpGateway,
+    clock: FrozenClock,
+    mocker: MockerFixture,
+) -> None:
+    parent_id = parent.id
+    profile = await create_player_profile(db_session, parent, is_dependent=True)
+    player_id = profile.id
+    await link_player(db_session, trainer, profile, linked_at=clock.now())
+    pending = [
+        await create_trainer(db_session, hasher, email=f"t{number}@example.com", slug=f"t{number}")
+        for number in range(players_module._DELETE_ATTEMPTS)
+    ]
+
+    async def _link_next() -> None:
+        await link_player(db_session, pending.pop(), profile, linked_at=clock.now())
+
+    _run_during_unlocked_check(mocker, db_session, rsvp, _link_next)
+
+    with raises(DomainError) as raised:
+        await builder.players().delete(parent_id, player_id)
+    still_there = await builder.players().get(parent_id, player_id)
+
+    assert raised.value.code is ErrorCode.NOT_AVAILABLE
+    assert still_there.profile.is_active
+    assert not pending
+
+
+async def test__players__delete_is_refused_when_the_owner_is_deactivated_during_the_check(
+    db_session: AsyncSession,
+    builder: ServiceBuilder,
+    parent: User,
+    trainer: User,
+    rsvp: FakeRsvpGateway,
+    clock: FrozenClock,
+    mocker: MockerFixture,
+) -> None:
+    parent_id = parent.id
+    profile = await create_player_profile(db_session, parent, is_dependent=True)
+    player_id = profile.id
+    await link_player(db_session, trainer, profile, linked_at=clock.now())
+
+    async def _deactivate_owner() -> None:
+        async with db_session.begin():
+            await db_session.execute(
+                update(User).where(User.id == parent_id).values(status=UserStatus.INACTIVE)
+            )
+
+    _run_during_unlocked_check(mocker, db_session, rsvp, _deactivate_owner)
+
+    with raises(DomainError) as raised:
+        await builder.players().delete(parent_id, player_id)
+
+    is_active = await db_session.scalar(
+        select(PlayerProfile.is_active).where(PlayerProfile.id == player_id)
+    )
+    assert raised.value.code is ErrorCode.NOT_FOUND
+    assert is_active
 
 
 async def test__players__child_login_cannot_delete_a_dependent(
@@ -539,8 +638,8 @@ async def test__players__remove_trainer_checks_commitments_outside_a_transaction
 
     await service.remove_trainer(parent_id, player_id, trainer_id)
 
-    assert rsvp.calls == [(player_id, (trainer_id,))]
-    assert in_transaction == [False]
+    assert rsvp.calls == [(player_id, (trainer_id,))] * 2
+    assert in_transaction == [False, True]
 
 
 async def test__players__trainer_link_changes_invalidate_the_child_login(
@@ -673,3 +772,20 @@ def _new(
         trainer_ids=trainer_ids,
         token_spend_requires_approval=True,
     )
+
+
+def _run_during_unlocked_check(
+    mocker: MockerFixture,
+    session: AsyncSession,
+    rsvp: FakeRsvpGateway,
+    action: Callable[[], Awaitable[None]],
+) -> None:
+    """Runs `action` in the commitment checks made between the two transactions of `delete`."""
+    original = rsvp.future_paid_commitment_ids
+
+    async def _interleaved(*, player_profile_id: UUID, trainer_ids: Sequence[UUID]) -> object:
+        if not session.in_transaction():
+            await action()
+        return await original(player_profile_id=player_profile_id, trainer_ids=trainer_ids)
+
+    mocker.patch.object(rsvp, "future_paid_commitment_ids", _interleaved)

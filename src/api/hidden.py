@@ -1,4 +1,7 @@
-"""Routes whose existence is not disclosed: every refused caller gets 404 (01.10#1)."""
+"""Routes whose existence is not disclosed (01.10#1).
+
+Every refused caller gets 404, except an impersonated one, who gets 403 (01.07#7).
+"""
 
 from collections.abc import Callable, Coroutine
 from http import HTTPStatus
@@ -22,7 +25,7 @@ class HiddenRoute(APIRoute):
             try:
                 return await handler(request)
             except DomainError as exc:
-                if exc.status in _REFUSALS:
+                if exc.status in _REFUSALS and exc.code is not ErrorCode.IMPERSONATION_FORBIDDEN:
                     raise DomainError(ErrorCode.NOT_FOUND, "Not found.") from exc
                 raise
 

@@ -1,6 +1,6 @@
 """Regression tests for TASK-003 review findings M2, M5 and M6.
 
-The M5 test pins the interim 409 until the DPO confirms the behaviour.
+M5: a child login is erased with the profile it signs in to.
 """
 
 from datetime import date
@@ -65,10 +65,9 @@ async def test__erase_provisioned_trainer__leaves_no_personal_text_in_any_column
     assert residue == {}
 
 
-async def test__erase_child_login__is_rejected_and_changes_nothing(
+async def test__erase_child_login__anonymises_the_login_and_its_profile(
     client: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher
 ) -> None:
-    """Interim behaviour: 409 until the DPO confirms how a child login is erased."""
     headers = await _admin_headers(client, db_session, hasher)
     parent = await create_user(db_session, hasher, email="parent@example.com")
     child = await create_user(db_session, hasher, email="child@example.com")
@@ -85,27 +84,39 @@ async def test__erase_child_login__is_rejected_and_changes_nothing(
         profile.school = _CHILD_SCHOOL
         profile.emergency_contact = {"name": _CHILD_NAME}
 
-    response = await client.delete(f"{_USERS}/{child.id}", headers=headers)
+    response = await client.delete(f"{_USERS}/{child_id}", headers=headers)
 
-    async def stored(session: AsyncSession) -> PlayerProfile:
+    async def stored(session: AsyncSession) -> tuple[PlayerProfile, UserStatus, UserStatus]:
         statement = select(PlayerProfile).where(PlayerProfile.id == profile_id)
-        return (
+        row = (
             await session.execute(statement.execution_options(populate_existing=True))
         ).scalar_one()
+        statuses = select(User.status).where(User.id == child_id)
+        parent_statuses = select(User.status).where(User.id == parent_id)
+        return (
+            row,
+            (await session.execute(statuses)).scalar_one(),
+            (await session.execute(parent_statuses)).scalar_one(),
+        )
 
-    row = await read(db_session, stored)
+    row, child_status, parent_status = await read(db_session, stored)
 
-    async def status(session: AsyncSession) -> UserStatus:
-        return (await session.execute(select(User.status).where(User.id == child_id))).scalar_one()
-
-    assert response.status_code == HTTPStatus.CONFLICT, response.text
-    assert response.json()["error_code"] == ErrorCode.CHILD_LOGIN_ERASURE_UNSUPPORTED
-    assert response.json()["details"] == {"parent_user_id": str(parent_id)}
-    assert (row.display_name, row.birth_date, await read(db_session, status)) == (
-        _CHILD_NAME,
-        _CHILD_BIRTH_DATE,
-        UserStatus.ACTIVE,
+    assert response.status_code == HTTPStatus.OK, response.text
+    assert response.json()["erased_dependent_count"] == 0
+    assert (row.display_name, row.birth_date, row.school, row.emergency_contact, row.is_active) == (
+        "Deleted Player",
+        None,
+        None,
+        None,
+        False,
     )
+    assert (child_status, parent_status) == (UserStatus.DELETED, UserStatus.ACTIVE)
+    residue = {
+        needle: columns
+        for needle in ("ottoline", "vexley", "child@example.com")
+        if (columns := await text_columns_containing(db_session, needle))
+    }
+    assert residue == {}
 
 
 async def test__impersonation_audit__unreachable_database_is_503_audit_unavailable(

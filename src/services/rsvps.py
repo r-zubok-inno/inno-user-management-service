@@ -121,8 +121,8 @@ class RsvpService:
         """Direct purchase. The key is derived, so a retry cannot book twice.
 
         The owner, child profile and link rows stay locked across the gateway call, as on
-        approval, so the link cannot end in between. The adapter commits on its own: if our
-        commit then fails, a retry writes the missing audit row.
+        approval, so the link cannot end in between. The local adapter writes in this transaction;
+        an external one commits on its own, and a retry then writes the missing audit row.
         """
         async with self._uow.begin():
             owner = await self._users.get_for_update(player.owner_user_id)

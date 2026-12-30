@@ -130,12 +130,13 @@ async def get_principal(
             # Raises IMPERSONATION_EXPIRED unless the session is still open.
             await _require_open_impersonation(state, session, expired.claims, expired.claims.act)
         raise
+    # Never cached (01.12#1): a deactivation must bite even if cache invalidation was lost.
+    async with session.begin():
+        status = await UserRepository(session).get_status(claims.user_id)
+    if status is not UserStatus.ACTIVE:
+        raise _unauthenticated()
     user_state = await _load_state(state, session, claims.user_id, claims.trainer_id)
-    if (
-        user_state is None
-        or user_state.status is not UserStatus.ACTIVE
-        or user_state.role is not claims.role
-    ):
+    if user_state is None or user_state.role is not claims.role:
         raise _unauthenticated()
     if claims.act is not None:
         await _require_open_impersonation(state, session, claims, claims.act)
@@ -212,16 +213,21 @@ async def forbid_impersonation(
     principal: Annotated[Principal, Depends(get_gated_principal)],
 ) -> None:
     """For actions whose effect outlives the impersonation session, such as creating credentials."""
-    if principal.act is not None:
-        raise DomainError(ErrorCode.IMPERSONATION_FORBIDDEN, "Not available while impersonating.")
+    _check_if_not_impersonating(principal)
+
+
+async def forbid_impersonated_admin(
+    principal: Annotated[Principal, Depends(get_principal)],
+) -> None:
+    """Runs before the password gate, so an impersonated caller always gets the same 403."""
+    _check_if_not_impersonating(principal)
 
 
 async def require_admin(
+    _: Annotated[None, Depends(forbid_impersonated_admin)],
     principal: Annotated[Principal, Depends(get_gated_principal)],
 ) -> Principal:
-    """`act` is checked first: an impersonated token never has role super_admin (TASK-003 D-03)."""
-    if principal.act is not None:
-        raise DomainError(ErrorCode.IMPERSONATION_FORBIDDEN, "Not available while impersonating.")
+    """An impersonated token never has role super_admin (TASK-003 D-03)."""
     if principal.role is not Role.SUPER_ADMIN:
         raise DomainError(ErrorCode.FORBIDDEN, "Operation not permitted.")
     return principal
@@ -273,6 +279,11 @@ async def _require_open_impersonation(
         )
     if row is None:
         raise DomainError(ErrorCode.IMPERSONATION_EXPIRED, "Impersonation session ended.")
+
+
+def _check_if_not_impersonating(principal: Principal) -> None:
+    if principal.act is not None:
+        raise DomainError(ErrorCode.IMPERSONATION_FORBIDDEN, "Not available while impersonating.")
 
 
 def _unauthenticated() -> DomainError:

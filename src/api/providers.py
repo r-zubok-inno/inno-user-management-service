@@ -11,6 +11,7 @@ from src.services.avatars import AvatarService
 from src.services.branding import BrandingService
 from src.services.child_login import ChildLoginService
 from src.services.coaches import CoachService
+from src.services.content import ContentService
 from src.services.contexts import ContextService
 from src.services.email_change import EmailChangeService
 from src.services.events import EventService
@@ -99,3 +100,7 @@ async def get_impersonation_service(builder: BuilderDep) -> ImpersonationService
 
 async def get_admin_service(builder: BuilderDep) -> AdminService:
     return builder.admin()
+
+
+async def get_content_service(builder: BuilderDep) -> ContentService:
+    return builder.content()
