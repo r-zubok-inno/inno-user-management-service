@@ -64,6 +64,11 @@ class ShareLinkRepository:
         )
         return result.scalar_one_or_none()
 
+    async def find_id_by_code(self, code: str) -> UUID | None:
+        """Any state: a blocked attempt on an expired or inactive link is still reported."""
+        result = await self._session.execute(select(ShareLink.id).where(ShareLink.code == code))
+        return result.scalar_one_or_none()
+
     async def lock_redeemable(self, code: str, *, now: datetime) -> ShareLink | None:
         """`FOR NO KEY UPDATE`: signups that hold the foreign key lock cannot starve a redeem.
 

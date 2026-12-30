@@ -4,14 +4,12 @@ from uuid import UUID, uuid4, uuid7
 from fakeredis import FakeAsyncRedis
 from pytest import fixture, mark, param, raises
 from pytest_mock import MockerFixture
-from redis.exceptions import ConnectionError as RedisConnectionError
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.errors import DomainError, ErrorCode
 from src.core.ports import JobName
-from src.core.rate_limit import RateLimiter
 from src.core.security import PasswordHasher
 from src.models.audit import AuditLog
 from src.models.enums import LinkStatus, Role, ShareLinkEventKind, ShareLinkKind, UserStatus
@@ -360,32 +358,29 @@ async def test__redeem__child_login_is_refused_before_the_verification_check(
     assert raised.value.code is ErrorCode.CHILD_CANNOT_REDEEM
 
 
-async def test__redeem__child_is_refused_and_parent_notice_is_queued_once_a_day(
+async def test__redeem__every_blocked_child_attempt_queues_a_parent_notice(
     db_session: AsyncSession,
     builder: ServiceBuilder,
     static_link: ShareLink,
     hasher: PasswordHasher,
     job_queue: InMemoryJobQueue,
-    clock: FrozenClock,
 ) -> None:
     child = await _create_child(db_session, hasher)
+    profile = (await _rows(db_session, PlayerProfile))[0]
     service = builder.registration()
     code, child_id = static_link.code, child.id
+    link_id, profile_id = static_link.id, profile.id
 
-    async def attempt() -> ErrorCode:
-        with raises(DomainError) as refused:
+    for _ in range(3):
+        with raises(DomainError):
             await service.redeem(code, user_id=child_id, player_profile_ids=(), ctx=make_ctx())
-        return refused.value.code
 
-    codes = [await attempt(), await attempt()]
-    queued_first_day = [(item.job, item.kwargs) for item in job_queue.sent]
-    clock.advance(timedelta(days=1))
-    codes.append(await attempt())
-
-    notice = (JobName.NOTIFY_PARENT_SHARE_LINK_BLOCKED, {"child_user_id": str(child_id)})
-    assert codes == [ErrorCode.CHILD_CANNOT_REDEEM] * 3
-    assert queued_first_day == [notice]
-    assert [(item.job, item.kwargs) for item in job_queue.sent] == [notice, notice]
+    notice = (
+        JobName.NOTIFY_PARENT_SHARE_LINK_BLOCKED,
+        f"notify_parent_share_link_blocked:{profile_id}:{link_id}",
+        {"player_profile_id": str(profile_id), "share_link_id": str(link_id)},
+    )
+    assert [(item.job, item.job_id, item.kwargs) for item in job_queue.sent] == [notice] * 3
 
 
 async def test__redeem__child_with_unknown_code_is_refused_without_a_parent_notice(
@@ -407,17 +402,17 @@ async def test__redeem__child_with_unknown_code_is_refused_without_a_parent_noti
     assert job_queue.sent == []
 
 
-async def test__redeem__child_refusal_survives_a_redis_outage(
+async def test__redeem__child_without_an_active_profile_queues_no_parent_notice(
     db_session: AsyncSession,
     builder: ServiceBuilder,
     static_link: ShareLink,
     hasher: PasswordHasher,
     job_queue: InMemoryJobQueue,
-    mocker: MockerFixture,
 ) -> None:
     child = await _create_child(db_session, hasher)
-    outage = RedisConnectionError("down")
-    mocker.patch.object(RateLimiter, "hit", side_effect=outage)
+    profile = (await _rows(db_session, PlayerProfile))[0]
+    async with db_session.begin():
+        profile.is_active = False
 
     with raises(DomainError) as raised:
         await _redeem(builder.registration(), static_link, child)
@@ -426,27 +421,7 @@ async def test__redeem__child_refusal_survives_a_redis_outage(
     assert job_queue.sent == []
 
 
-async def test__redeem__unknown_code_does_not_use_up_the_daily_parent_notice(
-    db_session: AsyncSession,
-    builder: ServiceBuilder,
-    static_link: ShareLink,
-    hasher: PasswordHasher,
-    job_queue: InMemoryJobQueue,
-) -> None:
-    child = await _create_child(db_session, hasher)
-    service = builder.registration()
-    code, child_id = static_link.code, child.id
-
-    for attempted_code in (code[::-1], code):
-        with raises(DomainError):
-            await service.redeem(
-                attempted_code, user_id=child_id, player_profile_ids=(), ctx=make_ctx()
-            )
-
-    assert [item.job for item in job_queue.sent] == [JobName.NOTIFY_PARENT_SHARE_LINK_BLOCKED]
-
-
-async def test__redeem__child_with_coach_link_is_refused_without_a_parent_notice(
+async def test__redeem__child_with_coach_link_is_refused_and_the_parent_is_notified(
     db_session: AsyncSession,
     builder: ServiceBuilder,
     coach_link: ShareLink,
@@ -459,7 +434,35 @@ async def test__redeem__child_with_coach_link_is_refused_without_a_parent_notice
         await _redeem(builder.registration(), coach_link, child)
 
     assert raised.value.code is ErrorCode.CHILD_CANNOT_REDEEM
-    assert job_queue.sent == []
+    assert [item.job for item in job_queue.sent] == [JobName.NOTIFY_PARENT_SHARE_LINK_BLOCKED]
+
+
+@mark.parametrize("state", ["deactivated", "expired"])
+async def test__redeem__child_with_unusable_link_still_notifies_the_parent(
+    db_session: AsyncSession,
+    builder: ServiceBuilder,
+    trainer: User,
+    hasher: PasswordHasher,
+    job_queue: InMemoryJobQueue,
+    clock: FrozenClock,
+    state: str,
+) -> None:
+    # A coach invite: a static player link cannot carry an expiry.
+    link = await create_share_link(
+        db_session,
+        trainer,
+        kind=ShareLinkKind.COACH_UNIQUE,
+        target_email=_EMAIL,
+        is_active=state != "deactivated",
+        expires_at=clock.now() + timedelta(days=-1 if state == "expired" else 1),
+    )
+    child = await _create_child(db_session, hasher)
+
+    with raises(DomainError) as raised:
+        await _redeem(builder.registration(), link, child)
+
+    assert raised.value.code is ErrorCode.CHILD_CANNOT_REDEEM
+    assert [item.job for item in job_queue.sent] == [JobName.NOTIFY_PARENT_SHARE_LINK_BLOCKED]
 
 
 async def test__redeem__impersonated_child_attempt_does_not_notify_the_parent(
@@ -506,7 +509,7 @@ async def test__redeem__child_refusal_survives_a_database_error_and_keeps_the_no
     child = await _create_child(db_session, hasher)
     service = builder.registration()
     code, child_id = static_link.code, child.id
-    lookup = mocker.patch.object(ShareLinkRepository, "find_redeemable", side_effect=database_error)
+    lookup = mocker.patch.object(ShareLinkRepository, "find_id_by_code", side_effect=database_error)
 
     async def attempt() -> ErrorCode:
         with raises(DomainError) as refused:

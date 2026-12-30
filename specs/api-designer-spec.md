@@ -75,7 +75,7 @@ Token failures (`401`) never say which check failed, except the specified codes.
 | `FORBIDDEN` | 403 | role not allowed, permission matrix cell |
 | `IMPERSONATION_FORBIDDEN` | 403 | impersonated principal on `/admin/*`, `POST /me/email-change` (P2-D20) or `POST /me/players/{player_id}/login` |
 | `CANNOT_IMPERSONATE_ADMIN` | 403 | impersonate a super_admin |
-| `CHILD_CANNOT_REDEEM` | 403 | child redeems ShareLink. The parent is emailed at most once per child per UTC day, only for a redeemable `player_static` code and not under impersonation; delivery is best effort and never changes the response (P4-D7) |
+| `CHILD_CANNOT_REDEEM` | 403 | child redeems ShareLink. Each attempt on an existing ShareLink (any kind or state) queues `notify_parent_share_link_blocked(player_profile_id, share_link_id)`, job id from both ids, not under impersonation. Attempts for the same pair are merged while the job is queued or running and for one hour after it ends; delivery is best effort and never changes the response (architect L-2) |
 | `CHILD_FORBIDDEN` | 403 | child on `/me/approvals*`, create or remove dependent, add or remove trainer link, create child login, `POST /me/email-change` (P2-D21), payment methods, purchases, `PATCH /me` with a field other than `school` or `timezone` (`details.fields`) |
 | `LINK_EMAIL_MISMATCH` | 403 | coach_unique redeemed by another email |
 | `EMAIL_NOT_VERIFIED` | 403 | ShareLink redemption by authenticated unverified caller (Q-01.05); approve by an unverified parent, and a child purchase without approval when the parent is unverified (BR-012) |
@@ -640,7 +640,7 @@ PATCH `/me/players/{player_id}` null rule: omitted fields are unchanged. Explici
 
 ```python
 class AddTrainerLinkRequest(StrictRequest):
-    trainer_id: UUID       # trainer must already be linked to the caller
+    trainer_id: UUID       # caller's own link is needed only for a new or restored link
 ```
 
 `POST` returns `201 TrainerLinkOut` (new) or `200` (already active). `DELETE` returns `204` and sets link `status=inactive`.

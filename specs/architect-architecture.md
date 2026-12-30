@@ -866,3 +866,80 @@ Where the two differ, this section wins; "Plan deltas" lists the edits.
 **Open item**
 
 - Resolved (01.10#1): every refused caller of trainer coach availability gets `404`.
+
+### [TASK-001] Last three Epic-01 criteria: 01.04#1, 01.06#4, 01.07#6 (2026-12-30)
+
+**Status:** implemented. **Sources:** decisions `B1..B6` in
+`tasks/TASK-001/writing-plans-plan-epic01-last3.md` (not repeated here). B1, B4, B5 and B6 are accepted, B2 and B3 are changed by
+L-2. Where the two differ, this section wins; "Plan deltas" lists the edits.
+
+No new module, route, migration or dependency.
+
+#### L-1. Existing trainer link (01.04#1, B1 accepted)
+
+- The parent's own link is a condition for **creating or restoring** a child's link, not for reading back an active one.
+- **Lock order is unchanged:** parent user -> player profile -> trainer (`FOR SHARE`) -> link. The parent-link check moves behind
+  the locks and reads without locking.
+- An inactive trainer, a trainer the parent is not linked to and another parent's child all stay the same `404`, so the
+  route still does not reveal which trainers exist. The parent already sees the active link in `GET /me/players/{id}`.
+
+#### L-2. Blocked redemption: every attempt enqueues, ARQ limits the mail (01.06#4, changes B2 and B3)
+
+- **Accepted:** the `SHARE_BLOCKED_NOTICE_PER_CHILD` limiter goes (replaces P4-D7). Every attempt on an existing link enqueues with
+  the payload and key of the epic's job table: `player_profile_id` and `share_link_id`.
+- **Problem in the plan:** the worker runs with `keep_result = 0`, so ARQ forgets the job id when the job ends. With an idle
+  worker nearly every attempt becomes a mail: 10 per minute per IP (`REGISTER_PER_IP`), about 14 400 per day, sent to the
+  parent by a child. That also harms the sender's mail reputation.
+- **Decision:** register this one job as `func(notify_parent_share_link_blocked, keep_result=3600)`. ARQ then refuses the same id
+  while the job is queued, running, or finished less than one hour ago. The bound is about one mail per hour for each pair of
+  child and link; other links still notify at once.
+- **The global `keep_result = 0` stays** (ADR-0001). The kept entry holds two UUIDs and the job result, no secret. The result is
+  empty on success. If the job raises, ARQ keeps the serialized exception for the same hour, including its message.
+- **Sender contract:** an `EmailSender` must report delivery failures only as `EmailDeliveryError`, without the recipient address
+  in the message. That error is retried, then logged and swallowed. Any other exception is stored as is. The console sender meets
+  this today; check it before a real provider is added.
+- **Accepted loss:** a notice that fails for good also blocks its pair for up to one hour. The notice is best effort.
+- **Link state (B4):** any existing link notifies, as the mail points to the signed-in players page, not to the link. The child's
+  response is the same for known and unknown codes.
+- **Signature change (B6):** during a rollout, old and new API and worker versions cannot run each other's job. Such a notice fails
+  once and is lost. This is acceptable without a shim or a queue drain; deploy the worker and the API together.
+
+| Rejected alternative | Reason |
+|:---|:---|
+| Limiter in the service with a shorter window | skips the enqueue, which is what 01.06#4 was marked partial for |
+| No bound (plan as written) | mail flooding, see above |
+| "Notified at" column | a migration and a write for a best-effort mail |
+
+#### L-3. `X-Impersonated-By` on every response (01.07#6, accepted)
+
+- The audit middleware puts the admin id on `request.state` before it writes the audit row. `_render` adds the header to every
+  error body, as it does for `X-Request-Id`. This covers the `500`, which Starlette builds outside all user middleware.
+- The value comes only from a token whose signature was verified (expired ones included), never from request input.
+- The middleware still sets the header on responses that do not pass through `_render`.
+- The constant lives in `src/api/middleware.py`, because `impersonation.py` imports `errors.py`.
+
+**Security checklist (delta)**
+
+- [x] Authorization: no path creates or restores a link without the parent's own link (L-1)
+- [x] Abuse: mail to the parent is bounded per child and link (L-2)
+- [x] No personal data in Redis job payloads; kept results hold none while senders follow the sender contract (L-2)
+- [x] The header is not taken from unverified input (L-3)
+
+**Scalability:** no new query on a hot path. L-2 adds one lookup by the unique `share_links.code`, and one Redis key per pair for an hour.
+
+**Plan deltas (for `writing-plans-plan-epic01-last3.md`)**
+
+1. Task 2, step 4: also change `src/jobs/worker.py`. Import `func` from `arq` and `Function` from `arq.worker`, wrap the job as in L-2
+   with a named constant, and widen the type of `functions` to include `Function`.
+2. Task 2: `tests/unit/test_worker_settings.py` reads `function.__name__`, which `Function` does not have (it has `name`). Adapt it, and
+   assert that this job keeps its result for the window while the class default stays 0.
+3. Task 2, step 1c: `ck_share_links_kind_shape` does reject an expiry on a `player_static` link. Build the expired case with
+   `kind=ShareLinkKind.COACH_UNIQUE` from the start.
+4. Task 2, step 5: the README row and the `CHILD_CANNOT_REDEEM` row must state the one-hour merge, not only "while still queued".
+5. Task 1: update the `AddTrainerLinkRequest` comment in `api-designer-spec.md`: the caller's own link is needed only for a new or
+   restored link.
+6. Final count: baseline + 3 still holds if delta 2 extends the existing test; + 4 with a separate one.
+
+**Open item**
+
+- **CONFIRM (product owner):** one hour as the merge window (L-2). It is one constant.

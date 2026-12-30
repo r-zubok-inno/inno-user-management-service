@@ -6,6 +6,7 @@ from starlette.middleware.base import RequestResponseEndpoint
 from structlog.contextvars import bind_contextvars, clear_contextvars
 
 REQUEST_ID_HEADER = "X-Request-Id"
+IMPERSONATED_BY_HEADER = "X-Impersonated-By"
 _VALID_REQUEST_ID = re_compile(r"^[A-Za-z0-9-]{8,64}$")
 
 

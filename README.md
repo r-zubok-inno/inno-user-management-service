@@ -48,7 +48,7 @@ provider is wired in, so nothing is delivered. Cron times are in the worker host
 | `send_welcome_email` | after registration | emails a welcome |
 | `notify_parent_approval_request` | after a purchase request | emails the parent |
 | `notify_child_decision` | after an approve or a deny | emails the child (skipped for synthetic mailboxes) |
-| `notify_parent_share_link_blocked` | child tries a share link | emails the parent, at most once per child per UTC day |
+| `notify_parent_share_link_blocked` | every share link attempt by a child | emails the parent; attempts for the same child and link are merged while the notice is queued or running and for one hour after it ends |
 | `expire_impersonation_sessions` | cron, every 5 min | closes overdue impersonation sessions |
 | `purge_erasure_ledger` | cron, daily 03:00 | deletes ledger rows past retention; keeps those whose stored files are not yet purged |
 | `expire_purchase_approvals` | cron, every 5 min | marks overdue approvals `expired` |

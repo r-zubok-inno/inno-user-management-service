@@ -148,12 +148,14 @@ async def notify_child_decision(ctx: Mapping[str, Any], *, approval_id: str) -> 
     )
 
 
-async def notify_parent_share_link_blocked(ctx: Mapping[str, Any], *, child_user_id: str) -> None:
+async def notify_parent_share_link_blocked(
+    ctx: Mapping[str, Any], *, player_profile_id: str, share_link_id: str
+) -> None:
     session_factory: SessionFactory = ctx["session_factory"]
     async with session_factory() as session, session.begin():
-        profile = await PlayerRepository(session).child_profile(UUID(child_user_id))
+        profile = await PlayerRepository(session).get_profile(UUID(player_profile_id))
         recipient = None
-        if profile is not None:
+        if profile is not None and profile.is_active:
             recipient = await _active_email(session, profile.owner_user_id)
     await _send_notice(
         ctx,
@@ -161,7 +163,7 @@ async def notify_parent_share_link_blocked(ctx: Mapping[str, Any], *, child_user
         EmailTemplate.SHARE_LINK_BLOCKED,
         JobName.NOTIFY_PARENT_SHARE_LINK_BLOCKED,
         "players",
-        child_user_id,
+        f"{player_profile_id}:{share_link_id}",
     )
 
 

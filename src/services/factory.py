@@ -266,7 +266,6 @@ class ServiceBuilder:
             hasher=self._deps.hasher,
             issuer=self._issuer(),
             audit=self._audit(),
-            limiter=RateLimiter(self._deps.redis, self._deps.clock),
             principal_cache=self._cache(),
             clock=self._deps.clock,
             camps=self._deps.camps,

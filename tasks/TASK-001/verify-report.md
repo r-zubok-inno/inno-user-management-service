@@ -1193,3 +1193,37 @@ Notes (non-blocking):
 ### Not run
 - Full-tier CI and PR items, k6, `pip-audit`. `git diff --check` is clean; no TODO/FIXME/HACK in `src/` or `tests/`.
 - The 3 new tests have no recorded code review.
+
+---
+
+## Verification Report: last three Epic-01 criteria (01.04#1, 01.06#4, 01.07#6)
+
+**Tier:** Standard
+**Date:** 2026-12-30
+**Branch:** feature/epic-01-last3 (uncommitted on `62f343e`)
+**Scope:** the whole uncommitted change; gates run on the whole project.
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL | 22 modified files and the untracked `writing-plans-plan-epic01-last3.md` before this report; this report makes 23 modified |
+| 2 | File naming | PASS | All files in `tasks/TASK-*/` and `specs/` are skill-prefixed, or README/MANIFEST |
+| 3 | Context Summary present | PASS | Emitted in chat |
+| 4 | Tests | PASS | `uv run pytest --cov=src --cov-branch`: 1511 passed, 1 warning, 229 s |
+| 5 | Lint | PASS | `uv run ruff check .`: all checks passed |
+| 6 | Format | PASS | `uv run ruff format --check .`: 278 files already formatted |
+| 7 | Types | PASS | `uv run mypy .`: no issues in 274 source files |
+| 8 | Coverage | PASS | TOTAL 98% with branches; no missed line falls in the changed code of `players.py` or `registration.py` |
+| 9 | OWASP (manual, `src` diff) | PASS | Parent link still required to create or restore a link; header value comes from a verified token; new query is parameterised; job payload holds UUIDs only |
+| 10 | Code review (manual) | WARN | Last recorded review ran at 1505 tests; the 6 tests added since have no recorded review. This run read the test diff but is not a full review |
+
+**Result:** FAIL on the DoD Minimum only (uncommitted files); all code gates pass
+
+### Blocking Issues
+- Commit the changes.
+
+### Open
+- Product owner to confirm the one-hour merge window (architect L-2).
+- The sender contract (`EmailDeliveryError` without the address) is documented, not enforced.
+
+### Not run
+- Full-tier CI and PR items (no CI configuration in the repo), k6, `pip-audit`. `git diff --check` is clean; no TODO/FIXME/HACK in `src/` or `tests/`.

@@ -1,8 +1,9 @@
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
-from arq import cron
+from arq import cron, func
 from arq.connections import RedisSettings
+from arq.worker import Function
 
 from src.core.clock import SystemClock
 from src.core.config import get_settings
@@ -30,6 +31,8 @@ from src.jobs.identity_jobs import (
 
 _EVERY_FIVE_MINUTES = set(range(0, 60, 5))
 _NIGHTLY_HOUR = 3
+# ARQ refuses a job id while its result is kept: one notice per child and link per window.
+_BLOCKED_NOTICE_MERGE_SECONDS = 3600
 
 
 async def on_startup(ctx: dict[str, Any]) -> None:
@@ -52,7 +55,7 @@ async def on_shutdown(ctx: Mapping[str, Any]) -> None:
 
 
 class WorkerSettings:
-    functions: list[Callable[..., Awaitable[None]]] = [
+    functions: list[Callable[..., Awaitable[None]] | Function] = [
         send_password_reset,
         send_verification_email,
         send_trainer_invite,
@@ -60,7 +63,7 @@ class WorkerSettings:
         send_email_change,
         notify_parent_approval_request,
         notify_child_decision,
-        notify_parent_share_link_blocked,
+        func(notify_parent_share_link_blocked, keep_result=_BLOCKED_NOTICE_MERGE_SECONDS),
         purge_erased_objects,
     ]
     cron_jobs = [
@@ -75,4 +78,4 @@ class WorkerSettings:
     on_shutdown = on_shutdown
     redis_settings = RedisSettings.from_dsn(get_settings().redis_url)
     max_tries = 5
-    keep_result = 0  # job results are not retained
+    keep_result = 0  # job results are not retained, unless a function above says otherwise

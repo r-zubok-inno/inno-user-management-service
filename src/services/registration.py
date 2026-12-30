@@ -4,14 +4,12 @@ from datetime import timedelta
 from typing import NoReturn
 from uuid import UUID, uuid7
 
-from redis.exceptions import RedisError
 from sqlalchemy.exc import SQLAlchemyError
 from structlog import get_logger
 
 from src.core.context import RequestContext
 from src.core.errors import DomainError, ErrorCode, ErrorDetailData
 from src.core.ports import CampSubmissionReader, Clock, JobName, JobQueue
-from src.core.rate_limit import SHARE_BLOCKED_NOTICE_PER_CHILD, RateLimiter
 from src.core.security import PasswordHasher
 from src.db.session import UnitOfWork
 from src.models.enums import (
@@ -81,7 +79,6 @@ class RegistrationService:
         hasher: PasswordHasher,
         issuer: OneTimeTokenIssuer,
         audit: AuditService,
-        limiter: RateLimiter,
         principal_cache: PrincipalCache,
         clock: Clock,
         camps: CampSubmissionReader,
@@ -97,7 +94,6 @@ class RegistrationService:
         self._hasher = hasher
         self._issuer = issuer
         self._audit = audit
-        self._limiter = limiter
         self._cache = principal_cache
         self._clock = clock
         self._camps = camps
@@ -236,25 +232,26 @@ class RegistrationService:
         return AuthResult(user, tokens)
 
     async def _notify_parent_of_blocked_link(self, code: str, child_user_id: UUID) -> None:
-        """Best effort and throttled: the child must not be able to flood the parent."""
+        """Best effort: the refusal must reach the child even if the notice cannot be queued.
+
+        Every attempt enqueues; the worker's kept result bounds the mail per child and link.
+        """
         try:
             # A second transaction: the refusal rolled the first one back, with its queued jobs.
             async with self._uow.begin():
-                found = await self._links.find_redeemable(code, now=self._clock.now())
-                # A parent can only use a player link for the child.
-                if found is None or found.link.kind is not ShareLinkKind.PLAYER_STATIC:
+                share_link_id = await self._links.find_id_by_code(code)
+                profile = await self._players.child_profile(child_user_id)
+                if share_link_id is None or profile is None:
                     return
-                # After the lookup: a code that leads to no notice must not use up the slot.
-                await self._limiter.hit(SHARE_BLOCKED_NOTICE_PER_CHILD, str(child_user_id))
+                job = JobName.NOTIFY_PARENT_SHARE_LINK_BLOCKED
                 self._queue.enqueue_after_commit(
-                    JobName.NOTIFY_PARENT_SHARE_LINK_BLOCKED,
-                    job_id=f"{JobName.NOTIFY_PARENT_SHARE_LINK_BLOCKED.value}:{child_user_id}",
-                    child_user_id=str(child_user_id),
+                    job,
+                    job_id=f"{job.value}:{profile.id}:{share_link_id}",
+                    player_profile_id=str(profile.id),
+                    share_link_id=str(share_link_id),
                 )
-        except DomainError:  # throttled
-            return
-        except RedisError, SQLAlchemyError, OSError:
-            # The caller must still get the 403. asyncpg connect errors surface as OSError.
+        except SQLAlchemyError, OSError:
+            # asyncpg connect errors surface as OSError.
             _logger.warning(
                 "share_link.notice_skipped", child_user_id=str(child_user_id), exc_info=True
             )
