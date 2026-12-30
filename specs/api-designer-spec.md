@@ -752,7 +752,7 @@ class CoachSummary(BaseModel):
 `GET /trainer/coaches`: query `is_active`, `cursor`, `limit`; `CursorPage[CoachSummary]`. `GET …/availability`: `AvailabilityResponse`. `POST …/deactivate`: sets `coach_profiles.is_active=false`, writes audit `coach.deactivated` in the same transaction, deletes the coach's `principal:{user_id}` cache hash after commit (it holds one field per tenant context) (stale tenant access bounded to 30 s even without invalidation); returns `200 CoachSummary`.
 **Status codes:** 200; 404 (coach of another tenant); 409 `INVALID_STATE_TRANSITION` (already inactive).
 
-`GET /trainer/coaches/{coach_id}/availability` answers `404` to every refused caller (anonymous, bad or expired token, wrong role, pending password change), so the route is not disclosed (01.10#1). The exception is an expired or closed impersonation, which is also `404`; an open impersonation of the trainer is served as the trainer.
+`GET /trainer/coaches/{coach_id}/availability` answers `404` to every refused caller (anonymous, bad or expired token, wrong role, pending password change, expired or closed impersonation), so the route is not disclosed (01.10#1). An open impersonation of the trainer is served as the trainer.
 
 A super_admin reads a coach's week through `GET /admin/users/{user_id}/availability` (module Admin), not this route.
 

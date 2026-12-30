@@ -3190,3 +3190,90 @@ Both Minor findings are fixed. The new test fails when the check it covers is di
 - Four mutations of `rsvps.py` in a scratch copy, run against `test_rsvp_approval_flow.py` and `test_rsvp_races.py` (14 tests): three were caught. The survivor treats every booking as a retry; the local adapter then refuses with the same code and message, so the caller sees no difference.
 - Not run: k6, `pip-audit`, a real AWS bucket.
 - DoD: 28 changed or new files are uncommitted, including this file. Commit them before merge.
+
+---
+
+# Review of the final 8 Epic-01 criteria (`943e84e..8abd952`, branch `feature/epic-01-final`) — 2026-12-30
+
+## Summary
+All eight criteria are implemented, and every gate passes. One Major issue: erasing a child login can deadlock with the parent deleting the same dependent. This was reproduced against Postgres. No critical issues; 1 Major, 6 Minor, and 2 decisions to confirm before merge.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- [ ] **Deadlock between child erasure and dependent delete** - `src/services/erasure.py` (`erase`), `src/services/players.py` (`PlayerService.delete`, phase 3). Erasure locks parent, child user, then profile. `delete` locks profile, links, then child user, and never locks the parent, so the comment "Parent row first, the order of profile delete and approvals: no deadlock" is wrong for delete. Postgres aborts one side with `deadlock detected`, which the API reports as `500 INTERNAL_ERROR`; that side rolls back.
+  **Fix:** call `await self._lock_active_owner(owner_id)` first in phase 3 of `delete`, and add a race test.
+
+### Minor (Consider)
+- [ ] **New scrub clauses are untested** - `src/repositories/erasure.py` (`scrub_approvals`). With both the `player_profile_id` clause and the `response_body` clause removed, the 20 erasure tests still pass. **Fix:** erase a child login that has a pending approval, a denied one with a note, and a parent idempotency row holding that note.
+- [ ] **Stale and contradictory architecture text** - `specs/architect-architecture.md`. The "Open" paragraph still says the child's profile data is kept and repeats the NFR-003 sentence. "The adapter commits separately" contradicts the joined transaction. The pool bullet mixes unlinks with "7 concurrent approves", which now use one connection.
+- [ ] **Unclear exception in the API spec** - `specs/api-designer-spec.md`, trainer coach availability: "The exception is an expired or closed impersonation, which is also `404`" is not an exception. **Fix:** list it with the other refused callers.
+- [ ] **`PrincipalState.status` is no longer read** - `src/services/principal_cache.py`, `src/api/deps.py`. It is still cached and parsed. **Fix:** remove it, or comment why it stays.
+- [ ] **Duplicate guard body** - `src/api/deps.py`: `forbid_impersonation` and `forbid_impersonated_admin` differ only in the principal dependency. **Fix:** share one private check.
+- [ ] **Content gaps** - trainer erasure leaves `content_items.title` and `body` unchanged, and `GET /content` has no pagination test. There is no write API yet, so record the erasure rule for Epic-04.
+
+### Decisions to confirm before merge
+- **DPO:** erasing a child login irreversibly anonymises the dependent profile the parent manages (plan D6). The specs say confirmation is pending.
+- **Security owner:** `src/api/impersonation.py` now audits expired impersonation tokens of any age, before any rate limit (plan D2). A leaked old token can grow the append-only `audit_log` without bound. The criterion asks for it; an IP limit ahead of the audit write would cap it by refusing the excess requests.
+
+### Positive Notes
+- The unlink re-check works because bookings lock the same link row; the test covers all three unlink paths.
+- The savepoint keeps the approval transaction usable after a refused booking, and both failure tests check that no booking survives.
+- The admin 403 test enumerates routes from the app, so new admin routes are covered automatically.
+- The content table is granted `SELECT` only, and each query takes the tenant id from the token scope.
+
+## Verification Evidence
+- `uv run pytest -q`: 1494 passed, 1 warning (306 s).
+- `ruff check .` passed; `ruff format --check .` 278 files formatted; `mypy src tests` no issues in 274 files; `git diff --check` clean.
+- Deadlock: throwaway test outside the repository, real Postgres 16, with the interleaving forced by patched pauses. Delete succeeded; erasure failed with `deadlock detected`.
+- Mutation: scratch copy with both new scrub clauses removed, four erasure test files, 20 passed.
+- Not run: coverage, k6 (the load results predate the extra status query on each authenticated request), `pip-audit`.
+- DoD: this file is uncommitted.
+
+---
+
+# Review of the deadlock fix and the 6 Minor fixes (uncommitted, on top of `8abd952`) — 2026-12-30
+
+## Summary
+The Major finding and all six Minor findings are fixed, and every gate passes. The three behaviours covered by the race and erasure tests each fail a test when their code is removed. No new issues found.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- None.
+
+### Status of the previous findings
+- [x] **Major, deadlock** - `src/services/players.py:185`. Phase 3 of `delete` now locks the owner row before the profile, links and child user. Erasure of a child login also locks that row first, so the two serialise.
+- [x] **Untested scrub clauses** - `tests/e2e/test_admin_erasure.py`. The new test covers pending and denied approvals and the parent's stored response, and checks that a sibling's stored response survives.
+- [x] **Stale architecture text** - `specs/architect-architecture.md`. The contradictions are gone and the lock order is recorded.
+- [x] **API spec exception** - `specs/api-designer-spec.md`. Expired or closed impersonation is listed with the other refused callers.
+- [x] **`PrincipalState.status`** - kept, with a comment. The reason holds: the cache reader at `943e84e`, before this branch, requires the key.
+- [x] **Duplicate guard body** - `src/api/deps.py`. Both dependencies call `_check_if_not_impersonating`.
+- [x] **Content gaps** - pagination test added; the erasure rule for authored content is recorded as open for Epic-04.
+
+### Accepted trade-off
+- `delete` now holds the parent's `users` row during the second commitment check, which is limited to 3 s. Other requests that lock that row, such as a purchase by the child, wait for it. Direct bookings already do the same.
+
+### Decisions still to confirm before merge
+- **DPO:** erasing a child login irreversibly anonymises the dependent profile the parent manages.
+- **Security owner:** expired impersonation tokens of any age are audited before any rate limit, so a leaked token can grow `audit_log` without bound.
+
+### Positive Notes
+- The race test recreates the interleaving that deadlocked, against real Postgres. It waits 0.3 s for the erasure to reach its locks, which was enough here to catch the regression.
+- Other paths that lock the same rows (approvals, bookings, child login creation, trainer link and unlink, availability) were read; no other lock cycle with `delete` or erasure was found.
+
+## Verification Evidence
+- `uv run pytest -q`: 1497 passed, 1 warning (227 s).
+- `ruff check .` passed; `ruff format --check .` 278 files formatted; `mypy .` no issues in 274 files; `git diff --check` clean.
+- Mutations in a scratch copy, each caught: owner lock removed from `delete` (race test fails with a Postgres error on the profile lock); `player_profile_id` clause removed from `scrub_approvals`; `response_body` clause removed.
+- Not run: coverage, k6, `pip-audit`.
+- DoD: 9 changed files are uncommitted, including this file. Commit them before merge.

@@ -1134,3 +1134,31 @@ The test gap from the eleventh review is closed: in a scratch copy, removing the
 - `url_for` can block the event loop while role credentials refresh.
 - A database that ran the earlier version of migration 0009 must be recreated or downgraded first.
 - `git diff --check` clean; no TODO/FIXME/HACK in `src/` or `tests/`.
+
+---
+
+## Verification Report: final Epic-01 criteria (deadlock fix and minor findings)
+
+**Tier:** Standard
+**Date:** 2026-12-30
+**Branch:** feature/epic-01-final
+**Scope:** commits `943e84e..HEAD` plus the 9 uncommitted files.
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | WARN | 9 modified task files before this report (which is one of the changes after writing: 10). Commit pending |
+| 2 | File naming | PASS | All files in `tasks/TASK-*/` and `specs/` are skill-prefixed, or README/MANIFEST |
+| 3 | Context Summary present | PASS | Emitted in chat |
+| 4 | Tests | PASS | `uv run pytest --cov=src`: 1497 passed, 1 warning |
+| 5 | Lint | PASS | `uv run ruff check .`: all checks passed |
+| 6 | Format | PASS | `uv run ruff format --check .`: 278 files already formatted |
+| 7 | Types | PASS | `uv run mypy .`: no issues in 274 source files |
+| 8 | Coverage | PASS | TOTAL 99% (75 of 6563 lines missed) |
+| 9 | OWASP (manual, `src` diff) | PASS | Content read is role- and tenant-scoped; user status read from DB on each request; new SQL is parameterised; migration validates the role identifier. See note 1 |
+| 10 | GOLDEN-PRINCIPLES (manual) | PASS | No violation seen in the `src` diff; line length follows the project's ruff config (100) |
+
+**Result:** PASS on code gates (0 code failures). The Minimum item "no uncommitted task changes" is met only after the commit.
+
+Notes (non-blocking):
+1. Expired impersonation tokens are now audited whatever their age (01.07#5, `src/api/impersonation.py`). The holder of an old, validly signed token can keep adding rows to the append-only audit log.
+2. Full-tier items not run: no CI configuration in the repo, branch has no upstream, `gh` is not installed. `grep` for TODO/FIXME/HACK in `src` and `tests` found none.

@@ -485,8 +485,14 @@ least the backup retention.
 
 **Open:** OI-03.1 (avatar/logo object purge, follow-up job, see the P2 section); retention period (DPO); D-05 cascade to child logins (spec owner);
 D-10 residual risk of a third-party name inside a reason (DPO);
-Child erasure (01.13#1) removes the dependent from the parent; DPO confirmation is still pending. NFR-003 `EXPLAIN` on 10 000 users is a manual check, not run in CI.
-child's profile data is kept; only parent erasure removes it today, which also erases the parent (TASK-003 M5). NFR-003 `EXPLAIN` on 10 000 users is a manual check, not run in CI.
+child erasure (01.13#1) anonymises the dependent profile the parent manages (DPO confirmation pending). NFR-003
+`EXPLAIN` on 10 000 users is a manual check, not run in CI.
+
+**Open for Epic-04:** trainer erasure leaves `content_items.title` and `body` unchanged, and the application role has
+only `SELECT` on the table. The write API must define how trainer erasure treats authored content.
+
+**Lock order:** erasure of a child login and dependent delete both lock the parent's `users` row first, so they
+serialise instead of deadlocking.
 
 
 ### [TASK-001] P2 tenancy, profile graph and onboarding (2026-12-24)
@@ -548,13 +554,14 @@ Adapters present in `src/integrations/` are `arq_queue.py`, `console_email.py`, 
   gateway timeout cancels a query on the shared connection the request fails with 5xx and nothing is booked. `approval_id` is the idempotency key; `cancel`
   writes a tombstone so a late `complete` cannot book.
 - `rsvps` has **no foreign keys**: cancellation tombstones have no player or event.
-- Each unlink holds two pooled connections during the check under the lock (request and `LocalRsvpGateway`). With the default pool (5 + 10 overflow), more than
-  about 7 concurrent approves in one process wait. Accepted for a stand-in.
+- Each unlink holds two pooled connections during the check under the lock (request and `LocalRsvpGateway`). With the
+  default pool (5 + 10 overflow), more than about 7 concurrent unlinks in one process wait. An approval uses one
+  connection. Accepted for a stand-in.
 - Off by default. `Settings` refuses the flag when `ENVIRONMENT` is `production` or `prod`.
 - A direct booking holds the owner, child profile and link rows `FOR UPDATE` across the gateway call, rechecks the
   token approval setting of a child, and writes
-  `rsvp.booked` in that transaction. The adapter commits separately, so if this commit fails a retry writes the row.
-  A real Epic-02 adapter must keep both properties: idempotent `complete`, and no lock that needs those rows.
+  `rsvp.booked` in that transaction, which the adapter joins. A real Epic-02 adapter that commits separately must keep
+  `complete` idempotent (a retry then writes the missing audit row) and take no lock that needs those rows.
 
 **Avatar storage and purge (OI-03.1)**
 
