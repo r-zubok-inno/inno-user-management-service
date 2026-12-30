@@ -213,16 +213,14 @@ async def forbid_impersonation(
     principal: Annotated[Principal, Depends(get_gated_principal)],
 ) -> None:
     """For actions whose effect outlives the impersonation session, such as creating credentials."""
-    if principal.act is not None:
-        raise DomainError(ErrorCode.IMPERSONATION_FORBIDDEN, "Not available while impersonating.")
+    _check_if_not_impersonating(principal)
 
 
 async def forbid_impersonated_admin(
     principal: Annotated[Principal, Depends(get_principal)],
 ) -> None:
     """Runs before the password gate, so an impersonated caller always gets the same 403."""
-    if principal.act is not None:
-        raise DomainError(ErrorCode.IMPERSONATION_FORBIDDEN, "Not available while impersonating.")
+    _check_if_not_impersonating(principal)
 
 
 async def require_admin(
@@ -281,6 +279,11 @@ async def _require_open_impersonation(
         )
     if row is None:
         raise DomainError(ErrorCode.IMPERSONATION_EXPIRED, "Impersonation session ended.")
+
+
+def _check_if_not_impersonating(principal: Principal) -> None:
+    if principal.act is not None:
+        raise DomainError(ErrorCode.IMPERSONATION_FORBIDDEN, "Not available while impersonating.")
 
 
 def _unauthenticated() -> DomainError:
