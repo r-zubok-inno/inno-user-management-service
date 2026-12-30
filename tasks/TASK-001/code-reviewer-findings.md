@@ -3313,3 +3313,72 @@ The deadlock fix and the six Minor fixes are committed, the working tree was cle
 - `ruff check .` passed; `ruff format --check .` 278 files formatted; `mypy .` no issues in 274 files; `git diff --check 943e84e HEAD` clean.
 - Not run: coverage, k6, `pip-audit`. The mutation checks from the previous review were not repeated.
 - DoD: this section is the only uncommitted change.
+
+---
+
+# Review of the last three Epic-01 criteria: 01.04#1, 01.06#4, 01.07#6 (uncommitted on `62f343e`, worktree `epic-01-last3`) — 2026-12-30
+
+## Summary
+All three criteria are met and the code follows L-1..L-3 in `architect-architecture.md`. No Critical or Major issues, 2 Minor. Every gate passes.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [x] **Inactive-profile check has no test** - `src/jobs/identity_jobs.py:158`. The job now loads the profile by id, so it checks `profile.is_active` itself. With that check removed, all 34 tests in `tests/integration/test_identity_jobs.py` still pass. Fix: add a case where the child's profile is deactivated between enqueue and run, and expect no mail.
+- [x] **A failed notice can keep more than "an empty result"** - `src/jobs/worker.py:66`, `specs/architect-architecture.md` L-2. ARQ also keeps the result when the job raises, and that result is the serialized exception. In a probe, an address in the exception message was readable in Redis for the full hour. `EmailDeliveryError` is safe (it is retried, then swallowed), and database errors hide their parameters, but any other exception from an `EmailSender` is stored as is. There is no exposure today: the only sender is the console one. Fix: before a real provider is added, require senders to raise only `EmailDeliveryError` without the address, and correct the L-2 sentence and its checklist line.
+
+### Decision still to confirm
+- **Product owner:** one hour as the merge window (open item in L-2). An unexpected exception in the job, such as a short database outage, is not retried and also silences that child and link for the hour. L-2 accepts this loss.
+
+### Positive Notes
+- `add_trainer` keeps its lock order and still returns the same `404` for an unknown, inactive or unlinked trainer when no active link exists.
+- The header is rendered in one place, so it also reaches the `500` built outside the user middleware. Its value comes only from a verified token.
+- The limiter was removed completely: constant, constructor argument, factory wiring and tests.
+- Job payload and job id match the job table in section 12 of the epic.
+
+## Verification Evidence
+- `uv run pytest -q`: 1504 passed, 1 warning (227 s).
+- `ruff check .` passed; `ruff format --check .` 278 files formatted; `mypy .` no issues in 274 files; `git diff --check` clean.
+- ARQ probe (installed version, fakeredis, worker default `keep_result=0`): a repeated job id was refused while queued and after the job ended, with a result TTL of 3600 s; another id was accepted. The repository's own tests check only the setting, not this behaviour.
+- Mutations in a scratch copy: parent-link check removed (caught), header rendering removed (caught by 2 tests), `is_active` check removed (not caught, see Minor 1).
+- Not run: coverage, k6, `pip-audit`.
+- DoD: 20 modified files, the new plan file and this file are uncommitted. Commit them before merge.
+
+---
+
+# Re-review: inactive-profile test and L-2 sender contract (uncommitted on `62f343e`, worktree `epic-01-last3`) — 2026-12-30
+
+## Summary
+Both Minor findings of the previous review are fixed, and the fixes add no new issues. No Critical, Major or Minor findings. Every gate passes.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- None.
+
+### Decision still to confirm
+- **Product owner:** one hour as the merge window (open item in L-2), unchanged.
+
+### Positive Notes
+- The new test deactivates the profile while the owner stays active, so only the job's own `is_active` check can stop the mail.
+- L-2 now says that a raised exception is kept for the hour with its message. This matches the installed ARQ code (`run_job` stores the result of a failed job under the function's own `keep_result`).
+- The sender contract is stated on the port (`src/core/ports.py`), where the author of a real provider will see it. `ConsoleEmailSender`, the only production sender, meets it: it never logs or raises with the address. The contract is documentation only; nothing enforces it.
+
+## Verification Evidence
+- `uv run pytest -q`: 1505 passed, 1 warning (228 s).
+- `ruff check .` passed; `ruff format --check .` 278 files formatted; `mypy .` no issues in 274 files; `git diff --check` clean.
+- Mutation in a scratch copy: with the `is_active` check removed, only `test__notify_parent_share_link_blocked__inactive_profile_sends_nothing` fails (34 others pass). Unmodified copy: 35 passed.
+- Not run: coverage, k6, `pip-audit`. The ARQ probe and the other mutations of the previous review were not repeated.
+- DoD: 22 modified files (this one included) and the new plan file are uncommitted. Commit them before merge.
