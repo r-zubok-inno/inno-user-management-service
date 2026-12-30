@@ -70,7 +70,7 @@ It fixes the five areas below and changes three brainstorm details (marked **ADR
   `SuperAdminScope`.
 - **Trade-off:** one extra query (or cache hit) per request in exchange for not having to revoke tokens on link changes. Measured against NFR-002.
 - **Cache write race:** `invalidate` also bumps `principal_gen:{user_id}`. The reader takes the generation before the DB load and `set` is refused (WATCH on the generation key) if it moved, so a read that raced a committed writer is never written back.
-- **Accepted gap (access-token revocation):** access JWTs are stateless and `get_principal` does not check the refresh `family_id`. After logout, password change/reset or reuse detection the already issued access token stays valid until it expires (`access_ttl_seconds`, 15 min). Status, role and tenant-link changes are not affected: they are re-read per request with the 30 s cache bound above. If this gap becomes unacceptable, add a Redis "revoked family" set with TTL = access TTL and check it in `get_principal`.
+- **Accepted gap (access-token revocation):** access JWTs are stateless and `get_principal` does not check the refresh `family_id`. After logout, password change/reset or reuse detection the already issued access token stays valid until it expires (`access_ttl_seconds`, 15 min). Status changes are read from the database on every request (01.12#1); role and tenant-link changes are re-read with the 30 s cache bound above. If this gap becomes unacceptable, add a Redis "revoked family" set with TTL = access TTL and check it in `get_principal`.
 - **Client IP:** the app installs uvicorn `ProxyHeadersMiddleware` with `FORWARDED_ALLOW_IPS` (default `127.0.0.1`), so `request.client` is the real client only when the peer is a trusted proxy. Rate limits and `ip_hash` depend on it; never set `*` in production.
 
 #### 2. One-time tokens table (D-02, G-03, G-07)
@@ -485,7 +485,7 @@ least the backup retention.
 
 **Open:** OI-03.1 (avatar/logo object purge, follow-up job, see the P2 section); retention period (DPO); D-05 cascade to child logins (spec owner);
 D-10 residual risk of a third-party name inside a reason (DPO);
-erasure of a child login on its own (DPO). Interim: `409 CHILD_LOGIN_ERASURE_UNSUPPORTED`, so no success is reported while the
+Child erasure (01.13#1) removes the dependent from the parent; DPO confirmation is still pending. NFR-003 `EXPLAIN` on 10 000 users is a manual check, not run in CI.
 child's profile data is kept; only parent erasure removes it today, which also erases the parent (TASK-003 M5). NFR-003 `EXPLAIN` on 10 000 users is a manual check, not run in CI.
 
 
@@ -536,18 +536,19 @@ child's profile data is kept; only parent erasure removes it today, which also e
 | Port (`core/ports.py`) | Production adapter today | Rule for a real adapter |
 |:---|:---|:---|
 | `ObjectStorage` | `S3ObjectStorage` when `S3_BUCKET` is set, else `UnconfiguredObjectStorage` (`502 NOT_AVAILABLE`) | a presigned upload must not overwrite an existing object; raise `ObjectStorageError` on failure |
-| `RsvpGateway` | `NoCommitmentsRsvpGateway`; `LocalRsvpGateway` with `LOCAL_COMMERCE_ENABLED` | returns blocking RSVP ids; called with no DB lock held, bounded to 3 s by `CommitmentGuard` |
+| `RsvpGateway` | `NoCommitmentsRsvpGateway`; `LocalRsvpGateway` with `LOCAL_COMMERCE_ENABLED` | returns blocking RSVP ids; called without locks and again under the link lock (01.04#3), so it must only read, take no identity locks and see committed bookings; bounded to 3 s by `CommitmentGuard` |
 
 Adapters present in `src/integrations/` are `arq_queue.py`, `console_email.py`, `s3_storage.py`,
 `local_commerce.py` and `stub_gateways.py`. The `smtp_email` module named in the core decisions above is not written yet.
 
 **Local commerce adapter** (`LOCAL_COMMERCE_ENABLED=true`; a ledger that moves no money)
 
-- `LocalPurchaseGateway` and `LocalRsvpGateway` use their own sessions. `approval_id` is the idempotency key; `cancel`
+- `LocalPurchaseGateway` joins the caller's transaction inside a savepoint, so booking and approval commit or roll back
+  together (01.05#4); without a caller transaction, and `LocalRsvpGateway` always, it uses its own session. If the
+  gateway timeout cancels a query on the shared connection the request fails with 5xx and nothing is booked. `approval_id` is the idempotency key; `cancel`
   writes a tombstone so a late `complete` cannot book.
-- `rsvps` has **no foreign keys**: the adapter inserts while the caller holds `FOR UPDATE` on the parent user, and an
-  FK check would wait on that lock until the gateway timeout.
-- An approve or a direct booking holds two pooled connections (request and adapter). With the default pool (5 + 10 overflow), more than
+- `rsvps` has **no foreign keys**: cancellation tombstones have no player or event.
+- Each unlink holds two pooled connections during the check under the lock (request and `LocalRsvpGateway`). With the default pool (5 + 10 overflow), more than
   about 7 concurrent approves in one process wait. Accepted for a stand-in.
 - Off by default. `Settings` refuses the flag when `ENVIRONMENT` is `production` or `prod`.
 - A direct booking holds the owner, child profile and link rows `FOR UPDATE` across the gateway call, rechecks the
@@ -590,7 +591,7 @@ The parent row stays locked during the gateway call (bounded to 5 s).
 
 | Port | Rule | Until the adapter exists |
 |:---|:---|:---|
-| `PurchaseGateway` (Epic-02/05; local ledger outside production) | `complete` idempotent by `approval_id`; does not use the caller's database session; `PurchaseNotChargedError` only when nothing can have been charged; after `cancel` answers `NOT_CHARGED`, `complete` must refuse | approve is `502`, deny works |
+| `PurchaseGateway` (Epic-02/05; local ledger outside production) | `complete` idempotent by `approval_id`; an external adapter does not use the caller's database session (the local ledger joins it); `PurchaseNotChargedError` only when nothing can have been charged; after `cancel` answers `NOT_CHARGED`, `complete` must refuse | approve is `502`, deny works |
 | `CampSubmissionReader` (Epic-08) | the payload is undefined, so it only answers whether a submission is readable; registration still refuses (P4-D9) | `502` |
 | `ObjectStorage.read` / `write` | `read` returns at most `max_bytes`; keys under `uploads/` are never public; `avatars/` holds unvalidated bytes until confirm, so no public read of that prefix (`url_for` returns an expiring signed URL for a confirmed avatar); serve SVG with `Content-Security-Policy: default-src 'none'`; a presigned upload cannot overwrite | logo upload is `502`, `logo_url` is `null` |
 
@@ -647,10 +648,9 @@ the two differ, this section wins; "Plan deltas" lists the exact edits.
 
 - `ExpiredTokenError` is raised only after the signature, `kid` and claims are verified. It is a `DomainError` with the
   same code and message as any other `401`, so other callers do not change.
-- **Bound on audit writes:** the middleware audits an expired `act` token only while
-  `now < claims.expires_at + impersonation_ttl`. Later it writes nothing and the route answers `401`. Without the bound,
-  one leaked old token could add rows to the append-only `audit_log` forever, before any rate limit applies.
-  NFR-007 still holds: an expired token never reaches a handler as an authenticated caller.
+- **No bound on audit writes (01.07#5):** every request carrying a verified `act` token is audited, whatever the
+  token's age. Accepted risk: a leaked old token can add rows to the append-only `audit_log` without a rate limit. An
+  expired token never reaches a handler as an authenticated caller.
 - **Precedence:** for an expired token the session state decides the code, also when the target was deactivated. An
   unexpired token keeps the R-04 behaviour (`401 UNAUTHENTICATED`).
 
@@ -858,4 +858,4 @@ Where the two differ, this section wins; "Plan deltas" lists the edits.
 
 **Open item**
 
-- **CONFIRM (product):** `403` instead of `404` for a wrong role on coach availability (FR-041 versus FR-013).
+- Resolved (01.10#1): every refused caller of trainer coach availability gets `404`.
