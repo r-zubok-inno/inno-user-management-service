@@ -88,7 +88,7 @@ Token failures (`401`) never say which check failed, except the specified codes.
 | `WRONG_LINK_KIND` | 409 | non-player on `player_static` or non-coach on `coach_unique` (P2-D12); a signed-in, email-verified trainer or super_admin gets it for any well-formed code, before the link lookup |
 | `COACH_ALREADY_ASSIGNED` | 409 | coach active under another trainer; on redemption `details` = `trainer_id`, `trainer_business_name` (never to the inviting trainer) |
 | `DUPLICATE_PLAYER` | 409 | same name + birth date under the same owner |
-| `ACTIVE_COMMITMENTS` | 409 | end a trainer-player link (parent `DELETE /me/players/{id}/trainers/{trainer_id}` or trainer `DELETE /trainer/players/{player_id}`) with a future paid RSVP; `details.count` only (TASK-002 OI-02.1) |
+| `ACTIVE_COMMITMENTS` | 409 | end a trainer-player link (parent `DELETE /me/players/{id}/trainers/{trainer_id}` or trainer `DELETE /trainer/players/{player_id}`) with a future paid RSVP; `details.count` and `details.rsvp_ids` (TASK-002 OI-02.1) |
 | `APPROVAL_NOT_PENDING` | 409 | approve/deny a non-pending approval, including one past `expires_at` (lazily flipped to `expired` and committed; TASK-002 R-03) |
 | `TENANT_NOT_EMPTY` | 409 | erase a trainer who still has active player links, active coaches or redeemable share links; `details` = counts only (TASK-002 R-02) |
 | `TARGET_NOT_ACTIVE` | 409 | impersonate a target whose status is `pending`, `inactive` or `deleted` (TASK-002 R-04) |
@@ -101,7 +101,7 @@ Token failures (`401`) never say which check failed, except the specified codes.
 | `INVALID_AGE` | 422 | dependent age outside 1-18 |
 | `OVERLAPPING_WINDOWS` | 422 | availability overlap (service check or GiST) |
 | `WEAK_PASSWORD` | 422 | policy D-05 (`details[]` carries zxcvbn feedback keys, no password echo) |
-| `UPLOAD_REJECTED` | 422 | confirm: size/type/virus-scan/SVG sanitiser failure |
+| `UPLOAD_REJECTED` | 422 | confirm: size/type/virus-scan/SVG sanitiser failure (no scanner is wired in yet) |
 | `IDEMPOTENCY_KEY_REUSED` | 422 | same key, different payload |
 | `RATE_LIMITED` | 429 | any limit; `Retry-After` header |
 | `NOT_AVAILABLE` | 502 | cross-epic gateway stub (Epic-02/05/08) or booking service failure; object storage not configured, failed or timed out; purchase not confirmed; camp registration (`camp_submission_id`) until Epic-08; player removal when links keep changing (retry) |
@@ -367,7 +367,7 @@ class RegistrationResult(BaseModel):
 **Contract rules (P2-D13..D19):**
 - `share_code` is required. Signup without it is not supported; `camp_submission_id` returns `502 NOT_AVAILABLE` (P2-D13). P4 added only the `CampSubmissionReader` port; the conversion waits for Epic-08 (P4-D9).
 - One request model with optional fields (P2-D14). Anonymous callers must send `email`, `password`, `first_name`, `last_name`, `timezone`. A signed-in caller may send only `player_profile_ids`.
-- A signed-in parent links the own profile plus the listed dependents. `linked_player_profile_ids` holds what this call created or reactivated; `already_linked=true` means nothing changed, so no use is counted and no event or audit row is written (P2-D15).
+- A signed-in player with dependents must send `player_profile_ids` (else `422`); exactly the listed profiles (own or dependent) are linked. Without dependents the field may be omitted and the own profile is linked. This replaces the earlier "own profile always" rule: a parent who lists only children gets no trainer context for that trainer. `linked_player_profile_ids` holds what this call created or reactivated; `already_linked=true` means nothing changed, so no use is counted and no event or audit row is written (P2-D15).
 - A redemption that changes something writes audit `share_link.redeemed` (ids only) with the `registered` event (P2-D16); under impersonation the row records `act_user_id` (P2-D17).
 - `WRONG_LINK_KIND`: a non-player on `player_static` or a non-coach on `coach_unique` (P2-D12).
 - `CHILD_CANNOT_REDEEM` is checked before `EMAIL_NOT_VERIFIED`, because a child without a mailbox is never verified.
@@ -446,9 +446,9 @@ class EmailChangeRequest(StrictRequest):
 **Limits (P2-D22):** 3 requests per hour per user. Wrong passwords count against the 5/min per-user login limiter, shared with `POST /me/password`; an exhausted limiter blocks the request.
 **Status codes:** 202; 401 `UNAUTHENTICATED`, `INVALID_CREDENTIALS`; 403 `PASSWORD_CHANGE_REQUIRED`, `IMPERSONATION_FORBIDDEN` (token carries `act`, P2-D20: the new address outlives the session and controls password reset), `CHILD_FORBIDDEN` (child login, P2-D21: a child mailbox would allow a password reset outside the parent's control); 422; 429.
 
-### [TASK-001] POST /me/avatar/upload-url (2026-12-14)
+### [TASK-001] PUT /me/avatar (2026-12-29)
 
-**Replaces `PUT /me/avatar` (D-10).**
+Starts the upload; replaces `POST /me/avatar/upload-url` (breaking).
 
 ```python
 class AvatarContentType(StrEnum):
@@ -460,20 +460,20 @@ class UploadUrlRequest(StrictRequest):
     content_type: AvatarContentType
     size_bytes: int = Field(gt=0, le=5 * 1024 * 1024)
 
-class UploadUrlResponse(BaseModel):
+class AvatarUploadResponse(BaseModel):
     upload_url: str                  # presigned PUT, short TTL
-    object_key: str                  # random key, echoed to confirm
+    avatar_key: str                  # random key, echoed to confirm
     required_headers: dict[str, str] # e.g. Content-Type, Content-Length
     expires_at: datetime
 ```
 
-**Response:** `200 UploadUrlResponse`. The key is `avatars/{user_id}/<32 hex>.<jpg|png|webp>`; the extension records the declared type (P2-D25). **Status codes:** 200, 401, 403 `PASSWORD_CHANGE_REQUIRED`, 422, 502 `NOT_AVAILABLE` (object storage not configured, failed or timed out).
+**Response:** `200 AvatarUploadResponse`. The key is `avatars/{user_id}/<32 hex>.<jpg|png|webp>`; the extension records the declared type (P2-D25). **Status codes:** 200, 401, 403 `PASSWORD_CHANGE_REQUIRED`, 422, 502 `NOT_AVAILABLE` (object storage not configured, failed or timed out).
 
 ### [TASK-001] POST /me/avatar/confirm (2026-12-14)
 
 ```python
-class ConfirmUploadRequest(StrictRequest):
-    object_key: str = Field(min_length=1, max_length=255)
+class ConfirmAvatarRequest(StrictRequest):
+    avatar_key: str = Field(min_length=1, max_length=255)
 ```
 
 **Response:** `200 ProfileResponse`. The service reads the object with `ObjectStorage.describe`, checks size and magic bytes against the declared type, then runs `ObjectStorage.scan`; only then `avatar_key` is saved. A rejected object is deleted (`422 UPLOAD_REJECTED` for size, type or scan, P2-D24). Confirming the current key again returns `200`.
@@ -603,7 +603,7 @@ class TrainerLinkOut(BaseModel):
     business_name: str
     status: Literal["active", "inactive"]
     linked_at: datetime
-    source: Literal["share_link", "parent", "admin"]  # a dependent inherits share_link from the parent's own link
+    source: Literal["share_link", "parent", "admin"]  # inherited share_link, else admin; parent: old rows only
 
 class PlayerProfileResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -831,7 +831,7 @@ Upload request: `UploadUrlRequest` shape with `content_type: LogoContentType`, `
 
 | Type | Rule |
 |:---|:---|
-| all | at most 2 MiB (2 097 152 bytes); virus scan is clean; content matches the type declared at upload-url |
+| all | at most 2 MiB (2 097 152 bytes); virus scan is clean (no scanner is wired in yet, so every file passes); content matches the type declared at upload-url |
 | PNG, WebP | header declares a width and height from 1 to 4 096 px; animation (APNG, animated WebP) is refused |
 | SVG | passes the sanitiser below |
 
@@ -1006,7 +1006,7 @@ Deactivate: `status=inactive`, all refresh families revoked, principal cache ent
 ### [TASK-001] GET /admin/users/{user_id}/availability (2026-12-28)
 
 **FR:** FR-041. `user_id` is `users.id`. **Response:** `200 AvailabilityResponse`.
-**Status codes:** 200; 401; 403 `FORBIDDEN` (wrong role, FR-013), `IMPERSONATION_FORBIDDEN`, `PASSWORD_CHANGE_REQUIRED`; 404 (not an active coach: `coach_profiles.is_active`, so a suspended user's week stays readable); 422; 429; 503.
+**Status codes:** 200; 404 for a target that is not an active coach (`coach_profiles.is_active`, so a suspended user's week stays readable) and for every refused caller (anonymous, bad or expired token, wrong role, impersonation, pending password change), so the route is not disclosed; 422; 429; 503. A super_admin with an expired token therefore gets no refresh signal here.
 
 ### [TASK-001] DELETE /admin/users/{user_id} (2026-12-14)
 
@@ -1043,13 +1043,37 @@ Access token claims: `sub=target`, `act=admin`, `exp <= 60 min`, `jti`. The refr
 
 ---
 
+## Module: Events and payment methods (`src/api/v1/events/`, `src/api/v1/me/payment_methods.py`)
+
+A minimal slice until Epic-02 and Epic-05. With `LOCAL_COMMERCE_ENABLED=true` a local ledger adapter records bookings and **moves no money**; otherwise the refusing stubs stay. Event creation, direct bookings and payment method changes write an audit row.
+
+### [TASK-001] POST /trainer/events  and  GET /events (2026-12-29)
+
+**Roles:** trainer creates; player (including a child login) lists the upcoming events of the current trainer.
+`CreateEvent`: `title` (1-120), `starts_at`, `ends_at` (aware, end after start; `starts_at` in the future, else `422`), `timezone` (IANA), exactly one of `price_cents` and `token_price`.
+**Response:** `201 EventResponse` (`id`, `trainer_id` and the fields above); `200 CursorPage[EventResponse]`, ordered by `starts_at`.
+**Status codes:** 200/201; 401; 403; 404; 422.
+
+### [TASK-001] POST /events/{event_id}/rsvp (2026-12-29)
+
+**Roles:** player. This is the purchase call. No request body.
+**Response:** `202 {approval_id, status: "pending", expires_at}` for a child login whose purchase needs approval (a repeat returns the same approval); `201 {event_id, player_profile_id, status: "confirmed"}` for an adult, or for a child spending tokens with `token_spend_requires_approval=false`.
+**Status codes:** 201; 202; 401; 403 `FORBIDDEN`, `EMAIL_NOT_VERIFIED`; 404; 409 `INVALID_STATE_TRANSITION` (event started, already booked through an approval, or parent approval turned on during the request, where a repeat returns `202`; repeating a direct booking returns `201` again); 502 `NOT_AVAILABLE`.
+There is no cancel endpoint: a player with a future paid RSVP cannot be unlinked until the event starts.
+
+### [TASK-001] GET, POST /me/payment-methods, DELETE /me/payment-methods/{method_id} (2026-12-29)
+
+**Roles:** adult player only; a child login gets `403 CHILD_FORBIDDEN`; POST under impersonation is `403 IMPERSONATION_FORBIDDEN`.
+`AddPaymentMethod`: `provider_token` matching `^pm_[A-Za-z0-9]{8,64}$`; card numbers are refused and never echoed. `PaymentMethodResponse`: `id`, `created_at`.
+**Status codes:** GET 200; POST 201, or 200 when the token is already stored; DELETE 204; 401; 403; 404; 422. DELETE deactivates the row; erasure deletes it.
+
 ## Cross-cutting Contract Notes
 
 - **Token pair on `switch-context`** replaces the brainstorm's access-token-only response (ADR change in `architect-architecture.md`). Clients replace both tokens.
 - **Stale tenant claim:** a token whose `trainer_id` link was deactivated is rejected on the next request (within 30 s cache bound) with `404 CONTEXT_NOT_LINKED` for tenant-scoped routes; non-tenant routes (`/me`, `/me/contexts`, `/auth/*`) keep working so the client can recover by calling `POST /auth/switch-context`.
 - **Principal cache invalidation** is an internal effect, not part of the HTTP contract, but it is the reason deactivate/link-removal endpoints return after commit only.
 - **Async jobs** enqueued after commit may be lost on a crash between commit and flush (accepted gap). User-recoverable flows: `verify-email/resend`, `password-reset/request`, admin `resend-invite`.
-- **Not in this task's HTTP surface:** Epic-02/05/07/08 endpoints; `/admin/audit` read API (Epic-07).
+- **Not in this task's HTTP surface:** Epic-02/05/07/08 endpoints beyond the minimal events and payment-method slice; `/admin/audit` read API (Epic-07).
 
 ## Endpoint Index
 
@@ -1062,7 +1086,7 @@ Access token claims: `sub=target`, `act=admin`, `exp <= 60 min`, `jti`. The refr
 | P2 | GET | `/me/contexts` | player, coach |
 | P2 | GET, PUT | `/me/availability` | player, coach |
 | P2 | POST | `/me/email-change` | any except child login and impersonated |
-| P2 | POST | `/me/avatar/upload-url`, `/me/avatar/confirm` | any |
+| P2 | PUT, POST | `/me/avatar`, `/me/avatar/confirm` | any |
 | P2 | GET, PATCH | `/me/coach-profile` | coach |
 | P2 | GET, POST | `/me/players` | player |
 | P2 | GET, PATCH, DELETE | `/me/players/{player_id}` | player |
@@ -1082,6 +1106,9 @@ Access token claims: `sub=target`, `act=admin`, `exp <= 60 min`, `jti`. The refr
 | P4 | GET, PATCH, POST | `/trainer/branding`, `/trainer/branding/logo/upload-url`, `/trainer/branding/logo/confirm` (delivered) | trainer |
 | P4 | GET | `/public/trainers/{slug}/branding` (delivered) | public |
 | P3 | GET | `/admin/users/{user_id}/availability` (delivered) | super_admin |
+| P4 | POST | `/trainer/events` | trainer |
+| P4 | GET, POST | `/events`, `/events/{event_id}/rsvp` | player |
+| P4 | GET, POST, DELETE | `/me/payment-methods[/{method_id}]` | player (adult) |
 
 ## Open Items
 

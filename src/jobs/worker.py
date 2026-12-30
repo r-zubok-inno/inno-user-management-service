@@ -9,7 +9,7 @@ from src.core.config import get_settings
 from src.core.logging import configure_logging
 from src.db.session import create_engine, create_session_factory
 from src.integrations.console_email import ConsoleEmailSender
-from src.integrations.stub_gateways import UnconfiguredObjectStorage
+from src.integrations.s3_storage import build_object_storage
 from src.jobs.identity_jobs import (
     expire_impersonation_sessions,
     expire_purchase_approvals,
@@ -36,13 +36,14 @@ async def on_startup(ctx: dict[str, Any]) -> None:
     settings = get_settings()
     configure_logging()
     engine = create_engine(settings.database_url)
+    clock = SystemClock()
     ctx.update(
         settings=settings,
-        clock=SystemClock(),
+        clock=clock,
         engine=engine,
         session_factory=create_session_factory(engine),
         email_sender=ConsoleEmailSender(settings),
-        object_storage=UnconfiguredObjectStorage(),
+        object_storage=build_object_storage(settings, clock),
     )
 
 

@@ -336,6 +336,8 @@ class ApprovalService:
             await _bounded(
                 self._purchases.complete(
                     approval_id=approval.id,
+                    player_profile_id=approval.player_profile_id,
+                    trainer_id=approval.trainer_id,
                     subject_type=approval.subject_type,
                     subject_id=approval.subject_id,
                     amount_cents=approval.amount_cents,

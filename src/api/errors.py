@@ -27,7 +27,7 @@ def register_exception_handlers(app: FastAPI) -> None:
 
 
 def domain_error_response(request: Request, exc: DomainError) -> JSONResponse:
-    details: list[ErrorDetail] | dict[str, str] | None
+    details: list[ErrorDetail] | dict[str, str | list[str]] | None
     if exc.details is None:
         details = None
     elif isinstance(exc.details, dict):
@@ -94,7 +94,7 @@ def _render(
     status: HTTPStatus,
     code: ErrorCode,
     message: str,
-    details: list[ErrorDetail] | dict[str, str] | None,
+    details: list[ErrorDetail] | dict[str, str | list[str]] | None,
     headers: dict[str, str],
 ) -> JSONResponse:
     request_id = str(getattr(request.state, "request_id", "unknown"))

@@ -57,6 +57,7 @@ class Row:
     super_admin: int
     body: dict[str, object] | None = None
     headers: dict[str, str] = field(default_factory=dict)
+    anonymous: int = HTTPStatus.UNAUTHORIZED
 
 
 _MISSING = UUID("00000000-0000-7000-8000-000000000000")
@@ -96,6 +97,12 @@ _MATRIX = [
     Row(HTTPMethod.GET, f"/trainer/coaches/{_MISSING}/availability", _GONE, _NO, _NO, _NO, _NO),
     Row(HTTPMethod.DELETE, f"/trainer/players/{_MISSING}", _GONE, _NO, _NO, _NO, _NO),
     Row(HTTPMethod.GET, f"/trainer/players/{_MISSING}/availability", _GONE, _NO, _NO, _NO, _NO),
+    Row(HTTPMethod.POST, "/trainer/events", _BAD, _NO, _NO, _NO, _NO, {}),
+    Row(HTTPMethod.GET, "/events", _NO, _NO, _OK, _OK, _NO),
+    Row(HTTPMethod.POST, f"/events/{_MISSING}/rsvp", _NO, _NO, _GONE, _GONE, _NO),
+    Row(HTTPMethod.GET, "/me/payment-methods", _NO, _NO, _OK, _NO, _NO),
+    Row(HTTPMethod.POST, "/me/payment-methods", _NO, _NO, _BAD, _NO, _NO, {}),
+    Row(HTTPMethod.DELETE, f"/me/payment-methods/{_MISSING}", _NO, _NO, _GONE, _NO, _NO),
     Row(HTTPMethod.GET, "/me/coach-profile", _NO, _OK, _NO, _NO, _NO),
     Row(HTTPMethod.PATCH, "/me/coach-profile", _NO, _BAD, _NO, _NO, _NO, {"is_public": None}),
     Row(HTTPMethod.GET, "/me/contexts", _NO, _OK, _OK, _OK, _NO),
@@ -127,11 +134,20 @@ _MATRIX = [
     Row(
         HTTPMethod.POST, "/me/email-change", _ACCEPTED, _ACCEPTED, _ACCEPTED, _NO, _ACCEPTED, _EMAIL
     ),
-    Row(HTTPMethod.POST, "/me/avatar/upload-url", _BAD, _BAD, _BAD, _BAD, _BAD, {}),
+    Row(HTTPMethod.PUT, "/me/avatar", _BAD, _BAD, _BAD, _BAD, _BAD, {}),
     Row(HTTPMethod.POST, "/me/avatar/confirm", _BAD, _BAD, _BAD, _BAD, _BAD, {}),
     Row(HTTPMethod.GET, "/admin/users", _NO, _NO, _NO, _NO, _OK),
     Row(HTTPMethod.GET, _ADMIN, _NO, _NO, _NO, _NO, _GONE),
-    Row(HTTPMethod.GET, f"{_ADMIN}/availability", _NO, _NO, _NO, _NO, _GONE),
+    Row(
+        HTTPMethod.GET,
+        f"{_ADMIN}/availability",
+        _GONE,
+        _GONE,
+        _GONE,
+        _GONE,
+        _GONE,
+        anonymous=_GONE,
+    ),
     Row(HTTPMethod.PATCH, _ADMIN, _NO, _NO, _NO, _NO, _GONE, {}),
     Row(HTTPMethod.DELETE, _ADMIN, _NO, _NO, _NO, _NO, _GONE, {}),
     Row(HTTPMethod.POST, "/admin/users/trainers", _NO, _NO, _NO, _NO, _BAD, {}),
@@ -207,7 +223,7 @@ async def test__permission_matrix__status_per_role(
     caller: Caller,
 ) -> None:
     headers = await _sign_in(client, db_session, hasher, clock, caller)
-    expected = HTTPStatus.UNAUTHORIZED if caller is Caller.ANONYMOUS else getattr(row, caller)
+    expected = row.anonymous if caller is Caller.ANONYMOUS else getattr(row, caller)
 
     response = await client.request(
         row.method, f"/api/v1{row.path}", headers=headers | row.headers, json=row.body

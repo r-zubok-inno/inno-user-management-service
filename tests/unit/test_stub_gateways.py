@@ -16,11 +16,11 @@ from src.integrations.stub_gateways import (
 async def test__rsvp_stub__reports_no_commitments() -> None:
     gateway = NoCommitmentsRsvpGateway()
 
-    commitments = await gateway.count_future_paid_commitments(
+    commitments = await gateway.future_paid_commitment_ids(
         player_profile_id=uuid4(), trainer_ids=[uuid4()]
     )
 
-    assert commitments == 0
+    assert commitments == []
 
 
 async def test__camp_stub__refuses_every_submission() -> None:
@@ -38,6 +38,8 @@ async def test__purchase_stub__refuses_to_complete_as_not_charged() -> None:
     with raises(PurchaseNotChargedError) as raised:
         await gateway.complete(
             approval_id=uuid4(),
+            player_profile_id=uuid4(),
+            trainer_id=uuid4(),
             subject_type="event",
             subject_id=uuid4(),
             amount_cents=100,

@@ -1,4 +1,4 @@
-from http import HTTPStatus
+from http import HTTPMethod, HTTPStatus
 
 from httpx import AsyncClient
 from pytest import mark
@@ -17,7 +17,7 @@ from tests.helpers import create_user
 pytestmark = mark.integration
 
 _PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 100
-_UPLOAD_URL = "/api/v1/me/avatar/upload-url"
+_AVATAR = "/api/v1/me/avatar"
 _CONFIRM = "/api/v1/me/avatar/confirm"
 _UPLOAD_BODY = {"content_type": "image/png", "size_bytes": 108}
 
@@ -31,15 +31,15 @@ async def test__avatar__upload_then_confirm_exposes_the_url_on_me(
     await create_user(db_session, hasher, email="player@example.com")
     headers = bearer((await login(client, "player@example.com"))["access_token"])
 
-    upload = (await client.post(_UPLOAD_URL, json=_UPLOAD_BODY, headers=headers)).json()
-    object_storage.put(upload["object_key"], _PNG)
+    upload = (await client.put(_AVATAR, json=_UPLOAD_BODY, headers=headers)).json()
+    object_storage.put(upload["avatar_key"], _PNG)
     confirmed = await client.post(
-        _CONFIRM, json={"object_key": upload["object_key"]}, headers=headers
+        _CONFIRM, json={"avatar_key": upload["avatar_key"]}, headers=headers
     )
     me = await client.get("/api/v1/me", headers=headers)
 
-    expected_url = object_storage.url_for(upload["object_key"])
-    assert set(upload) == {"upload_url", "object_key", "required_headers", "expires_at"}
+    expected_url = object_storage.url_for(upload["avatar_key"])
+    assert set(upload) == {"upload_url", "avatar_key", "required_headers", "expires_at"}
     assert confirmed.status_code == HTTPStatus.OK
     assert confirmed.json() == me.json()["profile"]
     assert confirmed.json()["avatar_url"] == expected_url
@@ -62,7 +62,7 @@ async def test__avatar__invalid_upload_request_is_422(
     await create_user(db_session, hasher, email="player@example.com")
     headers = bearer((await login(client, "player@example.com"))["access_token"])
 
-    response = await client.post(_UPLOAD_URL, json=body, headers=headers)
+    response = await client.put(_AVATAR, json=body, headers=headers)
 
     assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
 
@@ -78,8 +78,8 @@ async def test__avatar__without_object_storage_is_not_available(
     app_state.object_storage = UnconfiguredObjectStorage()
     key = f"avatars/{user.id}/0123456789abcdef0123456789abcdef.png"
 
-    upload = await client.post(_UPLOAD_URL, json=_UPLOAD_BODY, headers=headers)
-    confirm = await client.post(_CONFIRM, json={"object_key": key}, headers=headers)
+    upload = await client.put(_AVATAR, json=_UPLOAD_BODY, headers=headers)
+    confirm = await client.post(_CONFIRM, json={"avatar_key": key}, headers=headers)
 
     assert upload.status_code == HTTPStatus.BAD_GATEWAY
     assert confirm.status_code == HTTPStatus.BAD_GATEWAY
@@ -97,7 +97,7 @@ async def test__avatar__failing_object_storage_is_502(
     headers = bearer((await login(client, "player@example.com"))["access_token"])
     mocker.patch.object(object_storage, "presign_upload", side_effect=ObjectStorageError)
 
-    response = await client.post(_UPLOAD_URL, json=_UPLOAD_BODY, headers=headers)
+    response = await client.put(_AVATAR, json=_UPLOAD_BODY, headers=headers)
 
     assert (response.status_code, response.json()["error_code"]) == (
         HTTPStatus.BAD_GATEWAY,
@@ -106,14 +106,19 @@ async def test__avatar__failing_object_storage_is_502(
 
 
 @mark.parametrize(
-    ("url", "body"),
+    ("method", "url", "body"),
     [
-        (_UPLOAD_URL, _UPLOAD_BODY),
-        (_CONFIRM, {"object_key": "avatars/any/0123456789abcdef0123456789abcdef.png"}),
+        (HTTPMethod.PUT, _AVATAR, _UPLOAD_BODY),
+        (
+            HTTPMethod.POST,
+            _CONFIRM,
+            {"avatar_key": "avatars/any/0123456789abcdef0123456789abcdef.png"},
+        ),
     ],
-    ids=["upload_url", "confirm"],
+    ids=["upload", "confirm"],
 )
 async def test__avatar__pending_password_change_is_forbidden(
+    method: HTTPMethod,
     url: str,
     body: dict[str, str | int],
     client: AsyncClient,
@@ -125,7 +130,7 @@ async def test__avatar__pending_password_change_is_forbidden(
     )
     headers = bearer((await login(client, "t@example.com"))["access_token"])
 
-    response = await client.post(url, json=body, headers=headers)
+    response = await client.request(method, url, json=body, headers=headers)
 
     assert (response.status_code, response.json()["error_code"]) == (
         HTTPStatus.FORBIDDEN,
@@ -141,11 +146,11 @@ async def test__avatar__patch_me_keeps_returning_the_url(
 ) -> None:
     await create_user(db_session, hasher, email="player@example.com")
     headers = bearer((await login(client, "player@example.com"))["access_token"])
-    upload = (await client.post(_UPLOAD_URL, json=_UPLOAD_BODY, headers=headers)).json()
-    object_storage.put(upload["object_key"], _PNG)
-    await client.post(_CONFIRM, json={"object_key": upload["object_key"]}, headers=headers)
+    upload = (await client.put(_AVATAR, json=_UPLOAD_BODY, headers=headers)).json()
+    object_storage.put(upload["avatar_key"], _PNG)
+    await client.post(_CONFIRM, json={"avatar_key": upload["avatar_key"]}, headers=headers)
 
     response = await client.patch("/api/v1/me", json={"school": "North"}, headers=headers)
 
     assert response.status_code == HTTPStatus.OK
-    assert response.json()["profile"]["avatar_url"] == object_storage.url_for(upload["object_key"])
+    assert response.json()["profile"]["avatar_url"] == object_storage.url_for(upload["avatar_key"])

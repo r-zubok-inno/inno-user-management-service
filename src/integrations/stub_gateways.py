@@ -14,10 +14,10 @@ from src.core.ports import (
 class NoCommitmentsRsvpGateway:
     """Until Epic-02 exists nothing can be booked, so nothing blocks a link removal."""
 
-    async def count_future_paid_commitments(
+    async def future_paid_commitment_ids(
         self, *, player_profile_id: UUID, trainer_ids: Sequence[UUID]
-    ) -> int:
-        return 0
+    ) -> Sequence[UUID]:
+        return []
 
 
 class UnavailablePurchaseGateway:
@@ -27,6 +27,8 @@ class UnavailablePurchaseGateway:
         self,
         *,
         approval_id: UUID,
+        player_profile_id: UUID,
+        trainer_id: UUID,
         subject_type: str,
         subject_id: UUID,
         amount_cents: int | None,

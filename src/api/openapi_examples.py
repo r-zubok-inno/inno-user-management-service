@@ -8,7 +8,13 @@ from src.api.v1.admin import schemas as admin
 from src.api.v1.auth import schemas as auth
 from src.api.v1.common import availability
 from src.api.v1.common import schemas as common
-from src.api.v1.me import approval_schemas, coach_schemas, player_schemas
+from src.api.v1.events import schemas as events
+from src.api.v1.me import (
+    approval_schemas,
+    coach_schemas,
+    payment_method_schemas,
+    player_schemas,
+)
 from src.api.v1.me import schemas as me
 from src.api.v1.public import schemas as public
 from src.api.v1.trainer import branding_schemas, share_link_schemas
@@ -43,7 +49,7 @@ _LINK = {
     "business_name": "Acme Tennis",
     "status": "active",
     "linked_at": _AT,
-    "source": "parent",
+    "source": "admin",
 }
 _PLAYER = {
     "id": _ID,
@@ -117,6 +123,15 @@ _PROFILE = {
     "timezone": "Europe/Minsk",
     "avatar_url": None,
 }
+_NEW_EVENT = {
+    "title": "Junior drills",
+    "starts_at": "2026-12-20T16:00:00+03:00",
+    "ends_at": "2026-12-20T17:00:00+03:00",
+    "timezone": "Europe/Minsk",
+    "price_cents": 2500,
+}
+_EVENT = {**_NEW_EVENT, "id": _ID, "trainer_id": _TRAINER_ID, "token_price": None}
+_PAYMENT_METHOD = {"id": _ID, "created_at": _AT}
 _UPLOAD_REQUEST = {"content_type": "image/png", "size_bytes": 204800}
 _REASON = {"reason": "support ticket 4711"}
 
@@ -159,11 +174,31 @@ EXAMPLES: dict[type[BaseModel], dict[str, Any]] = {
         "timezone": "Europe/Minsk",
         "windows": [{"id": _ID, **_WINDOW}],
     },
+    # events
+    events.CreateEvent: _NEW_EVENT,
+    events.EventResponse: _EVENT,
+    common.CursorPage[events.EventResponse]: {"items": [_EVENT], "next_cursor": None},
+    events.RsvpPending: {"approval_id": _ID, "status": "pending", "expires_at": _AT},
+    events.RsvpConfirmed: {"event_id": _ID, "player_profile_id": _ID, "status": "confirmed"},
+    # payment methods
+    payment_method_schemas.AddPaymentMethod: {"provider_token": "pm_example1234567890"},
+    payment_method_schemas.PaymentMethodResponse: _PAYMENT_METHOD,
+    common.CursorPage[payment_method_schemas.PaymentMethodResponse]: {
+        "items": [_PAYMENT_METHOD],
+        "next_cursor": None,
+    },
     # me
     me.UpdateMe: {"first_name": "Nina", "timezone": "Europe/Minsk"},
     me.ChangePasswordRequest: {"current_password": _PASSWORD, "new_password": _PASSWORD},
     me.EmailChangeRequest: {"new_email": "new@example.com", "current_password": _PASSWORD},
     me.UploadUrlRequest: _UPLOAD_REQUEST,
+    me.AvatarUploadResponse: {
+        "upload_url": "https://storage.example.com/upload",
+        "avatar_key": _UPLOAD_KEY,
+        "required_headers": {"Content-Type": "image/png"},
+        "expires_at": _AT,
+    },
+    me.ConfirmAvatarRequest: {"avatar_key": _UPLOAD_KEY},
     me.ProfileResponse: _PROFILE,
     me.MeResponse: {
         "user": _USER_BRIEF,

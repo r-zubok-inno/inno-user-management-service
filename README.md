@@ -18,12 +18,23 @@ uv run pytest                                        # full suite, needs Docker
 `FRONTEND_BASE_URL` is the base of every link sent by email (default `http://localhost:3000`); set it
 in any deployed environment.
 
-Object storage is not configured: no adapter exists yet, so `POST /me/avatar/upload-url` and
-`POST /me/avatar/confirm` return `502 NOT_AVAILABLE` and stored file URLs are `null`. The same applies to
-`POST /trainer/branding/logo/upload-url` and `POST /trainer/branding/logo/confirm`.
+Object storage is S3-compatible: `S3_BUCKET`, `S3_PUBLIC_BASE_URL` (required with a bucket), optional
+`S3_REGION`, `S3_ENDPOINT_URL`, `S3_PUBLIC_ENDPOINT_URL`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`. Without
+`S3_BUCKET`, `PUT /me/avatar`, avatar confirm and the logo routes return `502 NOT_AVAILABLE` and stored file URLs are
+`null`. The bucket needs:
 
-No purchase or camp service exists yet: approving a purchase and registering with `camp_submission_id` return
-`502 NOT_AVAILABLE`.
+- CORS for `PUT` and `GET` with the `Content-Type` and `If-None-Match` headers;
+- public read on `logos/*` only;
+- lifecycle expiry on `uploads/`;
+- `Content-Security-Policy: default-src 'none'` on SVG responses, set at the CDN or proxy (S3 cannot set it).
+
+No virus scanner is wired in: with `S3_BUCKET` set, uploads are accepted unscanned and startup logs
+`storage.virus_scan_disabled`.
+
+Purchases: with `LOCAL_COMMERCE_ENABLED=true` a local ledger adapter confirms bookings and **moves no money**. It is
+off by default, and the service refuses to start with it when `ENVIRONMENT` is `production` or `prod`. Without it,
+approving a purchase or booking returns `502 NOT_AVAILABLE`. No camp service exists: registering with `camp_submission_id`
+returns `502 NOT_AVAILABLE`.
 
 The worker (`arq`) must run for email and cleanup. Email goes to `ConsoleEmailSender` only: no mail
 provider is wired in, so nothing is delivered. Cron times are in the worker host's time zone.

@@ -21,9 +21,10 @@ from src.api.providers import (
 )
 from src.api.v1.auth.schemas import AcceptedResponse, to_user_brief
 from src.api.v1.common.responses import error_responses
-from src.api.v1.common.schemas import ConfirmUploadRequest, UploadUrlResponse
 from src.api.v1.me.schemas import (
+    AvatarUploadResponse,
     ChangePasswordRequest,
+    ConfirmAvatarRequest,
     ContextItem,
     ContextsResponse,
     EmailChangeRequest,
@@ -155,11 +156,11 @@ async def request_email_change(
     return AcceptedResponse()
 
 
-@router.post(
-    "/avatar/upload-url",
-    response_model=UploadUrlResponse,
-    summary="Get a presigned avatar upload URL",
-    operation_id="me_avatar_upload_url",
+@router.put(
+    "/avatar",
+    response_model=AvatarUploadResponse,
+    summary="Start an avatar upload",
+    operation_id="me_avatar_upload",
     responses=error_responses(
         ErrorCode.UNAUTHENTICATED,
         ErrorCode.PASSWORD_CHANGE_REQUIRED,
@@ -167,15 +168,15 @@ async def request_email_change(
         ErrorCode.NOT_AVAILABLE,
     ),
 )
-async def avatar_upload_url(
+async def avatar_upload(
     body: UploadUrlRequest,
     principal: Annotated[Principal, Depends(get_gated_principal)],
     service: Annotated[AvatarService, Depends(get_avatar_service)],
-) -> UploadUrlResponse:
+) -> AvatarUploadResponse:
     upload = await service.upload_url(principal.user_id, body.content_type, body.size_bytes)
-    return UploadUrlResponse(
+    return AvatarUploadResponse(
         upload_url=upload.presigned.url,
-        object_key=upload.object_key,
+        avatar_key=upload.object_key,
         required_headers=dict(upload.presigned.headers),
         expires_at=upload.presigned.expires_at,
     )
@@ -197,12 +198,12 @@ async def avatar_upload_url(
     ),
 )
 async def avatar_confirm(
-    body: ConfirmUploadRequest,
+    body: ConfirmAvatarRequest,
     principal: Annotated[Principal, Depends(get_gated_principal)],
     service: Annotated[AvatarService, Depends(get_avatar_service)],
     profiles: _ProfileServiceDep,
 ) -> ProfileResponse:
-    profile = await service.confirm(principal.user_id, body.object_key)
+    profile = await service.confirm(principal.user_id, body.avatar_key)
     return _to_profile(profile, profiles.avatar_url(profile))
 
 

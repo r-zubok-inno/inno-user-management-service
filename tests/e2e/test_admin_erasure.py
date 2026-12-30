@@ -13,6 +13,7 @@ from src.core.ports import JobName
 from src.core.security import PasswordHasher, erasure_email_hash
 from src.models.approvals import IdempotencyKey, PurchaseApproval
 from src.models.audit import AuditLog
+from src.models.commerce import PaymentMethod
 from src.models.enums import ApprovalStatus, LinkStatus, ShareLinkKind, UserStatus
 from src.models.identity import (
     ImpersonationSession,
@@ -75,6 +76,8 @@ async def test__erase_parent__anonymises_cascades_to_dependents_and_leaves_no_pl
         db_session, parent, is_dependent=True, login_user=child_login, display_name="Kid Secret"
     )
     await link_player(db_session, trainer, kid, linked_at=clock.now())
+    async with db_session.begin():
+        db_session.add(PaymentMethod(user_id=parent.id, provider_token="pm_erasedparent01"))
     await create_share_link(
         db_session, trainer, kind=ShareLinkKind.COACH_UNIQUE, target_email=_PARENT_EMAIL
     )
@@ -139,6 +142,7 @@ async def test__erase_parent__anonymises_cascades_to_dependents_and_leaves_no_pl
             "audit": audit,
             "share_email": share_email,
             "names": names,
+            "payment_methods": list((await session.execute(select(PaymentMethod))).scalars()),
         }
 
     data = await read(db_session, state)
@@ -174,6 +178,7 @@ async def test__erase_parent__anonymises_cascades_to_dependents_and_leaves_no_pl
     assert set(cast("dict[str, str]", erased_audit)) >= {"erasure_id", "reason_provided"}
     assert "gdpr request 77" not in str(erased_audit)  # D-10
     assert data["share_email"] == f"erased+{parent.id}@invalid"
+    assert data["payment_methods"] == []
     assert (data["names"].first_name, data["names"].last_name) == ("Deleted", "User")  # type: ignore[attr-defined]
 
     for needle in (_PARENT_EMAIL, _CHILD_LOGIN, "Kid Secret"):

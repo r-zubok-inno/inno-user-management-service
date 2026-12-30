@@ -1,3 +1,4 @@
+from datetime import datetime
 from enum import StrEnum
 from uuid import UUID
 
@@ -65,6 +66,17 @@ class AvatarContentType(StrEnum):
 class UploadUrlRequest(StrictRequest):
     content_type: AvatarContentType
     size_bytes: int = Field(gt=0, le=MAX_AVATAR_BYTES)
+
+
+class AvatarUploadResponse(BaseModel):
+    upload_url: str
+    avatar_key: str
+    required_headers: dict[str, str]
+    expires_at: datetime
+
+
+class ConfirmAvatarRequest(StrictRequest):
+    avatar_key: str = Field(min_length=1, max_length=255)
 
 
 class ContextItem(BaseModel):

@@ -9,7 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from structlog import get_logger
 
 from src.core.context import RequestContext
-from src.core.errors import DomainError, ErrorCode
+from src.core.errors import DomainError, ErrorCode, ErrorDetailData
 from src.core.ports import CampSubmissionReader, Clock, JobName, JobQueue
 from src.core.rate_limit import SHARE_BLOCKED_NOTICE_PER_CHILD, RateLimiter
 from src.core.security import PasswordHasher
@@ -292,20 +292,31 @@ class RegistrationService:
     async def _profiles_to_link(
         self, user: User, player_profile_ids: Sequence[UUID]
     ) -> list[PlayerProfile]:
-        """The own profile always: links on dependents alone give no tenant context (P2-D11)."""
-        own = await self._players.own_profile(user.id)
-        if own is None:
-            profile = await self._users.get_profile(user.id)
+        """Exactly the listed profiles (01.02#5); without dependents, the own profile."""
+        if not player_profile_ids:
+            if await self._players.has_dependents(user.id):
+                raise DomainError(
+                    ErrorCode.VALIDATION_ERROR,
+                    "Request validation failed.",
+                    details=[ErrorDetailData("player_profile_ids", "Field required", "missing")],
+                )
+            return [await self._ensure_own_profile(user)]
+        profiles: list[PlayerProfile] = []
+        for player_id in dict.fromkeys(player_profile_ids):
+            profile = await self._players.get_owned_profile(user.id, player_id)
             if profile is None:
                 raise _not_found()
-            own = await self._new_own_profile(user.id, f"{profile.first_name} {profile.last_name}")
-        profiles = [own]
-        for player_id in dict.fromkeys(player_profile_ids):
-            dependent = await self._players.get_owned_dependent(user.id, player_id, for_update=True)
-            if dependent is None:
-                raise _not_found()
-            profiles.append(dependent)
+            profiles.append(profile)
         return profiles
+
+    async def _ensure_own_profile(self, user: User) -> PlayerProfile:
+        own = await self._players.own_profile(user.id)
+        if own is not None:
+            return own
+        profile = await self._users.get_profile(user.id)
+        if profile is None:
+            raise _not_found()
+        return await self._new_own_profile(user.id, f"{profile.first_name} {profile.last_name}")
 
     async def _new_own_profile(self, user_id: UUID, display_name: str) -> PlayerProfile:
         profile = PlayerProfile(

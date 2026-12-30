@@ -60,6 +60,32 @@ class PlayerRepository:
         )
         return result.scalar_one_or_none()
 
+    async def has_dependents(self, owner_id: UUID) -> bool:
+        result = await self._session.execute(
+            select(
+                exists().where(
+                    PlayerProfile.owner_user_id == owner_id,
+                    PlayerProfile.is_dependent.is_(True),
+                    PlayerProfile.is_active.is_(True),
+                )
+            )
+        )
+        return bool(result.scalar_one())
+
+    async def get_owned_profile(self, owner_id: UUID, player_id: UUID) -> PlayerProfile | None:
+        """Own profile or a dependent, locked for update."""
+        result = await self._session.execute(
+            select(PlayerProfile)
+            .where(
+                PlayerProfile.id == player_id,
+                PlayerProfile.owner_user_id == owner_id,
+                PlayerProfile.is_active.is_(True),
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        return result.scalar_one_or_none()
+
     async def get_owned_dependent(
         self, owner_id: UUID, player_id: UUID, *, for_update: bool = False
     ) -> PlayerProfile | None:

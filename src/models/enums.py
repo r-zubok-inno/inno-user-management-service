@@ -39,7 +39,8 @@ class LinkStatus(StrEnum):
 
 class LinkSource(StrEnum):
     SHARE_LINK = "share_link"
-    PARENT = "parent"
+    PARENT = "parent"  # read only: rows written before 0008
+    ADMIN = "admin"
 
 
 class Gender(StrEnum):
@@ -58,3 +59,8 @@ class ApprovalStatus(StrEnum):
     APPROVED = "approved"
     DENIED = "denied"
     EXPIRED = "expired"
+
+
+class RsvpStatus(StrEnum):
+    CONFIRMED = "confirmed"
+    CANCELLED = "cancelled"

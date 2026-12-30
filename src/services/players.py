@@ -304,8 +304,8 @@ class PlayerService:
 
 
 def _inherited_source(share_link_id: UUID | None) -> LinkSource:
-    """A dependent's link records where the parent's own link came from (GAP-D6)."""
-    return LinkSource.SHARE_LINK if share_link_id else LinkSource.PARENT
+    """Source of the parent's own link where known, else admin (01.03#4)."""
+    return LinkSource.SHARE_LINK if share_link_id else LinkSource.ADMIN
 
 
 def _new_link(

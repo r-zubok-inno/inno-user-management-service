@@ -46,6 +46,8 @@ GUARD_CODES: dict[object, tuple[ErrorCode, ...]] = {
     register_rate_limit: (ErrorCode.RATE_LIMITED,),
     require_parent: (ErrorCode.CHILD_FORBIDDEN,),
 }
+# Operations served by `HiddenRoute`.
+_HIDDEN_OPERATIONS = frozenset({"admin_coach_availability"})
 
 
 def install_openapi(app: FastAPI) -> None:
@@ -93,6 +95,12 @@ def _rewrite_errors(operation: dict[str, Any], guard_codes: set[str]) -> None:
         if media.get("schema") == {"$ref": _ERROR_REF}:
             codes.update(response["description"].split(", "))
         del responses[status]  # FastAPI's default 422 has another shape and is rebuilt
+    if operation.get("operationId") in _HIDDEN_OPERATIONS:
+        codes = {
+            code
+            for code in codes
+            if status_for(ErrorCode(code)) not in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN)
+        }
     grouped: dict[HTTPStatus, list[ErrorCode]] = {}
     for code in sorted(ErrorCode(name) for name in codes):
         status_value = status_for(code)

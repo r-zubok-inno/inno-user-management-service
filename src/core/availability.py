@@ -1,4 +1,4 @@
-"""Pure availability rules (no I/O), shared by the repository, service and Epic-02."""
+"""Availability value types and pure rules (no I/O), shared by the repository and service."""
 
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -11,24 +11,6 @@ class Window:
     start_time: time
     end_time: time
     is_available: bool = True
-
-
-def check_conflict(windows: Sequence[Window], *, weekday: int, start: time, end: time) -> bool:
-    """FR-042 (decision P2-D1). True when [start, end) overlaps an unavailable window or is not
-    fully covered by the available windows of that weekday. Half-open, adjacent windows merge."""
-    if start >= end:
-        raise ValueError("start must be before end")
-    same_day = [window for window in windows if window.weekday == weekday]
-    if any(not w.is_available and w.start_time < end and start < w.end_time for w in same_day):
-        return True
-    covered_until = start
-    for window in sorted((w for w in same_day if w.is_available), key=lambda w: w.start_time):
-        if window.start_time > covered_until:
-            break
-        covered_until = max(covered_until, window.end_time)
-        if covered_until >= end:
-            return False
-    return True
 
 
 def has_overlap(windows: Sequence[Window]) -> bool:

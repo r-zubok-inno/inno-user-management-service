@@ -21,6 +21,8 @@ class FakePurchaseGateway:
         self,
         *,
         approval_id: UUID,
+        player_profile_id: UUID,
+        trainer_id: UUID,
         subject_type: str,
         subject_id: UUID,
         amount_cents: int | None,

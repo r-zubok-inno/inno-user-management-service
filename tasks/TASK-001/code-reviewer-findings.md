@@ -2938,3 +2938,255 @@ All four findings of the previous review are fixed. No Critical or Major issue. 
 - Mutations in a scratch copy, against the schema tests: each of the three code fixes reverted, and the `get_optional_principal` codes emptied. All four failed the expected test. Removing only `PASSWORD_CHANGE_REQUIRED` from that guard survives, but does not change the schema, because `/auth/register` also lists it by hand.
 - Not run: the k6 scripts, `pip-audit`.
 - This review changes only this file. DoD "no uncommitted changes" is not met until the fixes are committed.
+
+---
+
+# Review of the 14 Epic-01 partial-criteria tasks (`a3a2e0d..263f159`, branch `feature/epic-01-partials`) — 2026-12-30
+
+## Summary
+The change follows the plan and keeps the existing layering. All gates pass. No Critical issue, 3 Major, 7 Minor. The Major issues are a fail-open switch for free bookings, missing audit rows for the new state changes, and S3 signing errors that bypass the storage error contract.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- [ ] **Free bookings are enabled unless `ENVIRONMENT` is exactly `production`** - `src/api/lifespan.py` (`local_commerce`), `src/core/config.py:15`. `environment` is a free string with default `"local"`. If the variable is missing, or is `prod` or `Production`, `LocalPurchaseGateway` confirms priced bookings and no money moves. README and the architecture spec document this, but nothing enforces it. **Fix:** add an explicit opt-in such as `local_commerce_enabled: bool = False`, and refuse to start when it is true in production. Restricting `environment` to a `Literal` catches typos, but not a missing variable.
+- [ ] **New state changes write no domain audit row** - `src/services/rsvps.py` (`_book`), `src/services/payment_methods.py` (`add`, `remove`), `src/services/events.py` (`create`). `specs/architect-architecture.md` section 3 requires an audit row in the same transaction for state-changing actions. Parent approvals comply; a direct booking does not. Under impersonation the middleware still records the request, but the services never receive `principal.act`. **Fix:** record `payment_method.added`, `payment_method.removed` and `event.created` in the existing transactions, with ids only and `act_user_id`. The adapter commits a direct booking in its own transaction, so choose where that row is written. Also decide whether `POST /me/payment-methods` needs `forbid_impersonation`: its effect outlives the session, which is the documented reason for that guard.
+- [ ] **S3 signing errors become 500 instead of 502** - `src/integrations/s3_storage.py` (`presign_upload`, `url_for`). Both call `generate_presigned_url` outside `_call`, so `BotoCoreError` is not translated to `ObjectStorageError`. Reproduced with a bucket and no credentials: both raise `NoCredentialsError`. `Settings` accepts that configuration. `GET /me` would then fail for every user with an avatar. With role credentials, a refresh during signing also blocks the event loop. **Fix:** translate the error in both methods, let `url_for` log and return `None`, and run `presign_upload` through `_call`. `url_for` is synchronous, so resolve credentials at startup. Add a test without credentials.
+
+### Minor (Consider)
+- [ ] **Upcoming events are sorted by creation time** - `src/repositories/events.py` (`list_upcoming`). An event tomorrow that was created last is on the last page. **Fix:** use a keyset on `(starts_at, id)` with an index on `(trainer_id, starts_at, id)`.
+- [ ] **A trainer can create an event in the past** - `src/services/events.py` (`create`). It returns 201, but nobody can book the event, and once ended it is not listed. **Fix:** reject `starts_at <= clock.now()`.
+- [ ] **`check_conflict` reports a conflict for every slot that reaches or crosses midnight** - `src/services/availability.py` (`check_conflict`, `_spans`). Reproduced with all seven days available from 00:00 to 23:59, and to `time.max`: 22:00-24:00 and 23:00-01:00 both conflict. The limit was reported before, but event zones make such slots more common. **Fix:** agree an end-of-day value, for example treat `time.max` as the next midnight.
+- [ ] **A direct booking can be created after the link ends** - `src/services/rsvps.py` (`request`, `_book`). The adult path relies on the token scope, and no path holds a link lock during the gateway call. A link removal that commits between the check and `complete` leaves a confirmed RSVP without a link. `ApprovalService` rechecks the link under a lock. **Fix:** recheck the link under a lock on the adult path, and record the remaining window as a rule for the Epic-02 adapter.
+- [ ] **A retry after a direct-booking timeout returns 409** - `src/services/rsvps.py` (`request`). If the booking committed but the client got 502, `is_booked` answers "Already booked" before the idempotent gateway call. **Fix:** return the confirmed result when the existing row has the derived direct-booking key.
+- [ ] **Removed payment methods keep the provider token** - `src/services/payment_methods.py` (`remove`). The token stays until account erasure, with no stated reason. **Fix:** delete the row, or clear the token and document the retention.
+- [ ] **`scan` reports every file as clean** - `src/integrations/s3_storage.py` (`scan`). README says that no scanner exists, but `specs/api-designer-spec.md` still lists a virus scan as an upload check. Setting `S3_BUCKET` therefore enables unscanned uploads. **Fix:** correct the API spec and log a startup warning until a scanner is chosen.
+
+### Decisions to confirm (not defects)
+- A3: windows are read in the profile zone and compared with the event as instants.
+- A4: an admin with an expired token gets 404 on coach availability, so the client gets no refresh signal.
+- A8: a child spends tokens directly when the parent turned approval off. US-01.05 allows this, but US-01.06 says a child may not complete a purchase.
+
+### Positive Notes
+- The `approval_id` key, the cancellation tombstone and the partial unique index prevent double booking. A test with ten parallel approvals proves one booking.
+- `rsvps` has no foreign keys, and the model explains the lock wait that this avoids.
+- Presigned uploads sign the size and `If-None-Match`; tests against an S3-compatible server prove both limits.
+- `delete_prefix` removes object versions and treats per-key failures as errors, which erasure needs.
+- Event and payment-method reads always filter by tenant or owner, and the permission matrix covers all new routes.
+
+## Verification Evidence
+- `uv run pytest -q`: 1445 passed, 1 warning (209 s). Coverage was not measured.
+- `ruff check .` passed; `ruff format --check .` 267 files formatted; `mypy .` no issues in 263 files; `git diff --check` clean.
+- Two scratch scripts reproduced the missing-credentials error and the midnight conflicts. The other findings come from reading the code.
+- Not run: the coverage gate of plan Task 14 (at least 85 % on `src/services` and `src/api`), k6, `pip-audit`, a real AWS bucket.
+- DoD: `writing-plans-plan-epic01-partials.md` is untracked in the worktree, and this file is modified. Commit both before merge.
+
+## Resolution (2026-12-30)
+
+**Major, all fixed**
+- Free bookings: new `LOCAL_COMMERCE_ENABLED` flag, off by default, refused when `ENVIRONMENT` is `production` or `prod`.
+- Audit rows: `event.created`, `payment_method.added`, `payment_method.removed`, `rsvp.booked`. `POST /me/payment-methods` now has `forbid_impersonation`.
+- S3 signing: `presign_upload` runs through `_call` (502); `url_for` logs and returns `None`. A role credential refresh inside `url_for` can still block the event loop.
+
+**Minor**
+| Finding | Result |
+|:---|:---|
+| Events sorted by creation time | Fixed: keyset and index on `starts_at` (migration 0009 edited, not yet released) |
+| Event in the past | Fixed: 422 |
+| Midnight conflicts | Deferred: the end-of-day value needs a decision |
+| Booking after the link ends | Fixed: owner and link rows locked across the gateway call |
+| Retry returns 409 | Fixed: a repeated direct booking returns 201 |
+| Removed methods keep the token | Deferred: the plan requires deactivation; retention needs a DPO decision |
+| `scan` reports clean | Fixed: API spec corrected, startup warning added. No scanner yet |
+
+---
+
+# Review of the fixes for the partial-criteria findings (uncommitted, on top of `263f159`) — 2026-12-30
+
+## Summary
+All three Major findings are fixed, and the five Minor fixes work. No Critical or Major issue remains. 5 new Minor issues: one in the new audit code, two at the edges of the direct-booking path, and two test gaps.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **The link recheck has no effective test** - `tests/e2e/test_events_routes.py` (`test__rsvp__link_ended_before_the_charge_books_nothing`). The test ends the link before the request, and an earlier check refuses it. It still passes when the recheck in `RsvpService._book` is removed, and also when only its row lock is removed. The code itself is correct: a probe that ended the link between the approval check and the booking got 404 with no booking, and an unlink during the gateway call waited. **Fix:** end the link after `ApprovalService.request` returns, and add a test with an unlink during a slow `complete`.
+- [ ] **Parallel removals of one payment method** - `src/services/payment_methods.py` (`remove`), `src/repositories/payment_methods.py` (`get_active`). The row is read without a lock. Reproduced: two overlapping deletes both return and write two `payment_method.removed` rows. If the row is deleted in between, as erasure does, `remove` raises `StaleDataError`, which is not a domain error. **Fix:** lock the user with `get_for_update`, as `add` does, before reading the method.
+- [ ] **A gateway failure other than a timeout is not mapped to 502** - `src/services/rsvps.py` (`_complete`). Only `TimeoutError` is translated. Reproduced: a `ConnectionError` from `complete` leaves the service unchanged, so the client gets a 500. The API spec promises `502 NOT_AVAILABLE`, and `ApprovalService` handles every other exception as an unknown outcome. This predates the fixes. **Fix:** let `DomainError` pass, log any other exception and raise `NOT_AVAILABLE`.
+- [ ] **A child's token setting is not rechecked before the booking** - `src/services/rsvps.py` (`_book`). If the parent turns approval on after `ApprovalService.request` returns `None`, the booking still goes through. Reproduced. The window is short. **Fix:** lock the profile between the owner and trainer rows (the order `ApprovalService` uses) and recheck `token_spend_requires_approval`, or document the window.
+- [ ] **No test covers the opt-in wiring** - `src/api/lifespan.py`. With `local_commerce = True` hard-coded, the config, S3 signing, event, payment-method, RSVP and local-commerce tests all pass. The `Settings` guard is tested; the choice of adapter is not. **Fix:** move the choice into a small function, like `build_object_storage`, and test both values.
+
+### Status of the previous findings
+| Finding | Status |
+|:---|:---|
+| Major: free bookings by default | Fixed. Off by default; refused for `production` and `prod` in any case. Other names, such as `live`, are not recognised, but the flag must still be set on purpose |
+| Major: missing audit rows | Fixed. Rows are written in the service transaction with `act_user_id`; adding a method is refused under impersonation |
+| Major: S3 signing errors | Fixed. `presign_upload` raises `ObjectStorageError`; `url_for` returns `None` |
+| Minor: event order, past events, booking after the link ends, retry 409, `scan` documentation | Fixed |
+| Minor: midnight conflicts, token retention | Deferred; both reasons are recorded and need a product or DPO decision |
+
+### Notes
+- Migration 0009 was edited in place. A database that already ran it keeps the old index and must be recreated or downgraded first.
+- `url_for` can still block the event loop while role credentials refresh. The Resolution section records this.
+
+### Positive Notes
+- The direct booking now takes the owner, trainer and link locks in the same relative order as approvals.
+- A retry writes a missing `rsvp.booked` row, so a failed commit after the adapter's commit repairs itself.
+- The signing tests disable every credential source, so they do not depend on the developer's machine.
+- README and both specs match the new flag, audit and retry behaviour.
+
+## Verification Evidence
+- `uv run pytest -q`: 1458 passed, 1 warning (289 s). Coverage was not measured.
+- `ruff check .` passed; `ruff format --check .` 268 files formatted; `mypy .` no issues in 264 files; `git diff --check` clean.
+- Ten mutations in a scratch copy, run against the six related test files: seven were caught. The survivors are the link recheck, its lock and the adapter choice.
+- Six scratch probes against the test database gave the reproduced results above.
+- Not run: the coverage gate of plan Task 14, k6, `pip-audit`, a real AWS bucket.
+- DoD: the fixes, `tests/unit/test_s3_signing.py`, the plan file and this file are uncommitted. Commit them before merge.
+
+## Resolution of the 5 Minor findings (2026-12-30)
+
+| Finding | Result |
+|:---|:---|
+| Link recheck untested | Fixed: `tests/integration/test_rsvp_races.py` ends the link after the approval check, and tries to end it during `complete`. Both fail when the recheck or its lock is removed |
+| Parallel removals | Fixed: `remove` locks the user row first |
+| Gateway failure other than a timeout | Fixed: any non-domain error is logged by type and returned as `502 NOT_AVAILABLE` |
+| Token setting not rechecked | Fixed: the child profile is locked and rechecked; `409`, and a repeat returns `202` |
+| Opt-in wiring untested | Fixed: `build_commerce_gateways` with a test for both values |
+
+Verification: `pytest` 1467 passed; `ruff check`, `ruff format --check`, `mypy .`, `git diff --check` clean. Coverage not measured. Not committed.
+
+---
+
+# Review of the 5 Minor fixes (uncommitted, on top of `263f159`) — 2026-12-30
+
+## Summary
+All five Minor findings are fixed, and each fix has a test that fails when the fix is reverted. No Critical or Major issue. 2 new Minor issues, both missing tests for behaviour that works today.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **No test covers a refusal from the gateway on a direct booking** - `src/services/rsvps.py` (`_complete`, `except DomainError: raise`). With that clause removed, all 53 related tests pass, although every refusal (`404` event gone, `409` already booked) would become `502 NOT_AVAILABLE`. A probe confirmed that the current code passes the refusal through. **Fix:** add a case with `PurchaseNotChargedError(ErrorCode.NOT_FOUND, ...)` next to `test__rsvp__gateway_failure_is_not_available`.
+- [ ] **No test covers a repeated child booking after the parent turns approval on** - `src/services/rsvps.py` (`request`, `unapproved_child=child is not None and not is_retry`). With `not is_retry` removed there, all 53 related tests pass, although a repeat of a confirmed booking would return `409` instead of the documented `201`. A probe confirmed that the current code confirms the booking. **Fix:** extend `test__rsvp_flow__repeating_a_direct_booking_confirms_it_and_audits_once`, setting `token_spend_requires_approval` to true between the two requests.
+
+### Status of the previous findings
+| Finding | Status |
+|:---|:---|
+| Link recheck untested | Fixed. Removing the recheck fails one test, removing its lock fails another |
+| Parallel removals of a payment method | Fixed. The user row is locked first, the same lock as `add` |
+| Gateway failure other than a timeout | Fixed. Logged by type only and returned as `502` |
+| Token setting not rechecked | Fixed. The profile is locked in the same order as in `ApprovalService`. A probe confirmed `409`, then a pending approval on the repeat |
+| Opt-in wiring untested | Fixed. `build_commerce_gateways` is tested for both values. The one-line call in `lifespan.py` is still not exercised by the related tests; this is acceptable |
+
+### Still open from earlier reviews
+- Midnight availability conflicts need a product decision. Provider-token retention needs a DPO decision.
+- `url_for` can block the event loop while role credentials refresh.
+- A database that already ran the earlier version of migration 0009 must be recreated or downgraded first.
+
+### Positive Notes
+- The race tests use committed transactions and separate connections, so they test the real row locks.
+- The locked reads refresh rows already loaded in the session, so the rechecks do not use stale values.
+- Both specs describe the new `409` and the locks held during the gateway call.
+
+## Verification Evidence
+- `uv run pytest -q`: 1467 passed, 1 warning (266 s).
+- Coverage of `src/services` and `src/api`: 99 % together (`rsvps.py` 93 %, `payment_methods.py` 96 %). This meets the 85 % gate of plan Task 14.
+- `ruff check .` passed; `ruff format --check .` 269 files formatted; `mypy .` no issues in 265 files; `git diff --check` clean.
+- Ten mutations in a scratch copy, run against the five related test files: seven were caught. The survivors are the two Minor issues above and the call in `lifespan.py`.
+- Three scratch probes against the test database gave the confirmed results above.
+- Not run: k6, `pip-audit`, a real AWS bucket.
+- DoD: all fixes, the two new test files, the plan file and this file are uncommitted. Commit them before merge.
+
+---
+
+# Review of the tests for the 2 Minor findings (uncommitted, on top of `263f159`) — 2026-12-30
+
+## Summary
+Both Minor findings are fixed, and each new test fails when the behaviour it covers is broken. No Critical or Major issue. 2 new Minor issues, both in tests; the production code is correct.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **No test covers a request for an event already booked through an approval** - `src/services/rsvps.py:78-79` (`request`, "Already booked."). The full suite never reaches line 79, and with the check disabled the 30 related tests pass. The API spec documents this `409`. A probe confirmed that the current code returns it; with the check disabled, the parent gets a second pending approval for a seat that is already booked. This predates the new tests. **Fix:** in `tests/integration/test_rsvp_approval_flow.py`, approve a request, repeat the RSVP, and assert `INVALID_STATE_TRANSITION` and one `PurchaseApproval` row.
+- [ ] **Repeated setup** - `tests/integration/test_rsvp_approval_flow.py:119-123` and `:143-147`. The same block turns approval off and makes the event token-priced. **Fix:** move it into a helper at the bottom of the module, such as `_allow_token_spend(engine, family)`.
+
+### Status of the previous findings
+| Finding | Status |
+|:---|:---|
+| Gateway refusal on a direct booking untested | Fixed. Covers `PurchaseNotChargedError` and a plain `DomainError`, and asserts that no audit row is written |
+| Repeated child booking after approval is turned on untested | Fixed. Asserts no approval, one booking and one audit row |
+
+### Still open from earlier reviews
+- Midnight availability conflicts need a product decision. Provider-token retention needs a DPO decision.
+- `url_for` can block the event loop while role credentials refresh.
+- A database that already ran the earlier version of migration 0009 must be recreated or downgraded first.
+
+### Positive Notes
+- The refusal test asserts that the caller gets the same exception object, so a changed code or message would also fail.
+- The repeat test uses the real local adapter and committed transactions.
+
+## Verification Evidence
+- `uv run pytest -q --cov=src`: 1470 passed, 1 warning (297 s). Coverage 99 % in total, `rsvps.py` 95 % (not covered: lines 74, 79, 130, 134, 158).
+- `ruff check .` passed; `ruff format --check .` 269 files formatted; `mypy .` no issues in 265 files; `git diff --check` clean.
+- Six mutations of `rsvps.py` in a scratch copy, run against three related test files (30 tests): five were caught. The survivor is the first Minor issue.
+- Not run: k6, `pip-audit`, a real AWS bucket.
+- DoD: all fixes, the new test files, the plan file and this file are uncommitted. Commit them before merge.
+
+---
+
+# Review of the "Already booked" test and the setup helper (uncommitted, on top of `263f159`) — 2026-12-30
+
+## Summary
+Both Minor findings are fixed. The new test fails when the check it covers is disabled or returns a different error code. No new issues.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- None.
+
+### Status of the previous findings
+| Finding | Status |
+|:---|:---|
+| Request for an event already booked through an approval untested | Fixed by `test__rsvp_flow__repeat_of_an_approved_booking_is_refused`. Asserts the code, the message, one approval and one booking |
+| Repeated setup | Fixed. `_allow_token_spend` replaces both copies |
+
+### Still open from earlier reviews
+- Midnight availability conflicts need a product decision. Provider-token retention needs a DPO decision.
+- `url_for` can block the event loop while role credentials refresh.
+- A database that already ran the earlier version of migration 0009 must be recreated or downgraded first.
+
+### Positive Notes
+- The test compares the full list of approval ids, so a second pending approval would fail it.
+- The test uses the real local adapter and committed transactions.
+
+## Verification Evidence
+- `uv run pytest -q`: 1471 passed, 1 warning (288 s). Coverage was not measured again.
+- `ruff check .` passed; `ruff format --check .` 269 files formatted; `mypy src tests` no issues in 265 files; `git diff --check` clean.
+- Four mutations of `rsvps.py` in a scratch copy, run against `test_rsvp_approval_flow.py` and `test_rsvp_races.py` (14 tests): three were caught. The survivor treats every booking as a retry; the local adapter then refuses with the same code and message, so the caller sees no difference.
+- Not run: k6, `pip-audit`, a real AWS bucket.
+- DoD: 28 changed or new files are uncommitted, including this file. Commit them before merge.

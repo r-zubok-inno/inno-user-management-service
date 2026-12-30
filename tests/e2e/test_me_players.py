@@ -1,5 +1,5 @@
 from http import HTTPMethod, HTTPStatus
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_OID, UUID, uuid4, uuid5
 
 from httpx import AsyncClient
 from pytest import fixture, mark, param
@@ -376,7 +376,10 @@ async def test__me_players__delete_with_paid_commitment_is_409_and_keeps_depende
 
     assert response.status_code == HTTPStatus.CONFLICT
     assert response.json()["error_code"] == "ACTIVE_COMMITMENTS"
-    assert response.json()["details"] == {"count": "1"}
+    assert response.json()["details"] == {
+        "count": "1",
+        "rsvp_ids": [str(uuid5(NAMESPACE_OID, f"{player_id}:{trainer_id}"))],
+    }
     assert unchanged.json() == created.json()
 
 
@@ -562,7 +565,7 @@ async def test__me_players__child_login_rejects_an_unusable_username(
     assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
 
 
-@mark.parametrize("source", [LinkSource.SHARE_LINK, LinkSource.PARENT])
+@mark.parametrize("source", [LinkSource.SHARE_LINK, LinkSource.ADMIN])
 async def test__me_players__link_source_follows_the_parents_own_link(
     client: AsyncClient,
     db_session: AsyncSession,
