@@ -2,7 +2,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import select, update
+from sqlalchemy import exists, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.pagination import PageRequest
@@ -56,6 +56,13 @@ class ShareLinkRepository:
         )
         row = result.one_or_none()
         return None if row is None else RedeemableLink(row[0], row[1])
+
+    async def is_addressed_to(self, link_id: UUID, email: str) -> bool:
+        """`target_email` is CITEXT: the same identity rule as `users.email` uniqueness."""
+        result = await self._session.execute(
+            select(exists().where(ShareLink.id == link_id, ShareLink.target_email == email))
+        )
+        return bool(result.scalar_one())
 
     async def find_trainer_id(self, code: str) -> UUID | None:
         """Unlocked: only tells redemption which trainer row to lock first."""
