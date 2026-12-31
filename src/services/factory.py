@@ -310,6 +310,7 @@ class ServiceBuilder:
             erasure=self._erasure(),
             clock=deps.clock,
             settings=deps.settings,
+            forget_public_branding=self.branding().forget_public,
         )
 
     def _purchases(self) -> PurchaseGateway:
