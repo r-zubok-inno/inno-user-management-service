@@ -753,7 +753,7 @@ class CoachSummary(BaseModel):
 `GET /trainer/coaches`: query `is_active`, `cursor`, `limit`; `CursorPage[CoachSummary]`. `GET …/availability`: `AvailabilityResponse`. `POST …/deactivate`: sets `coach_profiles.is_active=false`, writes audit `coach.deactivated` in the same transaction, deletes the coach's `principal:{user_id}` cache hash after commit (it holds one field per tenant context) (stale tenant access bounded to 30 s even without invalidation); returns `200 CoachSummary`.
 **Status codes:** 200; 404 (coach of another tenant); 409 `INVALID_STATE_TRANSITION` (already inactive).
 
-`GET /trainer/coaches/{coach_id}/availability` answers `404` to every refused caller (anonymous, bad or expired token, wrong role, pending password change, expired or closed impersonation), so the route is not disclosed (01.10#1). An open impersonation of the trainer is served as the trainer.
+`GET /trainer/coaches/{coach_id}/availability` answers `404` to every refused caller (anonymous, bad or expired token, wrong role, pending password change), so the route is not disclosed (01.10#1). An expired or closed impersonation gets `401 IMPERSONATION_EXPIRED` (01.07#4). An open impersonation of the trainer is served as the trainer.
 
 A super_admin reads a coach's week through `GET /admin/users/{user_id}/availability` (module Admin), not this route.
 
@@ -1025,7 +1025,7 @@ class ErasureResponse(BaseModel):
     erased_dependent_count: int
 ```
 
-One transaction: anonymise user, profile, owned dependents and child login users; clear `one_time_tokens.payload`; revoke families; insert `user_erasures` (hashed email); audit. No `DELETE FROM users`. Response never contains the original email.
+One transaction: anonymise user, profile, owned dependents and child login users; clear `one_time_tokens.payload`; revoke families; insert `user_erasures` (hashed email); audit. Every known address (current, replaced ones in `user_email_history`, targets of redeemed coach invites) is removed from invites and pending email changes and replaced by `[erased email]` in reasons; its history rows are deleted (01.13#7). No `DELETE FROM users`. Response never contains the original email.
 **Status codes:** 200; 404; 409 `ALREADY_ERASED`; 403 (target is super_admin or self); 409 `TENANT_NOT_EMPTY` (trainer targets only, TASK-002 R-02); `details` keys are `active_player_links`, `active_coaches`, `active_share_links` (counts as strings). A child login target is erased together with the dependent profile it signs in to (01.13#1): the profile is anonymised and its links deactivated, so the parent no longer has that dependent; the parent account stays (DPO confirmation pending). `erased_dependent_count` counts owned dependents only, so it is `0` here.
 
 ### [TASK-001] POST /admin/users/{user_id}/impersonate (2026-12-14)

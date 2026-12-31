@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import date, datetime
 from typing import Any, cast
 from uuid import UUID
@@ -16,9 +16,17 @@ from sqlalchemy import (
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.models.approvals import IdempotencyKey, PurchaseApproval
+from src.models.audit import AuditLog
 from src.models.commerce import PaymentMethod
-from src.models.enums import ApprovalStatus, AvailabilitySubject, LinkStatus
-from src.models.identity import ImpersonationSession, OneTimeToken, UserErasure, UserStatusChange
+from src.models.enums import ApprovalStatus, AvailabilitySubject, LinkStatus, ShareLinkKind
+from src.models.identity import (
+    ImpersonationSession,
+    OneTimeToken,
+    User,
+    UserEmailHistory,
+    UserErasure,
+    UserStatusChange,
+)
 from src.models.profiles import (
     AvailabilityWindow,
     CoachProfile,
@@ -164,11 +172,73 @@ class ErasureRepository:
             .execution_options(synchronize_session=False)
         )
 
+    async def earlier_emails(self, user_id: UUID) -> list[str]:
+        """Replaced addresses, plus targets of redeemed coach invites (changes before 0011)."""
+        replaced = await self._session.execute(
+            select(UserEmailHistory.email).where(UserEmailHistory.user_id == user_id)
+        )
+        invited = await self._session.execute(
+            select(ShareLink.target_email)
+            .join(AuditLog, AuditLog.target_id == ShareLink.id)
+            .where(
+                AuditLog.actor_user_id == user_id,
+                AuditLog.action == "share_link.redeemed",
+                ShareLink.kind == ShareLinkKind.COACH_UNIQUE,
+            )
+        )
+        found = [*replaced.scalars(), *invited.scalars()]
+        # An invite already rewritten by an earlier erasure is not an address.
+        return [email for email in found if email and not email.endswith("@invalid")]
+
+    async def emails_held_by_others(
+        self, emails: Sequence[str], user_ids: Sequence[UUID]
+    ) -> list[str]:
+        result = await self._session.execute(
+            select(User.email).where(User.email.in_(emails), User.id.not_in(user_ids))
+        )
+        return list(result.scalars())
+
+    async def cancel_email_changes_to(self, emails: Sequence[str], now: datetime) -> None:
+        """Anyone's email change towards these addresses, open or spent. `emails` are lower-case."""
+        await self._session.execute(
+            update(OneTimeToken)
+            .where(func.lower(OneTimeToken.payload["new_email"].astext).in_(emails))
+            .values(
+                payload=None,
+                delivery_ciphertext=None,
+                used_at=func.coalesce(OneTimeToken.used_at, now),
+            )
+            .execution_options(synchronize_session=False)
+        )
+
+    async def rewrite_reasons(self, emails: Sequence[str], rewrite: Callable[[str], str]) -> None:
+        """Admin free text about anyone may quote an erased address. `emails` are lower-case."""
+        for model in (UserErasure, UserStatusChange, ImpersonationSession):
+            quoted = or_(
+                *(func.lower(model.reason).contains(email, autoescape=True) for email in emails)
+            )
+            rows = await self._session.execute(select(model.id, model.reason).where(quoted))
+            for row_id, reason in rows.all():
+                if reason is None:  # unreachable: NULL never matches; narrows the type
+                    continue
+                await self._session.execute(
+                    update(model)
+                    .where(model.id == row_id)
+                    .values(reason=rewrite(reason))
+                    .execution_options(synchronize_session=False)
+                )
+
+    async def delete_email_history(self, user_ids: Sequence[UUID]) -> None:
+        await self._session.execute(
+            delete(UserEmailHistory).where(UserEmailHistory.user_id.in_(user_ids))
+        )
+
     async def scrub_reasons(self, user_ids: list[UUID]) -> None:
         """D-10: admin free text about the erased users is removed from mutable tables.
 
         `audit_log` never holds free text, so these two tables are the only places to scrub.
-        `user_erasures.reason` is the erasure justification, kept until the D-06 purge.
+        `user_erasures.reason` is kept until the D-06 purge, with email addresses redacted by
+        `rewrite_reasons`.
         """
         await self._session.execute(
             update(UserStatusChange)
