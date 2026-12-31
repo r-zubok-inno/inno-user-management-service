@@ -1,10 +1,11 @@
+from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import case, or_, select
+from sqlalchemy import case, exists, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.models.enums import Role, UserStatus
-from src.models.identity import Profile, User
+from src.models.identity import Profile, User, UserEmailHistory
 
 
 class UserRepository:
@@ -16,6 +17,9 @@ class UserRepository:
         self._session.add(user)
         await self._session.flush()
         self._session.add(profile)
+
+    def add_replaced_email(self, user_id: UUID, email: str, replaced_at: datetime) -> None:
+        self._session.add(UserEmailHistory(user_id=user_id, email=email, replaced_at=replaced_at))
 
     async def get_by_id(self, user_id: UUID) -> User | None:
         return await self._session.get(User, user_id)
@@ -36,6 +40,13 @@ class UserRepository:
     async def find_by_email(self, email: str) -> User | None:
         result = await self._session.execute(select(User).where(User.email == email))
         return result.scalar_one_or_none()
+
+    async def has_email(self, user_id: UUID, email: str) -> bool:
+        """`users.email` is CITEXT: the same identity rule as its uniqueness."""
+        result = await self._session.execute(
+            select(exists().where(User.id == user_id, User.email == email))
+        )
+        return bool(result.scalar_one())
 
     async def find_by_login(self, identifier: str) -> User | None:
         """Email or username (D-07). An email match wins if both exist."""

@@ -647,6 +647,38 @@ async def test__redeem__coach_link_for_another_email_is_refused(
     assert await _use_count(db_session, link_id) == 0
 
 
+@mark.parametrize("path", ["register", "redeem"])
+async def test__coach_link__does_not_match_an_address_that_only_casefolds_equal(
+    db_session: AsyncSession,
+    builder: ServiceBuilder,
+    trainer: User,
+    hasher: PasswordHasher,
+    clock: FrozenClock,
+    path: str,
+) -> None:
+    lookalike = "straße@example.com"
+    link = await create_share_link(
+        db_session,
+        trainer,
+        kind=ShareLinkKind.COACH_UNIQUE,
+        target_email="strasse@example.com",
+        expires_at=clock.now() + timedelta(days=7),
+    )
+    service = builder.registration()
+
+    with raises(DomainError) as raised:
+        if path == "register":
+            await service.register(link.code, _account(lookalike), make_ctx())
+        else:
+            coach = await create_user(
+                db_session, hasher, email=lookalike, role=Role.COACH, email_verified=True
+            )
+            await _redeem(service, link, coach)
+
+    assert raised.value.code is ErrorCode.LINK_EMAIL_MISMATCH
+    assert await _rows(db_session, CoachProfile) == []
+
+
 @mark.parametrize("status", [UserStatus.PENDING, UserStatus.INACTIVE, UserStatus.DELETED])
 async def test__redeem__caller_that_is_not_active_is_unauthenticated(
     db_session: AsyncSession,

@@ -3675,3 +3675,196 @@ findings. Every gate passes.
 - Not run: coverage, k6, `pip-audit`. The mutations of the earlier reviews were not repeated.
 - DoD: 12 modified files (this one included) and the new plan file are uncommitted. The `git add` commands in the plan do not include
   this findings file; add it to the docs commit.
+
+---
+
+# Review of the last gaps: 01.07#4, 01.08#2, 01.13#7 (`22c57df..d5f2325`, worktree `epic-01-last-gaps`) — 2026-12-31
+
+## Summary
+01.07#4 and 01.08#2 are correct. 01.13#7 works for a single erasure of ASCII addresses, but two reproduced defects leave an erased
+address in the database: concurrent erasures overwrite each other's redaction, and Python `lower()` is used where the database decides
+identity. No Critical, 2 Major, 4 Minor. Every gate passes, so the current tests do not cover either Major.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- [x] **Concurrent writes bring erased text back** - `src/repositories/erasure.py:214` (`rewrite_reasons`). The reason is read without a
+  lock, rewritten in Python and written back whole. If another transaction changed the row in between, its change is lost.
+  Reproduced twice: (1) A and B are erased at the same time and a third user's reason says "duplicate of A and B": both erasures
+  succeed and A's address is still there; (2) `scrub_reasons` sets a reason to `NULL` and a concurrent `rewrite_reasons` restores the text (D-10).
+  **Fix:** add `.order_by(model.id).with_for_update()` to the select. PostgreSQL then re-reads the row after waiting, and one lock
+  order lowers the deadlock risk between two erasures. Add a race test for case 1.
+- [x] **Regression: invites to some non-ASCII addresses are no longer erased** - `src/services/erasure.py:112-120, 181-188`. The keys come
+  from Python `lower()`, then are compared with CITEXT and PostgreSQL `lower()`. The two differ for some letters (final sigma,
+  dotted capital I). With `ΟΔΟΣ@example.com` and `İpek@example.com` as the current address, `share_links.target_email` survives the
+  erasure; both cases pass on `22c57df`. `EmailStr` accepts and keeps these addresses. `emails_held_by_others`,
+  `cancel_email_changes_to` and `rewrite_reasons` compare the same way. This is the identity mismatch that 01.08#2 removes.
+  **Fix:** keep the stored spelling and let the database compare: CITEXT equality for invites and held addresses, and
+  `func.lower()` on both sides for the token payload and the reasons. Make `held` return the matching input address, so that
+  Python does not compare case. The regex needs the stored spelling too. Add a parametrized test with both addresses.
+
+### Minor (Consider)
+- [x] **Redaction misses an address followed directly by text** - `src/services/erasure.py:277`. `ann@example.com.Duplicate` and
+  `ann@example.com- dup` stay unredacted, because `.` plus a letter and `-` count as part of a longer domain. The first is ambiguous;
+  the second is not. **Fix:** use `(?!\w|-\w|\.\w)` for the end, and add the first form to the accepted residual risk.
+- [x] **The same `casefold()` mismatch remains in the email change request** - `src/services/email_change.py:76` (not in this diff). A user
+  at `strasse@example.com` who asks for `straße@example.com` gets a success answer and no email, although the database treats them as
+  two addresses. Found by reading, not run. **Fix:** compare in the database, as `is_addressed_to` does.
+- [x] **An address can stay in another user's history** - `src/repositories/erasure.py:231`. If X replaced address A and Y registered it
+  later, erasing Y deletes only Y's history rows, so A stays in X's row. Found by reading, not run. It is also X's former address, so
+  keeping it may be right, but `specs/MANIFEST.md` says erasure "removes every known address". **Fix:** list it under "Erasure limits".
+- [x] **Audit action repeated as a literal** - `src/repositories/erasure.py:185` repeats `_AUDIT_REDEEMED` from
+  `src/services/registration.py:44`. If one changes, erasure silently stops finding old invite addresses. **Fix:** share one constant.
+
+### Decision to confirm (still open)
+- **DPO:** `user_email_history` is new personal data with no retention limit before erasure, and addresses replaced before migration 0011
+  are recovered only from redeemed coach invites. Both are in the specs; put them in the PR description.
+
+### Positive Notes
+- `DISCLOSED_CODES` is shared by the route class and OpenAPI, so the behaviour and the documented codes cannot drift apart.
+- The invite check stays before the account lookup, so registration still does not reveal whether an account exists.
+- An earlier address now held by another account keeps its invites, and a test covers it.
+- Migration 0011 grants the app role only `SELECT, INSERT, DELETE`.
+
+## Verification Evidence
+- `uv run pytest -q`: 1550 passed, 1 warning (230 s).
+- `ruff check .` passed; `ruff format --check .` 280 files formatted; `mypy src tests` no issues in 276 files.
+- Temporary probe tests in a scratch copy (PostgreSQL 16, `en_US.utf8`; not committed): two concurrent `erase()` calls, with a 0.5 s pause
+  added after the rewrite to widen the window, left A's address; the scrub race and both non-ASCII cases failed as described. On
+  `22c57df` the three non-ASCII cases (`ÄRZTE@` included) passed.
+- Not run: coverage, k6, `pip-audit`.
+- DoD: the branch was clean before this review; this findings file is the only uncommitted change.
+
+---
+
+# Review of the erasure fixes (uncommitted on `d5f2325`, worktree `epic-01-last-gaps`) — 2026-12-31
+
+## Summary
+All 2 Major and 4 Minor findings of the previous review are fixed. The new tests for both Majors, the `casefold()` finding and the
+redaction finding fail on the old code. No Critical, no Major, 4 Minor. Every gate passes. The four Minors were reproduced with
+temporary tests; none was introduced by these fixes.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [x] **Two concurrent erasures can still deadlock** - `src/services/erasure.py:127-134`. `rewrite_reasons` locks status changes, then
+  impersonation sessions; `scrub_reasons` then goes back to status changes. Reproduced: a reason about A quotes B, and an impersonation
+  reason quotes both. One erasure fails with `deadlock detected`, which nothing translates, so the admin should get a 500. It rolls back, so
+  no data is lost and a retry works. The code before the fix deadlocks too.
+  **Fix:** take one `pg_advisory_xact_lock` at the start of the `erase` transaction, before any row lock (`availability.py:36` already uses
+  one). Erasures then run one at a time. Tried in a scratch copy: it fixes this finding and the next one.
+- [x] **A concurrent erasure misses the other one's ledger reason** - `src/repositories/erasure.py:216`. While A is being erased with the
+  reason "dup of <B's address>", its `user_erasures` row is not committed, so B's erasure cannot see it and row locks do not help.
+  Reproduced: both succeed and B's address stays in the ledger until retention ends. **Fix:** the same lock; otherwise list it under
+  "Erasure limits".
+- [x] **Password reset still compares with `casefold()`** - `src/services/auth.py:164` (not in this diff). `İpek@example.com` and
+  `ipek@example.com` are one address in the database, but not after `casefold()`. Reproduced: a user stored as the first who types the
+  second gets the usual success answer and no email. **Fix:** use the new `UserRepository.has_email(user.id, email)`, and add a test.
+- [x] **One unredacted form is not documented** - `src/services/erasure.py:278`. `ann@example.com-dup` (hyphen, then a letter) is not redacted.
+  It is ambiguous, like `.Duplicate`, but `specs/architect-architecture.md` lists only the dot form. **Fix:** add the hyphen form there.
+
+### Decision to confirm (still open)
+- **DPO:** the `user_email_history` retention question from the previous review is unchanged; put it in the PR description.
+
+### Positive Notes
+- The database now decides address identity in every erasure query; Python keeps the stored spelling.
+- The race test pauses a real erasure at a fixed point instead of relying on timing, and fails when only the row lock is removed.
+- `SHARE_LINK_REDEEMED_ACTION` is shared by its writer and its reader.
+
+## Verification Evidence
+- `uv run pytest -q`: 1556 passed, 1 warning (231 s).
+- `ruff check .` passed; `ruff format --check .` 281 files formatted; `mypy src tests` no issues in 277 files.
+- Scratch copy, new tests in the four changed or added test files: with the old `erasure.py` (service and repository) and
+  `email_change.py`, 5 failed and 39 passed; with only `.order_by().with_for_update()` removed, 1 failed (the race test) and 43 passed.
+- Scratch copy, temporary probes (not committed): all 4 Minors reproduced. With the advisory lock added, both concurrency probes, the race
+  test and `test_admin_erasure.py` passed.
+- Not run: coverage, k6, `pip-audit`.
+- DoD: the fixes are uncommitted (12 modified files, this one included, and the new `tests/integration/test_erasure_reason_races.py`).
+
+---
+
+# Review of the 4 Minor erasure fixes (uncommitted on `d5f2325`, worktree `epic-01-last-gaps`) — 2026-12-31
+
+## Summary
+All 4 Minor findings of the previous review are fixed. The advisory lock is the first statement of the `erase` transaction, so two
+erasures can no longer deadlock or miss each other's text. No Critical, no Major, 2 new Minor. Every gate passes.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [x] **A reason saved during an erasure can keep the address, and this is not documented** - `src/services/erasure.py:126`,
+  `specs/architect-architecture.md:1042`. The advisory lock covers erasures only. If an admin deactivates user T, or starts an
+  impersonation, with a reason that quotes A while A is being erased, that row is not committed yet, so `rewrite_reasons` cannot see it and
+  the address stays. "Erasure limits" lists this window only for email changes. Found by reading, not run. An admin can also type the
+  address after the erasure, so a code fix has little value. **Fix:** add reasons to that sentence in the limits.
+- [x] **The row lock in `rewrite_reasons` is now redundant and untested** - `src/repositories/erasure.py:229-231`. Existing reasons are
+  changed only by erasures, and those now run one at a time. With `.order_by(model.id).with_for_update()` removed, all 32 tests in the
+  changed test files still pass. The comment describes a concurrent writer that no longer exists. **Fix:** remove the lock and its comment,
+  or keep it and say that it is a second safeguard behind `lock_erasures`.
+
+### Decision to confirm (still open)
+- **DPO:** the `user_email_history` retention question from the earlier reviews is unchanged; put it in the PR description.
+
+### Positive Notes
+- The password hash is computed before the transaction, so the global lock is not held during Argon2 work.
+- The deadlock and ledger tests pause a real erasure at a fixed point, and both fail when the advisory lock is removed.
+- `has_email` is now the one rule for both the password reset and the email change request.
+
+## Verification Evidence
+- `uv run pytest -q`: 1559 passed, 1 warning (243 s).
+- `ruff check .` passed; `ruff format --check .` 281 files formatted; `mypy src tests` no issues in 277 files.
+- Scratch copy, 32 tests in `test_erasure_reason_races.py`, `test_email_change_service.py` and `test_erasure_redaction.py`, one fix reverted
+  at a time: no advisory lock, 2 failed; `casefold()` in the password reset, 1 failed; old end-of-address pattern, 1 failed; no row lock,
+  0 failed.
+- Not run: coverage, k6, `pip-audit`.
+- DoD: the fixes are uncommitted (13 modified files, this one included, and the new `tests/integration/test_erasure_reason_races.py`).
+
+---
+
+# Review of the 2 Minor erasure fixes (uncommitted on `d5f2325`, worktree `epic-01-last-gaps`) — 2026-12-31
+
+## Summary
+Both Minor findings of the previous review are fixed. Removing the row lock is safe: only `erase` changes an existing reason, and erasures
+run one at a time. No Critical, no Major, no Minor. Every gate passes.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- None.
+
+### Decision to confirm (still open)
+- **DPO:** the `user_email_history` retention question from the earlier reviews is unchanged; put it in the PR description.
+
+### Positive Notes
+- Admin status changes and impersonation starts only insert reasons. Closing or expiring an impersonation session updates `ended_at` and
+  `end_reason` only, so it cannot bring an erased reason back.
+- With the row lock gone, all 3 race tests depend on the advisory lock. Before, only 2 of them failed without it.
+- "Erasure limits" now covers a reason saved during an erasure and one typed afterwards.
+
+## Verification Evidence
+- `uv run pytest -q`: 1559 passed, 1 warning (254 s).
+- `ruff check .` passed; `ruff format --check .` 281 files formatted; `mypy src tests` no issues in 277 files.
+- Scratch copy, `test_erasure_reason_races.py`: 3 passed unchanged; 3 failed with the `lock_erasures()` call removed.
+- Not run: coverage, k6, `pip-audit`.
+- DoD: the fixes are uncommitted (13 modified files, this one included, and the new `tests/integration/test_erasure_reason_races.py`).

@@ -14,12 +14,13 @@ from src.core.security import PasswordHasher, erasure_email_hash
 from src.models.approvals import IdempotencyKey, PurchaseApproval
 from src.models.audit import AuditLog
 from src.models.commerce import PaymentMethod
-from src.models.enums import ApprovalStatus, LinkStatus, ShareLinkKind, UserStatus
+from src.models.enums import ApprovalStatus, LinkStatus, Role, ShareLinkKind, UserStatus
 from src.models.identity import (
     ImpersonationSession,
     Profile,
     RefreshToken,
     User,
+    UserEmailHistory,
     UserErasure,
     UserStatusChange,
 )
@@ -30,6 +31,7 @@ from src.models.profiles import (
     TrainerPlayerLink,
     TrainerProfile,
 )
+from tests.conftest import STRONG_PASSWORD
 from tests.e2e.conftest import bearer, login
 from tests.fakes.clock import FrozenClock
 from tests.fakes.queue import InMemoryJobQueue
@@ -43,6 +45,7 @@ from tests.helpers import (
     create_user,
     link_player,
     read,
+    reveal_token,
     text_columns_containing,
 )
 
@@ -51,6 +54,8 @@ pytestmark = mark.integration
 _USERS = "/api/v1/admin/users"
 _PARENT_EMAIL = "parent.secret@example.com"
 _CHILD_LOGIN = "kid.login@example.com"
+_FIRST_EMAIL = "first.address@example.com"
+_SECOND_EMAIL = "second.address@example.com"
 
 
 async def _admin(
@@ -306,6 +311,166 @@ async def test__erase__requires_admin_and_rejects_impersonated_principal(
     assert response.json()["error_code"] == ErrorCode.IMPERSONATION_FORBIDDEN
 
 
+async def test__erase__removes_earlier_addresses_from_invites_reasons_and_pending_changes(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    settings: Settings,
+    job_queue: InMemoryJobQueue,
+) -> None:
+    headers = await _admin(client, db_session, hasher)
+    trainer = await create_trainer(db_session, hasher)
+    user = await create_user(db_session, hasher, email=_FIRST_EMAIL)
+    other = await create_user(db_session, hasher, email="other@example.com")
+    earlier_erased = await create_user(db_session, hasher, email="gone@example.com")
+    user_id, other_id, earlier_id = user.id, other.id, earlier_erased.id
+    await create_share_link(
+        db_session, trainer, kind=ShareLinkKind.COACH_UNIQUE, target_email=_FIRST_EMAIL
+    )
+    await _change_email(
+        client, db_session, settings, job_queue, old=_FIRST_EMAIL, new=_SECOND_EMAIL
+    )
+    other_session = await login(client, "other@example.com")
+    # Mixed case: the match must ignore it.
+    await client.post(
+        "/api/v1/me/email-change",
+        json={"new_email": "First.Address@example.com", "current_password": STRONG_PASSWORD},
+        headers=bearer(other_session["access_token"]),
+    )
+    await client.post(
+        f"{_USERS}/{other_id}/deactivate",
+        json={"reason": f"duplicate of {_FIRST_EMAIL}"},
+        headers=headers,
+    )
+    await client.delete(f"{_USERS}/{earlier_id}?reason=asked by {_SECOND_EMAIL}", headers=headers)
+
+    response = await client.delete(
+        f"{_USERS}/{user_id}?reason=request from {_SECOND_EMAIL}, was {_FIRST_EMAIL}.",
+        headers=headers,
+    )
+
+    reasons = await read(db_session, lambda s: s.scalars(select(UserErasure.reason)))
+    assert response.status_code == HTTPStatus.OK, response.text
+    assert sorted(map(str, reasons)) == [
+        "asked by [erased email]",
+        "request from [erased email], was [erased email].",
+    ]
+    for needle in (_FIRST_EMAIL, _SECOND_EMAIL):
+        assert await text_columns_containing(db_session, needle) == []
+
+
+async def test__erase__removes_the_address_of_a_redeemed_coach_invite_without_history(
+    client: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher
+) -> None:
+    headers = await _admin(client, db_session, hasher)
+    trainer = await create_trainer(db_session, hasher)
+    coach = await create_user(db_session, hasher, email=_SECOND_EMAIL, role=Role.COACH)
+    coach_id = coach.id
+    link = await create_share_link(
+        db_session, trainer, kind=ShareLinkKind.COACH_UNIQUE, target_email=_FIRST_EMAIL
+    )
+    async with db_session.begin():
+        # An address changed before the history table existed.
+        db_session.add(
+            AuditLog(
+                actor_user_id=coach_id,
+                action="share_link.redeemed",
+                target_type="share_link",
+                target_id=link.id,
+            )
+        )
+
+    response = await client.delete(f"{_USERS}/{coach_id}", headers=headers)
+
+    assert response.status_code == HTTPStatus.OK, response.text
+    assert await text_columns_containing(db_session, _FIRST_EMAIL) == []
+
+
+async def test__erase__keeps_the_invite_of_an_account_that_now_holds_an_earlier_address(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    settings: Settings,
+    job_queue: InMemoryJobQueue,
+) -> None:
+    headers = await _admin(client, db_session, hasher)
+    trainer = await create_trainer(db_session, hasher)
+    user = await create_user(db_session, hasher, email=_FIRST_EMAIL)
+    user_id = user.id
+    await _change_email(
+        client, db_session, settings, job_queue, old=_FIRST_EMAIL, new=_SECOND_EMAIL
+    )
+    await create_user(db_session, hasher, email=_FIRST_EMAIL)
+    await create_share_link(
+        db_session, trainer, kind=ShareLinkKind.COACH_UNIQUE, target_email=_FIRST_EMAIL
+    )
+
+    response = await client.delete(f"{_USERS}/{user_id}", headers=headers)
+
+    targets = await read(db_session, lambda s: s.scalars(select(ShareLink.target_email)))
+    assert response.status_code == HTTPStatus.OK, response.text
+    assert list(targets) == [_FIRST_EMAIL]
+
+
+@mark.parametrize("address", ["ΟΔΟΣ@example.com", "İpek@example.com"])
+async def test__erase__removes_an_address_that_python_and_the_database_lower_differently(
+    client: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher, address: str
+) -> None:
+    headers = await _admin(client, db_session, hasher)
+    trainer = await create_trainer(db_session, hasher)
+    user = await create_user(db_session, hasher, email=address)
+    other = await create_user(db_session, hasher, email="other@example.com")
+    user_id, other_id = user.id, other.id
+    await create_share_link(
+        db_session, trainer, kind=ShareLinkKind.COACH_UNIQUE, target_email=address
+    )
+    other_session = await login(client, "other@example.com")
+    await client.post(
+        "/api/v1/me/email-change",
+        json={"new_email": address, "current_password": STRONG_PASSWORD},
+        headers=bearer(other_session["access_token"]),
+    )
+    await client.post(
+        f"{_USERS}/{other_id}/deactivate",
+        json={"reason": f"duplicate of {address}"},
+        headers=headers,
+    )
+
+    response = await client.delete(f"{_USERS}/{user_id}", headers=headers)
+
+    assert response.status_code == HTTPStatus.OK, response.text
+    assert await text_columns_containing(db_session, address) == []
+
+
+async def test__erase_parent__shared_address_invite_goes_to_its_current_holder(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    clock: FrozenClock,
+) -> None:
+    headers = await _admin(client, db_session, hasher)
+    trainer = await create_trainer(db_session, hasher)
+    parent = await create_user(db_session, hasher, email=_PARENT_EMAIL)
+    child_login = await create_user(db_session, hasher, email=_CHILD_LOGIN)
+    parent_id = parent.id
+    await create_player_profile(db_session, parent, is_dependent=True, login_user=child_login)
+    await create_share_link(
+        db_session, trainer, kind=ShareLinkKind.COACH_UNIQUE, target_email=_PARENT_EMAIL
+    )
+    async with db_session.begin():
+        # The child replaced this address before the parent took it.
+        db_session.add(
+            UserEmailHistory(user_id=child_login.id, email=_PARENT_EMAIL, replaced_at=clock.now())
+        )
+    expected_targets = [f"erased+{parent_id}@invalid"]
+
+    response = await client.delete(f"{_USERS}/{parent_id}", headers=headers)
+
+    targets = await read(db_session, lambda s: s.scalars(select(ShareLink.target_email)))
+    assert response.status_code == HTTPStatus.OK, response.text
+    assert list(targets) == expected_targets
+
+
 async def _admin_id(session: AsyncSession) -> UUID:
     async def query(inner: AsyncSession) -> UUID:
         statement = select(User.id).where(User.email == "admin@example.com")
@@ -465,3 +630,23 @@ async def test__erase_child_login__scrubs_the_approvals_and_stored_responses_abo
     keys = await read(db_session, lambda s: s.scalars(select(IdempotencyKey.key)))
     assert sorted(tuple(row) for row in rows) == expected_approvals
     assert list(keys) == expected_keys
+
+
+async def _change_email(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    settings: Settings,
+    job_queue: InMemoryJobQueue,
+    *,
+    old: str,
+    new: str,
+) -> None:
+    session = await login(client, old)
+    await client.post(
+        "/api/v1/me/email-change",
+        json={"new_email": new, "current_password": STRONG_PASSWORD},
+        headers=bearer(session["access_token"]),
+    )
+    token = await reveal_token(db_session, settings, job_queue, JobName.SEND_EMAIL_CHANGE)
+    confirmed = await client.post("/api/v1/auth/email-change/confirm", json={"token": token})
+    assert confirmed.status_code == HTTPStatus.NO_CONTENT, confirmed.text

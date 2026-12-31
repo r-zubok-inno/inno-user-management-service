@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import date, datetime
 from typing import Any, cast
 from uuid import UUID
@@ -16,9 +16,17 @@ from sqlalchemy import (
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.models.approvals import IdempotencyKey, PurchaseApproval
+from src.models.audit import SHARE_LINK_REDEEMED_ACTION, AuditLog
 from src.models.commerce import PaymentMethod
-from src.models.enums import ApprovalStatus, AvailabilitySubject, LinkStatus
-from src.models.identity import ImpersonationSession, OneTimeToken, UserErasure, UserStatusChange
+from src.models.enums import ApprovalStatus, AvailabilitySubject, LinkStatus, ShareLinkKind
+from src.models.identity import (
+    ImpersonationSession,
+    OneTimeToken,
+    User,
+    UserEmailHistory,
+    UserErasure,
+    UserStatusChange,
+)
 from src.models.profiles import (
     AvailabilityWindow,
     CoachProfile,
@@ -32,6 +40,12 @@ from src.models.profiles import (
 class ErasureRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
+
+    async def lock_erasures(self) -> None:
+        """Erasures run one at a time: each rewrites free text the others write or lock."""
+        await self._session.execute(
+            select(func.pg_advisory_xact_lock(func.hashtextextended("user_erasure", 0)))
+        )
 
     def add_ledger_row(self, row: UserErasure) -> None:
         self._session.add(row)
@@ -164,11 +178,75 @@ class ErasureRepository:
             .execution_options(synchronize_session=False)
         )
 
+    async def earlier_emails(self, user_id: UUID) -> list[str]:
+        """Replaced addresses, plus targets of redeemed coach invites (changes before 0011)."""
+        replaced = await self._session.execute(
+            select(UserEmailHistory.email).where(UserEmailHistory.user_id == user_id)
+        )
+        invited = await self._session.execute(
+            select(ShareLink.target_email)
+            .join(AuditLog, AuditLog.target_id == ShareLink.id)
+            .where(
+                AuditLog.actor_user_id == user_id,
+                AuditLog.action == SHARE_LINK_REDEEMED_ACTION,
+                ShareLink.kind == ShareLinkKind.COACH_UNIQUE,
+            )
+        )
+        found = [*replaced.scalars(), *invited.scalars()]
+        # An invite already rewritten by an earlier erasure is not an address.
+        return [email for email in found if email and not email.endswith("@invalid")]
+
+    async def is_email_held_by_others(self, email: str, user_ids: Sequence[UUID]) -> bool:
+        result = await self._session.execute(
+            select(exists().where(User.email == email, User.id.not_in(user_ids)))
+        )
+        return bool(result.scalar_one())
+
+    async def cancel_email_changes_to(self, emails: Sequence[str], now: datetime) -> None:
+        """Anyone's email change towards these addresses, open or spent."""
+        await self._session.execute(
+            update(OneTimeToken)
+            .where(
+                func.lower(OneTimeToken.payload["new_email"].astext).in_(
+                    [func.lower(email) for email in emails]
+                )
+            )
+            .values(
+                payload=None,
+                delivery_ciphertext=None,
+                used_at=func.coalesce(OneTimeToken.used_at, now),
+            )
+            .execution_options(synchronize_session=False)
+        )
+
+    async def rewrite_reasons(self, emails: Sequence[str], rewrite: Callable[[str], str]) -> None:
+        """Admin free text about anyone may quote an erased address."""
+        for model in (UserErasure, UserStatusChange, ImpersonationSession):
+            quoted = or_(
+                *(func.strpos(func.lower(model.reason), func.lower(email)) > 0 for email in emails)
+            )
+            rows = await self._session.execute(select(model.id, model.reason).where(quoted))
+            for row_id, reason in rows.all():
+                if reason is None:  # unreachable: NULL never matches; narrows the type
+                    continue
+                await self._session.execute(
+                    update(model)
+                    .where(model.id == row_id)
+                    .values(reason=rewrite(reason))
+                    .execution_options(synchronize_session=False)
+                )
+
+    async def delete_email_history(self, user_ids: Sequence[UUID]) -> None:
+        await self._session.execute(
+            delete(UserEmailHistory).where(UserEmailHistory.user_id.in_(user_ids))
+        )
+
     async def scrub_reasons(self, user_ids: list[UUID]) -> None:
         """D-10: admin free text about the erased users is removed from mutable tables.
 
         `audit_log` never holds free text, so these two tables are the only places to scrub.
-        `user_erasures.reason` is the erasure justification, kept until the D-06 purge.
+        `user_erasures.reason` is kept until the D-06 purge, with email addresses redacted by
+        `rewrite_reasons`.
         """
         await self._session.execute(
             update(UserStatusChange)

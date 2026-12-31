@@ -1,6 +1,8 @@
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date, datetime
+from functools import partial
+from re import IGNORECASE, escape, sub
 from secrets import token_urlsafe
 from uuid import UUID, uuid7
 
@@ -25,6 +27,8 @@ _ERASED_FIRST_NAME = "Deleted"
 _ERASED_LAST_NAME = "User"
 _ERASED_PLAYER_NAME = "Deleted Player"
 _ERASED_TRAINER_NAME = "Deleted Trainer"
+_ERASED_EMAIL_MARK = "[erased email]"
+_REASON_MAX_LENGTH = 500  # width of the reason columns; the mark can be longer than an address
 
 
 @dataclass(frozen=True)
@@ -78,6 +82,7 @@ class ErasureService:
         # One unusable random password for everything erased here; hashed outside the transaction.
         unusable_hash = await self._hasher.hash(token_urlsafe(32))
         async with self._uow.begin():
+            await self._erasure.lock_erasures()  # before any row lock
             now = self._clock.now()
             # Parent row first, the order of profile delete and approvals: no deadlock.
             parent_id = await self._erasure.parent_of_child_login(target_id)
@@ -101,13 +106,28 @@ class ErasureService:
             owned = await self._erasure.owned_profiles(target.id)
             profiles = [*owned, *await self._erasure.child_login_profiles(target.id)]
             users = [target, *await self._child_logins(owned)]
+            user_ids = [user.id for user in users]
+            # Invites and other users' tokens go before `users.email` is overwritten, so a
+            # concurrent email change confirm cannot deadlock with this transaction.
+            owners = await self._address_owners(users)
+            addresses = list(owners)
+            for address, owner_id in owners.items():
+                if not await self._erasure.is_email_held_by_others(address, user_ids):
+                    await self._erasure.replace_share_link_email(
+                        address, _placeholder_email(owner_id)
+                    )
+            await self._erasure.cancel_email_changes_to(addresses, now)
+            redacted = None if reason is None else _redact_emails(reason, addresses)
             ledger_ids: dict[UUID, UUID] = {}
             for user in users:
                 ledger_ids[user.id] = await self._anonymise_user(
-                    user, admin_id, reason, unusable_hash, now
+                    user, admin_id, redacted, unusable_hash, now
                 )
+            await self._erasure.rewrite_reasons(
+                addresses, partial(_redact_emails, emails=addresses)
+            )
+            await self._erasure.delete_email_history(user_ids)
             old_slug = await self._anonymise_roles(target, profiles)
-            user_ids = [user.id for user in users]
             await self._impersonations.close_for_targets(user_ids, now, "erased")
             await self._erasure.purge_tokens(user_ids, now)
             await self._erasure.scrub_reasons(user_ids)  # D-10
@@ -157,12 +177,24 @@ class ErasureService:
                 children.append(child)
         return children
 
+    async def _address_owners(self, users: list[User]) -> dict[str, UUID]:
+        """Every known address of the erased users, as stored, mapped to its owner.
+
+        Case is not folded here: only the database decides which spellings are one address.
+        Current addresses come first, so their owner wins the invite of a shared address.
+        """
+        owners = {user.email: user.id for user in users}
+        for user in users:
+            for email in await self._erasure.earlier_emails(user.id):
+                owners.setdefault(email, user.id)
+        return owners
+
     async def _anonymise_user(
         self, user: User, admin_id: UUID, reason: str | None, unusable_hash: str, now: datetime
     ) -> UUID:
         """Returns the id of the retention-ledger row written for this user."""
         original_email = user.email
-        placeholder = f"erased+{user.id}@invalid"
+        placeholder = _placeholder_email(user.id)
         ledger_id = uuid7()
         self._erasure.add_ledger_row(
             UserErasure(
@@ -177,7 +209,6 @@ class ErasureService:
                 legal_retention_until=add_years(now.date(), self._settings.erasure_retention_years),
             )
         )
-        await self._erasure.replace_share_link_email(original_email, placeholder)
         user.email = placeholder
         user.username = None
         user.password_hash = unusable_hash
@@ -236,3 +267,15 @@ def add_years(day: date, years: int) -> date:
         return day.replace(year=day.year + years)
     except ValueError:  # 29 February into a non-leap year
         return day.replace(year=day.year + years, day=28)
+
+
+def _placeholder_email(user_id: UUID) -> str:
+    return f"erased+{user_id}@invalid"
+
+
+def _redact_emails(text: str, emails: list[str]) -> str:
+    """Whole addresses only: erasing `ann@` must not cut `joann@` in half."""
+    for email in sorted(emails, key=len, reverse=True):
+        pattern = rf"(?<![\w+-])(?<!\w\.){escape(email)}(?!\w|-\w|\.\w)"
+        text = sub(pattern, _ERASED_EMAIL_MARK, text, flags=IGNORECASE)
+    return text[:_REASON_MAX_LENGTH]

@@ -7,6 +7,9 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from src.db.base import Base
 
+# Written by registration, read by erasure to find invited addresses.
+SHARE_LINK_REDEEMED_ACTION = "share_link.redeemed"
+
 
 class AuditLog(Base):
     """Append-only; no foreign keys by design (architect section 3).

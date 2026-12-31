@@ -12,6 +12,7 @@ from src.core.errors import DomainError, ErrorCode, ErrorDetailData
 from src.core.ports import CampSubmissionReader, Clock, JobName, JobQueue
 from src.core.security import PasswordHasher
 from src.db.session import UnitOfWork
+from src.models.audit import SHARE_LINK_REDEEMED_ACTION
 from src.models.enums import (
     LinkSource,
     LinkStatus,
@@ -41,7 +42,6 @@ from src.services.share_links import is_code_shaped
 from src.services.token_issuer import OneTimeTokenIssuer
 
 _logger = get_logger(__name__)
-_AUDIT_REDEEMED = "share_link.redeemed"
 _REDEEMER_ROLES = frozenset((Role.PLAYER, Role.COACH))
 
 
@@ -159,7 +159,7 @@ class RegistrationService:
                             raise DomainError(
                                 ErrorCode.VALIDATION_ERROR, "Coaches cannot link player profiles."
                             )
-                        _require_target(link, user.email)
+                        await self._require_target(link, user.email)
                         linked = []
                         changed = await self._join_as_coach(link, user.id)
                     case _:
@@ -184,7 +184,7 @@ class RegistrationService:
         link = await self._read_link(code)
         coach = link.kind is ShareLinkKind.COACH_UNIQUE
         if coach:
-            _require_target(link, account.email)  # before the lookup: no account oracle
+            await self._require_target(link, account.email)  # before the lookup: no account oracle
         if await self._users.find_by_email(account.email) is not None:
             raise _account_exists()
         if account.player_profile_ids:
@@ -370,6 +370,12 @@ class RegistrationService:
         self._coaches.add(CoachProfile(id=uuid7(), user_id=user_id, trainer_id=link.trainer_id))
         return True
 
+    async def _require_target(self, link: ShareLink, email: str) -> None:
+        if not await self._links.is_addressed_to(link.id, email):
+            raise DomainError(
+                ErrorCode.LINK_EMAIL_MISMATCH, "This invitation is for another email."
+            )
+
     async def _record_redemption(
         self,
         link: ShareLink,
@@ -391,7 +397,7 @@ class RegistrationService:
         )
         # Events carry no user id, so the audit row is the only trace of who redeemed.
         self._audit.record(
-            _AUDIT_REDEEMED,
+            SHARE_LINK_REDEEMED_ACTION,
             actor_user_id=user_id,
             act_user_id=act_user_id,
             target_type="share_link",
@@ -407,11 +413,6 @@ class RegistrationService:
 def _require_code_shape(code: str) -> None:
     if not is_code_shaped(code):
         raise _invalid_link()
-
-
-def _require_target(link: ShareLink, email: str) -> None:
-    if (link.target_email or "").casefold() != email.casefold():
-        raise DomainError(ErrorCode.LINK_EMAIL_MISMATCH, "This invitation is for another email.")
 
 
 def _account_exists() -> DomainError:

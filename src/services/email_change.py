@@ -73,7 +73,7 @@ class EmailChangeService:
                 raise DomainError(ErrorCode.UNAUTHENTICATED, "Authentication required.")
             if locked.password_hash != verified_hash:
                 raise _invalid_credentials()
-            if locked.email.casefold() == new_email.casefold():
+            if await self._users.has_email(user_id, new_email):
                 return
             await self._issuer.issue(
                 user_id,
@@ -102,6 +102,7 @@ class EmailChangeService:
             if ott is None or ott.payload is None:
                 raise _token_invalid()
             # uq_users_email decides the race; UnitOfWork turns it into EMAIL_TAKEN.
+            self._users.add_replaced_email(user.id, user.email, now)
             user.email = ott.payload["new_email"]
             user.is_email_verified = True
             for purpose in _OLD_ADDRESS_PURPOSES:

@@ -101,6 +101,19 @@ async def test__email_change__same_address_sends_nothing(
     assert job_queue.sent == []
 
 
+async def test__email_change__address_that_only_casefolds_equal_is_sent(
+    builder: ServiceBuilder,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    job_queue: InMemoryJobQueue,
+) -> None:
+    user = await create_user(db_session, hasher, email="strasse@example.com")
+
+    await _request(builder, user, new_email="straße@example.com")
+
+    assert [item.job for item in job_queue.sent] == [JobName.SEND_EMAIL_CHANGE]
+
+
 async def test__email_change__child_login_is_forbidden(
     builder: ServiceBuilder, db_session: AsyncSession, hasher: PasswordHasher
 ) -> None:
@@ -166,6 +179,20 @@ async def test__email_change__password_reset_token_is_token_invalid(
         await builder.email_change().confirm(token, make_ctx())
 
     assert raised.value.code is ErrorCode.TOKEN_INVALID
+
+
+async def test__password_reset_request__matches_the_address_as_the_database_does(
+    builder: ServiceBuilder,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    job_queue: InMemoryJobQueue,
+) -> None:
+    # `casefold()` keeps the dot of U+0130, the database does not.
+    await create_user(db_session, hasher, email="\u0130pek@example.com")
+
+    await builder.auth().request_password_reset("ipek@example.com")
+
+    assert [job.job for job in job_queue.sent] == [JobName.SEND_PASSWORD_RESET]
 
 
 async def test__email_change__confirm_kills_reset_links_sent_to_the_old_address(

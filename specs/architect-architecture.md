@@ -422,7 +422,12 @@ changes the plan and code must take.
   `impersonation_sessions.reason` therefore becomes `NULL`-able in migration 0004 (the API still requires
   `min_length=5` at request time). `user_erasures.reason` for X is kept: it is the justification of the erasure record
   itself, and the D-06 purge removes it.
-- **Accepted residual risk:** a reason on user Y's row that names user X is not found when X is erased. This cannot be
+- **Email addresses (01.13#7):** `user_email_history` (migration 0011: `user_id`, `email CITEXT`, `replaced_at`) records
+  each address replaced by a confirmed email change. Erasure redacts every known address in all three reason columns,
+  including other users' rows, then deletes the history rows. An earlier address now held by another account keeps its
+  share links.
+- **Accepted residual risk:** a reason that names user X by something other than a known email address, or that is typed
+  after X is erased, is not found. This cannot be
   detected mechanically. Controls: the admin UI labels the field "no personal data", length is capped at 500, and the
   rows stay readable only through admin endpoints (never in logs: structlog redaction covers the `reason` key).
 - **Fallback if the migration change is refused:** store only `reason_provided` and drop the text. That loses the
@@ -1024,3 +1029,19 @@ No new module, route, migration, index or dependency.
   parser that is stricter than the authenticating one lets a request run without an audit row.
 - **M-2. Refresh is audited in the service:** `POST /auth/refresh` has no access token, so the middleware cannot see it.
   The row is written in the rotation transaction (no row, no new tokens). The failure is a `500`, not `503 AUDIT_UNAVAILABLE`.
+
+### [TASK-001] Last gaps: 01.07#4, 01.08#2, 01.13#7
+
+**Status:** implemented. Plan: `tasks/TASK-001/writing-plans-plan-epic01-010708-113.md`.
+
+- **Hidden routes:** `IMPERSONATION_FORBIDDEN` and `IMPERSONATION_EXPIRED` keep their own answer (`DISCLOSED_CODES`).
+- **Coach invites:** matched by `share_links.target_email` CITEXT equality, the identity rule of `users.email`.
+- **Erasure concurrency:** erasures run one at a time (transaction advisory lock, taken before any row lock).
+- **Erasure limits:** addresses replaced before migration 0011 are recovered only from redeemed coach invites (DPO
+  decision needed if such data exists); `user_email_history` is new personal data (inform the DPO); other free text is
+  not scanned; an email change to an erased address requested during the erasure can survive until the token purge;
+  a status change or impersonation reason that quotes an erased address and is saved during the erasure keeps it, as
+  does one typed afterwards;
+  an address that another user replaced earlier stays in that user's `user_email_history`; in a reason, an address
+  followed directly by a dot or a hyphen and a letter or digit (`<address>.Duplicate`, `<address>-dup`) reads as a
+  longer domain and is not redacted.

@@ -144,6 +144,18 @@ class UserStatusChange(Base):
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
+class UserEmailHistory(Base):
+    """Addresses a user replaced. Exists so erasure can find them (01.13#7); deleted by it."""
+
+    __tablename__ = "user_email_history"
+    __table_args__ = (Index("ix_user_email_history_user_id", "user_id"),)
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid7)
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"))
+    email: Mapped[str] = mapped_column(CITEXT)
+    replaced_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class UserErasure(Base):
     """Retention ledger (BR-011). `original_user_id` has no FK on purpose."""
 

@@ -29,6 +29,7 @@ pytestmark = mark.integration
 
 _EXPECTED_TABLES = {
     "users",
+    "user_email_history",
     "profiles",
     "refresh_tokens",
     "one_time_tokens",
