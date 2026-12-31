@@ -13,6 +13,8 @@ _EMAIL = "ann@example.com"
         ("joann@example.com", "joann@example.com"),
         ("jo.ann@example.com", "jo.ann@example.com"),
         ("ann@example.com.au", "ann@example.com.au"),
+        ("ann@example.com- dup", "[erased email]- dup"),
+        ("ann@example.com-au.org", "ann@example.com-au.org"),
     ],
 )
 def test__redact_emails__replaces_whole_addresses_only(reason: str, expected: str) -> None:

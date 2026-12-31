@@ -82,6 +82,7 @@ class ErasureService:
         # One unusable random password for everything erased here; hashed outside the transaction.
         unusable_hash = await self._hasher.hash(token_urlsafe(32))
         async with self._uow.begin():
+            await self._erasure.lock_erasures()  # before any row lock
             now = self._clock.now()
             # Parent row first, the order of profile delete and approvals: no deadlock.
             parent_id = await self._erasure.parent_of_child_login(target_id)
@@ -110,10 +111,8 @@ class ErasureService:
             # concurrent email change confirm cannot deadlock with this transaction.
             owners = await self._address_owners(users)
             addresses = list(owners)
-            held = await self._erasure.emails_held_by_others(addresses, user_ids)
-            reclaimed = {email.lower() for email in held}
             for address, owner_id in owners.items():
-                if address not in reclaimed:
+                if not await self._erasure.is_email_held_by_others(address, user_ids):
                     await self._erasure.replace_share_link_email(
                         address, _placeholder_email(owner_id)
                     )
@@ -179,12 +178,15 @@ class ErasureService:
         return children
 
     async def _address_owners(self, users: list[User]) -> dict[str, UUID]:
-        """Every known address (lower-case) of the erased users, mapped to its owner."""
-        owners: dict[str, UUID] = {}
+        """Every known address of the erased users, as stored, mapped to its owner.
+
+        Case is not folded here: only the database decides which spellings are one address.
+        Current addresses come first, so their owner wins the invite of a shared address.
+        """
+        owners = {user.email: user.id for user in users}
         for user in users:
             for email in await self._erasure.earlier_emails(user.id):
-                owners[email.lower()] = user.id
-        owners.update({user.email.lower(): user.id for user in users})  # current wins
+                owners.setdefault(email, user.id)
         return owners
 
     async def _anonymise_user(
@@ -274,6 +276,6 @@ def _placeholder_email(user_id: UUID) -> str:
 def _redact_emails(text: str, emails: list[str]) -> str:
     """Whole addresses only: erasing `ann@` must not cut `joann@` in half."""
     for email in sorted(emails, key=len, reverse=True):
-        pattern = rf"(?<![\w+-])(?<!\w\.){escape(email)}(?![\w-]|\.\w)"
+        pattern = rf"(?<![\w+-])(?<!\w\.){escape(email)}(?!\w|-\w|\.\w)"
         text = sub(pattern, _ERASED_EMAIL_MARK, text, flags=IGNORECASE)
     return text[:_REASON_MAX_LENGTH]

@@ -73,7 +73,7 @@ class EmailChangeService:
                 raise DomainError(ErrorCode.UNAUTHENTICATED, "Authentication required.")
             if locked.password_hash != verified_hash:
                 raise _invalid_credentials()
-            if locked.email.casefold() == new_email.casefold():
+            if await self._users.has_email(user_id, new_email):
                 return
             await self._issuer.issue(
                 user_id,

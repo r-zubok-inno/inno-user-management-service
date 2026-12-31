@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import case, or_, select
+from sqlalchemy import case, exists, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.models.enums import Role, UserStatus
@@ -40,6 +40,13 @@ class UserRepository:
     async def find_by_email(self, email: str) -> User | None:
         result = await self._session.execute(select(User).where(User.email == email))
         return result.scalar_one_or_none()
+
+    async def has_email(self, user_id: UUID, email: str) -> bool:
+        """`users.email` is CITEXT: the same identity rule as its uniqueness."""
+        result = await self._session.execute(
+            select(exists().where(User.id == user_id, User.email == email))
+        )
+        return bool(result.scalar_one())
 
     async def find_by_login(self, identifier: str) -> User | None:
         """Email or username (D-07). An email match wins if both exist."""

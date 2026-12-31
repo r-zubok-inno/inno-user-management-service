@@ -16,7 +16,7 @@ from sqlalchemy import (
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.models.approvals import IdempotencyKey, PurchaseApproval
-from src.models.audit import AuditLog
+from src.models.audit import SHARE_LINK_REDEEMED_ACTION, AuditLog
 from src.models.commerce import PaymentMethod
 from src.models.enums import ApprovalStatus, AvailabilitySubject, LinkStatus, ShareLinkKind
 from src.models.identity import (
@@ -40,6 +40,12 @@ from src.models.profiles import (
 class ErasureRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
+
+    async def lock_erasures(self) -> None:
+        """Erasures run one at a time: each rewrites free text the others write or lock."""
+        await self._session.execute(
+            select(func.pg_advisory_xact_lock(func.hashtextextended("user_erasure", 0)))
+        )
 
     def add_ledger_row(self, row: UserErasure) -> None:
         self._session.add(row)
@@ -182,7 +188,7 @@ class ErasureRepository:
             .join(AuditLog, AuditLog.target_id == ShareLink.id)
             .where(
                 AuditLog.actor_user_id == user_id,
-                AuditLog.action == "share_link.redeemed",
+                AuditLog.action == SHARE_LINK_REDEEMED_ACTION,
                 ShareLink.kind == ShareLinkKind.COACH_UNIQUE,
             )
         )
@@ -190,19 +196,21 @@ class ErasureRepository:
         # An invite already rewritten by an earlier erasure is not an address.
         return [email for email in found if email and not email.endswith("@invalid")]
 
-    async def emails_held_by_others(
-        self, emails: Sequence[str], user_ids: Sequence[UUID]
-    ) -> list[str]:
+    async def is_email_held_by_others(self, email: str, user_ids: Sequence[UUID]) -> bool:
         result = await self._session.execute(
-            select(User.email).where(User.email.in_(emails), User.id.not_in(user_ids))
+            select(exists().where(User.email == email, User.id.not_in(user_ids)))
         )
-        return list(result.scalars())
+        return bool(result.scalar_one())
 
     async def cancel_email_changes_to(self, emails: Sequence[str], now: datetime) -> None:
-        """Anyone's email change towards these addresses, open or spent. `emails` are lower-case."""
+        """Anyone's email change towards these addresses, open or spent."""
         await self._session.execute(
             update(OneTimeToken)
-            .where(func.lower(OneTimeToken.payload["new_email"].astext).in_(emails))
+            .where(
+                func.lower(OneTimeToken.payload["new_email"].astext).in_(
+                    [func.lower(email) for email in emails]
+                )
+            )
             .values(
                 payload=None,
                 delivery_ciphertext=None,
@@ -212,10 +220,10 @@ class ErasureRepository:
         )
 
     async def rewrite_reasons(self, emails: Sequence[str], rewrite: Callable[[str], str]) -> None:
-        """Admin free text about anyone may quote an erased address. `emails` are lower-case."""
+        """Admin free text about anyone may quote an erased address."""
         for model in (UserErasure, UserStatusChange, ImpersonationSession):
             quoted = or_(
-                *(func.lower(model.reason).contains(email, autoescape=True) for email in emails)
+                *(func.strpos(func.lower(model.reason), func.lower(email)) > 0 for email in emails)
             )
             rows = await self._session.execute(select(model.id, model.reason).where(quoted))
             for row_id, reason in rows.all():

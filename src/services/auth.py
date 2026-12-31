@@ -161,7 +161,7 @@ class AuthService:
             user = await self._users.get_for_update(found.id) if found else None
             if user is None or user.status is not UserStatus.ACTIVE:
                 return
-            if user.email.casefold() != email.casefold():
+            if not await self._users.has_email(user.id, email):
                 return  # the address changed while we waited for the lock
             await self._issuer.issue(
                 user.id,

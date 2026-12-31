@@ -20,6 +20,7 @@ from src.models.identity import (
     Profile,
     RefreshToken,
     User,
+    UserEmailHistory,
     UserErasure,
     UserStatusChange,
 )
@@ -409,6 +410,65 @@ async def test__erase__keeps_the_invite_of_an_account_that_now_holds_an_earlier_
     targets = await read(db_session, lambda s: s.scalars(select(ShareLink.target_email)))
     assert response.status_code == HTTPStatus.OK, response.text
     assert list(targets) == [_FIRST_EMAIL]
+
+
+@mark.parametrize("address", ["ΟΔΟΣ@example.com", "İpek@example.com"])
+async def test__erase__removes_an_address_that_python_and_the_database_lower_differently(
+    client: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher, address: str
+) -> None:
+    headers = await _admin(client, db_session, hasher)
+    trainer = await create_trainer(db_session, hasher)
+    user = await create_user(db_session, hasher, email=address)
+    other = await create_user(db_session, hasher, email="other@example.com")
+    user_id, other_id = user.id, other.id
+    await create_share_link(
+        db_session, trainer, kind=ShareLinkKind.COACH_UNIQUE, target_email=address
+    )
+    other_session = await login(client, "other@example.com")
+    await client.post(
+        "/api/v1/me/email-change",
+        json={"new_email": address, "current_password": STRONG_PASSWORD},
+        headers=bearer(other_session["access_token"]),
+    )
+    await client.post(
+        f"{_USERS}/{other_id}/deactivate",
+        json={"reason": f"duplicate of {address}"},
+        headers=headers,
+    )
+
+    response = await client.delete(f"{_USERS}/{user_id}", headers=headers)
+
+    assert response.status_code == HTTPStatus.OK, response.text
+    assert await text_columns_containing(db_session, address) == []
+
+
+async def test__erase_parent__shared_address_invite_goes_to_its_current_holder(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    clock: FrozenClock,
+) -> None:
+    headers = await _admin(client, db_session, hasher)
+    trainer = await create_trainer(db_session, hasher)
+    parent = await create_user(db_session, hasher, email=_PARENT_EMAIL)
+    child_login = await create_user(db_session, hasher, email=_CHILD_LOGIN)
+    parent_id = parent.id
+    await create_player_profile(db_session, parent, is_dependent=True, login_user=child_login)
+    await create_share_link(
+        db_session, trainer, kind=ShareLinkKind.COACH_UNIQUE, target_email=_PARENT_EMAIL
+    )
+    async with db_session.begin():
+        # The child replaced this address before the parent took it.
+        db_session.add(
+            UserEmailHistory(user_id=child_login.id, email=_PARENT_EMAIL, replaced_at=clock.now())
+        )
+    expected_targets = [f"erased+{parent_id}@invalid"]
+
+    response = await client.delete(f"{_USERS}/{parent_id}", headers=headers)
+
+    targets = await read(db_session, lambda s: s.scalars(select(ShareLink.target_email)))
+    assert response.status_code == HTTPStatus.OK, response.text
+    assert list(targets) == expected_targets
 
 
 async def _admin_id(session: AsyncSession) -> UUID:

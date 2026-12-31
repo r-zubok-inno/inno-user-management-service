@@ -12,6 +12,7 @@ from src.core.errors import DomainError, ErrorCode, ErrorDetailData
 from src.core.ports import CampSubmissionReader, Clock, JobName, JobQueue
 from src.core.security import PasswordHasher
 from src.db.session import UnitOfWork
+from src.models.audit import SHARE_LINK_REDEEMED_ACTION
 from src.models.enums import (
     LinkSource,
     LinkStatus,
@@ -41,7 +42,6 @@ from src.services.share_links import is_code_shaped
 from src.services.token_issuer import OneTimeTokenIssuer
 
 _logger = get_logger(__name__)
-_AUDIT_REDEEMED = "share_link.redeemed"
 _REDEEMER_ROLES = frozenset((Role.PLAYER, Role.COACH))
 
 
@@ -397,7 +397,7 @@ class RegistrationService:
         )
         # Events carry no user id, so the audit row is the only trace of who redeemed.
         self._audit.record(
-            _AUDIT_REDEEMED,
+            SHARE_LINK_REDEEMED_ACTION,
             actor_user_id=user_id,
             act_user_id=act_user_id,
             target_type="share_link",
