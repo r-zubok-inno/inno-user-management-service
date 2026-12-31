@@ -25,6 +25,7 @@ from tests.helpers import create_user
 pytestmark = mark.integration
 
 _CTX = RequestContext(ip="203.0.113.7", ip_hash="iph", ua_hash="uah", request_id="req-12345678")
+_REQUEST = {"method": "POST", "path": "/api/v1/auth/refresh"}
 
 
 @fixture
@@ -123,13 +124,13 @@ async def test__auth_service__refresh_rotation_and_reuse_revokes_family_durably(
         db_session, settings, clock, hasher, codec, FakeAsyncRedis(), InMemoryJobQueue()
     )
     first = (await service.login(user.email, STRONG_PASSWORD, _CTX)).tokens
-    second = await service.refresh(first.refresh_token, _CTX)
+    second = await service.refresh(first.refresh_token, _CTX, request_metadata=_REQUEST)
     clock.advance(timedelta(seconds=settings.refresh_grace_seconds + 1))
 
     with raises(DomainError) as reuse:
-        await service.refresh(first.refresh_token, _CTX)
+        await service.refresh(first.refresh_token, _CTX, request_metadata=_REQUEST)
     with raises(DomainError) as after:
-        await service.refresh(second.refresh_token, _CTX)
+        await service.refresh(second.refresh_token, _CTX, request_metadata=_REQUEST)
 
     assert reuse.value.code is ErrorCode.REFRESH_REUSE_DETECTED
     assert after.value.code is ErrorCode.REFRESH_INVALID  # revocation survived the raised error
@@ -153,9 +154,9 @@ async def test__auth_service__logout_revokes_only_callers_family(
     await service.logout(other.id, mine.refresh_token, _CTX)  # not the caller's token: no effect
     await service.logout(user.id, mine.refresh_token, _CTX)
 
-    await service.refresh(theirs.refresh_token, _CTX)
+    await service.refresh(theirs.refresh_token, _CTX, request_metadata=_REQUEST)
     with raises(DomainError) as error:
-        await service.refresh(mine.refresh_token, _CTX)
+        await service.refresh(mine.refresh_token, _CTX, request_metadata=_REQUEST)
     assert error.value.code is ErrorCode.REFRESH_INVALID
 
 
@@ -177,7 +178,7 @@ async def test__auth_service__concurrent_refresh_of_one_token_never_trips_reuse_
     async def attempt() -> str:
         async with factory() as session:
             service = _service(session, settings, clock, hasher, codec, redis, InMemoryJobQueue())
-            return (await service.refresh(presented, _CTX)).refresh_token
+            return (await service.refresh(presented, _CTX, request_metadata=_REQUEST)).refresh_token
 
     results = await gather(attempt(), attempt())
 

@@ -6,6 +6,8 @@ from src.core.ports import Clock
 from src.models.audit import AuditLog
 from src.repositories.audit import AuditRepository
 
+IMPERSONATION_REQUEST_ACTION = "impersonation.request"
+
 
 class AuditService:
     """Append-only. `metadata` may hold ids, codes and field names only, never PII."""

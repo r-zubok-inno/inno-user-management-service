@@ -3542,3 +3542,136 @@ The Minor plan finding of the previous review is fixed. No Critical, Major or Mi
   which has no change yet; `/verify` updates it before the first commit.
 - Not run: coverage, k6, `pip-audit`. The mutations of the earlier reviews were not repeated.
 - DoD: 12 modified files (this one included) and the new plan file are uncommitted. Commit them before merge.
+
+---
+
+# Review of the impersonation audit gaps: 01.07#5, 01.07#6 (uncommitted on `38a1e63`, worktree `epic-01-07-audit`) — 2026-12-31
+
+## Summary
+Both gaps are closed. The middleware now splits `Authorization` with the same function as `HTTPBearer`, and a refresh of an
+impersonation session writes its audit row in the rotation transaction. No Critical or Major findings, 3 Minor. Every gate passes.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **Reuse of an impersonation refresh token is recorded without the admin** - `src/services/sessions.py:199-205`
+  (`_handle_consumed`; the code predates this change). A probe that presents a consumed impersonation token after the grace window
+  gets `401 REFRESH_REUSE_DETECTED`, and the `refresh.reuse_detected` row has `actor_user_id` = target and `act_user_id` = NULL.
+  The security event points at the target user only. The admin can still be found through the family id.
+  **Fix:** pass `act_user_id=row.act_user_id` to `self._audit.record(...)` and assert it in a test.
+- [ ] **Refused refreshes are specified but not tested** - `tests/e2e/test_impersonation_audit.py`. `api-designer-spec.md:382` says
+  that a refused refresh writes no `impersonation.request` row and carries no header. No new test checks this for a closed session
+  or for reuse. **Fix:** add one test for each case.
+- [ ] **The request metadata shape is built in two places** - `src/api/impersonation.py:73` and `src/api/v1/auth/routes.py:151`.
+  Both write `{"method": ..., "path": ...}` by hand, and the rows must keep the same shape. **Fix:** one small helper in `src/api`,
+  used by both.
+
+### Decision to confirm
+- **Product owner:** a refused refresh of an impersonation session leaves no `impersonation.request` row (plan, "Rules that follow
+  from B"). An access token of a closed session is treated differently: the middleware audits that request and then it is rejected.
+  BR-010 says "audits every request". The plan's reason, that error responses have no verified `act`, is not exact: for a known token
+  the `refresh_tokens` row holds `act_user_id`.
+
+### Positive Notes
+- One parser removes the cause of the bypass, not only the double-space case.
+- Rotation and audit row commit together: if the row fails, the presented token stays usable, and a test proves it past the 5 s grace window.
+- The grace replay is audited too, and an ordinary refresh has a test against extra rows.
+
+## Verification Evidence
+- `uv run --no-sync pytest -q`: 1525 passed, 1 warning (230 s), the count recorded in the plan.
+- `ruff check .` passed; `ruff format --check .` 278 files formatted; `mypy src tests` no issues in 274 files; `git diff --check` clean.
+- FastAPI 0.168.0 source read: `HTTPBearer.__call__` uses `get_authorization_scheme_param`.
+- Mutations in a scratch copy: the old header parser fails 3 tests; removing the refresh audit row fails 3 tests.
+- Not run: coverage, k6, `pip-audit`.
+- DoD: 11 modified files (this one included) and the new plan file are uncommitted. Commit them before merge.
+
+---
+
+# Re-review of the impersonation audit gaps: 01.07#5, 01.07#6 (uncommitted on `38a1e63`, worktree `epic-01-07-audit`) — 2026-12-31
+
+## Summary
+The 3 Minor findings of the previous review are fixed, and each fix is held by a test. No Critical or Major findings, 1 new Minor
+(documentation). Every gate passes.
+
+## Previous findings
+- [x] **Admin on the reuse event:** `src/services/sessions.py:202` passes `act_user_id=row.act_user_id`. It stays NULL for ordinary families.
+- [x] **Refused refreshes:** one test for a closed session and one for reuse, in `tests/e2e/test_impersonation_audit.py`.
+- [x] **Metadata shape:** `get_request_metadata` in `src/api/deps.py:89` is used by the middleware and by the refresh route.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [ ] **The plan does not match the code after the fixes** - `tasks/TASK-001/writing-plans-plan-epic01-07-audit.md:309,385`.
+  It still builds the metadata dict in the route and expects 1525 tests (1518 + 7). The code uses `get_request_metadata` and the suite
+  has 1527. The `act_user_id` on `refresh.reuse_detected` is not mentioned either.
+  **Fix:** use the helper in the snippet, set the count to 1527 (1518 + 9), and add the reuse row's `act_user_id` to line 29.
+
+### Decision to confirm (still open)
+- **Product owner:** a refused refresh of an impersonation session leaves no `impersonation.request` row, while BR-010 says "audits
+  every request". The new tests fix the current behaviour, so a different decision also changes them. Reuse is now attributable
+  to the admin through its own row; a refused refresh of a closed session still leaves no audit row.
+
+### Positive Notes
+- The reuse test checks both sides: the admin is on the security event, and no extra `impersonation.request` row appears.
+- The service takes `request_metadata` as a plain mapping, so it does not depend on Starlette.
+
+## Verification Evidence
+- `uv run pytest -q`: 1527 passed, 1 warning (243 s).
+- `ruff check .` passed; `ruff format --check .` 278 files formatted; `mypy src tests` no issues in 274 files; `git diff --check` clean.
+- Mutations in a scratch copy, `test_impersonation_audit.py` only (15 passed unmodified): no `act_user_id` on the reuse row fails 1 test;
+  an audit row on refused refreshes fails 2; a wrong `path` in the helper fails 5.
+- Not run: coverage, k6, `pip-audit`.
+- DoD: 12 modified files (this one included) and the new plan file are uncommitted. Commit them before merge.
+
+---
+
+# Third review of the impersonation audit gaps: 01.07#5, 01.07#6 (plan file update, uncommitted on `38a1e63`, worktree `epic-01-07-audit`) — 2026-12-31
+
+## Summary
+The Minor plan finding of the previous review is fixed: the plan now describes the code as it is. No Critical, Major or Minor
+findings. Every gate passes.
+
+## Previous findings
+- [x] **Plan and code differ:** the plan uses `get_request_metadata`, expects 1527 tests (1518 + 9), and records `act_user_id` on
+  `refresh.reuse_detected` in the rules and in Task 2.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- None.
+
+### Decision to confirm (still open)
+- **Product owner:** a refused refresh of an impersonation session leaves no `impersonation.request` row, while BR-010 says "audits
+  every request". A different decision changes the code, the plan, `api-designer-spec.md` and the two refused-refresh tests.
+
+### Positive Notes
+- The plan's code blocks are the implemented code, so it can be used as a record of the change.
+
+## Verification Evidence
+- Script comparison of the plan's 17 Python and Markdown blocks with `src`, `tests` and `specs`: 16 are identical. The other one is the
+  test import list, which the plan tells the reader to merge into an existing import.
+- The line numbers for `test_auth_service_sessions.py` are correct at `38a1e63`. `-k refresh` selects 6 tests, as Task 2 expects
+  (4 failing first and 2 guards; the failing state was not re-run).
+- `uv run pytest -q`: 1527 passed, 1 warning (221 s).
+- `ruff check .` passed; `ruff format --check .` 278 files formatted; `mypy .` no issues in 274 files.
+- Not run: coverage, k6, `pip-audit`. The mutations of the earlier reviews were not repeated.
+- DoD: 12 modified files (this one included) and the new plan file are uncommitted. The `git add` commands in the plan do not include
+  this findings file; add it to the docs commit.

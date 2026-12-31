@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 from uuid import UUID
@@ -23,7 +24,7 @@ from src.repositories.impersonation import ImpersonationRepository
 from src.repositories.one_time_tokens import OneTimeTokenRepository
 from src.repositories.refresh_tokens import RefreshTokenRepository
 from src.repositories.users import UserRepository
-from src.services.audit import AuditService
+from src.services.audit import IMPERSONATION_REQUEST_ACTION, AuditService
 from src.services.principal_cache import PrincipalCache
 from src.services.sessions import (
     IssuedTokens,
@@ -110,9 +111,11 @@ class AuthService:
         await self._record_login_failure(user, password_ok, ctx)
         raise DomainError(ErrorCode.INVALID_CREDENTIALS, "Invalid credentials.")
 
-    async def refresh(self, presented: str, ctx: RequestContext) -> IssuedTokens:
+    async def refresh(
+        self, presented: str, ctx: RequestContext, *, request_metadata: Mapping[str, str]
+    ) -> IssuedTokens:
         async with self._uow.begin():
-            result = await self._refresh_in_transaction(presented, ctx)
+            result = await self._refresh_in_transaction(presented, ctx, request_metadata)
         # Raise only after commit, otherwise the family revocation would roll back.
         if isinstance(result, DomainError):
             raise result
@@ -306,7 +309,7 @@ class AuthService:
         )
 
     async def _refresh_in_transaction(
-        self, presented: str, ctx: RequestContext
+        self, presented: str, ctx: RequestContext, request_metadata: Mapping[str, str]
     ) -> IssuedTokens | DomainError:
         outcome = await self._sessions.rotate(presented, ctx=ctx, guard=self._may_refresh)
         if isinstance(outcome, RotationInvalid):
@@ -316,6 +319,17 @@ class AuthService:
         user = await self._users.get_by_id(outcome.user_id)
         if user is None:
             return DomainError(ErrorCode.REFRESH_INVALID, "Invalid refresh token.")
+        # No access token here, so the audit middleware cannot see this request (01.07#5).
+        if outcome.act_user_id is not None:
+            self._audit.record(
+                IMPERSONATION_REQUEST_ACTION,
+                actor_user_id=user.id,
+                act_user_id=outcome.act_user_id,
+                target_type="user",
+                target_id=user.id,
+                metadata=request_metadata,
+                ctx=ctx,
+            )
         return self._sessions.access_for(
             user,
             family_id=outcome.family_id,

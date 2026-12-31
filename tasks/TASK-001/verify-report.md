@@ -1260,3 +1260,36 @@ Notes (non-blocking):
 
 ### Not run
 - Full-tier CI and PR items (no CI configuration in the repo), k6, `pip-audit`. `git diff --check` is clean; no TODO/FIXME/HACK in `src/` or `tests/`.
+
+---
+
+## Verification Report: impersonation audit gaps (01.07#5, 01.07#6)
+
+**Tier:** Standard
+**Date:** 2026-12-31
+**Branch:** feature/epic-01-07-audit (worktree `.worktrees/epic-01-07-audit`, uncommitted on `38a1e63`)
+**Scope:** the whole uncommitted change; gates run on the whole project.
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL | 12 modified files and the untracked `writing-plans-plan-epic01-07-audit.md` before this report; this report makes 13 modified |
+| 2 | File naming | PASS | All files in `tasks/TASK-*/` and `specs/` are skill-prefixed, or README/MANIFEST |
+| 3 | Context Summary present | PASS | Emitted in chat |
+| 4 | Tests | PASS | `uv run pytest -q --cov=src`: 1534 passed, 1 warning (`InsecureKeyLengthWarning` in a codec test), 232 s |
+| 5 | Lint | PASS | `uv run ruff check .`: all checks passed |
+| 6 | Format | PASS | `uv run ruff format --check .`: 278 files already formatted |
+| 7 | Types | PASS | `uv run mypy src tests` and `uv run mypy .`: no issues in 274 source files |
+| 8 | Coverage | PASS | TOTAL 99% (lines); `impersonation.py`, `routes.py`, `audit.py`, `sessions.py` 100%; `auth.py` 98%, `deps.py` 99%, the new audit branch is covered |
+| 9 | OWASP (manual, `src` diff) | PASS | Middleware and `HTTPBearer` share one header parser; audit metadata holds method and path only (no query string); the refresh audit row is in the rotation transaction |
+| 10 | Golden principles / review | PASS | Self-reviewed the diff. The last code review ran at 1527 tests, so the 7 test cases added since have had self-review only |
+
+**Result:** FAIL on the DoD Minimum only (uncommitted files); all code gates pass
+
+### Blocking Issues
+- Commit the changes (plan file and `code-reviewer-findings.md` included; the plan's `git add` commands omit the findings file).
+
+### Open
+- Product owner to confirm that a refused refresh of an impersonation session writes no `impersonation.request` row, while BR-010 says every request is audited.
+
+### Not run
+- Full-tier CI and PR items (no CI configuration found), k6, `pip-audit`. `git diff --check` is clean; no TODO/FIXME/HACK in `src/` or `tests/`.

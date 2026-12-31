@@ -1015,3 +1015,12 @@ No new module, route, migration, index or dependency.
 - **CONFIRM (product owner):** a request with an unconfirmed charge stays visible for a deactivated trainer (H-1).
 - **Closed:** `notify_parent_approval_request` follows the H-1 rule. For an inactive trainer it mails only for a request with an
   unconfirmed charge, so no mail points to a hidden request.
+
+### [TASK-001] Impersonation audit gaps: 01.07#5, 01.07#6
+
+**Status:** implemented. Plan: `tasks/TASK-001/writing-plans-plan-epic01-07-audit.md`.
+
+- **M-1. One header parser:** the audit middleware uses `get_authorization_scheme_param`, as `HTTPBearer` does. A second
+  parser that is stricter than the authenticating one lets a request run without an audit row.
+- **M-2. Refresh is audited in the service:** `POST /auth/refresh` has no access token, so the middleware cannot see it.
+  The row is written in the rotation transaction (no row, no new tokens). The failure is a `500`, not `503 AUDIT_UNAVAILABLE`.

@@ -86,6 +86,11 @@ def get_request_context(request: Request, state: StateDep) -> RequestContext:
 RequestContextDep = Annotated[RequestContext, Depends(get_request_context)]
 
 
+def get_request_metadata(request: Request) -> dict[str, str]:
+    """Audit metadata of a request. Every `impersonation.request` row must have this shape."""
+    return {"method": request.method, "path": request.url.path}
+
+
 async def ip_rate_limit(state: StateDep, ctx: RequestContextDep) -> None:
     """Default limit for unauthenticated routes (decision A3)."""
     await RateLimiter(state.redis, state.clock).hit(DEFAULT_PER_IP, ctx.ip)

@@ -1,18 +1,19 @@
 from uuid import UUID
 
 from fastapi import Request, Response
+from fastapi.security.utils import get_authorization_scheme_param
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.middleware.base import RequestResponseEndpoint
 from structlog import get_logger
 
-from src.api.deps import get_request_context
+from src.api.deps import get_request_context, get_request_metadata
 from src.api.errors import domain_error_response
 from src.api.middleware import IMPERSONATED_BY_HEADER
 from src.api.state import AppState
 from src.core.errors import DomainError, ErrorCode
 from src.core.security import AccessClaims, ExpiredTokenError
 from src.repositories.audit import AuditRepository
-from src.services.audit import AuditService
+from src.services.audit import IMPERSONATION_REQUEST_ACTION, AuditService
 
 _logger = get_logger(__name__)
 
@@ -45,7 +46,8 @@ async def impersonation_audit_middleware(
 
 
 def _impersonation_claims(request: Request, state: AppState) -> AccessClaims | None:
-    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    # The split HTTPBearer uses: any difference lets a request authenticate without an audit row.
+    scheme, token = get_authorization_scheme_param(request.headers.get("authorization"))
     if scheme.lower() != "bearer" or not token:
         return None
     try:
@@ -63,11 +65,11 @@ async def _record_request(
     ctx = get_request_context(request, state)
     async with state.session_factory() as session, session.begin():
         AuditService(AuditRepository(session), state.clock).record(
-            "impersonation.request",
+            IMPERSONATION_REQUEST_ACTION,
             actor_user_id=claims.user_id,
             act_user_id=admin_id,
             target_type="user",
             target_id=claims.user_id,
-            metadata={"method": request.method, "path": request.url.path},
+            metadata=get_request_metadata(request),
             ctx=ctx,
         )

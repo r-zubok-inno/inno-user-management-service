@@ -2,7 +2,7 @@ from http import HTTPStatus
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, Request, Response
 
 from src.api.deps import (
     Principal,
@@ -11,10 +11,12 @@ from src.api.deps import (
     get_gated_principal,
     get_optional_principal,
     get_principal,
+    get_request_metadata,
     ip_rate_limit,
     register_rate_limit,
     require_role,
 )
+from src.api.middleware import IMPERSONATED_BY_HEADER
 from src.api.providers import (
     get_email_change_service,
     get_impersonation_service,
@@ -138,9 +140,18 @@ async def register(
     ),
 )
 async def refresh(
-    body: RefreshRequest, ctx: RequestContextDep, service: _AuthServiceDep
+    body: RefreshRequest,
+    request: Request,
+    response: Response,
+    ctx: RequestContextDep,
+    service: _AuthServiceDep,
 ) -> TokenPair:
-    return to_token_pair(await service.refresh(body.refresh_token, ctx))
+    tokens = await service.refresh(
+        body.refresh_token, ctx, request_metadata=get_request_metadata(request)
+    )
+    if tokens.act_user_id is not None:
+        response.headers[IMPERSONATED_BY_HEADER] = str(tokens.act_user_id)
+    return to_token_pair(tokens)
 
 
 @router.post(
