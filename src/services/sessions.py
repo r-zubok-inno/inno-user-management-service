@@ -25,6 +25,7 @@ class IssuedTokens:
     refresh_token: str
     expires_in: int
     trainer_id: UUID | None
+    act_user_id: UUID | None = None  # set only for impersonation families
 
 
 @dataclass(frozen=True)
@@ -123,7 +124,13 @@ class SessionService:
             act=act_user_id,
             expires_at=expires_at,
         )
-        return IssuedTokens(access, refresh_token, self._codec.ttl_seconds(expires_at), trainer_id)
+        return IssuedTokens(
+            access,
+            refresh_token,
+            self._codec.ttl_seconds(expires_at),
+            trainer_id,
+            act_user_id,
+        )
 
     async def rotate(
         self,
@@ -192,6 +199,7 @@ class SessionService:
         self._audit.record(
             "refresh.reuse_detected",
             actor_user_id=row.user_id,
+            act_user_id=row.act_user_id,
             target_type="refresh_family",
             target_id=row.family_id,
             ctx=ctx,
