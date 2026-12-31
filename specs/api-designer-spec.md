@@ -379,6 +379,7 @@ class RegistrationResult(BaseModel):
 **Request:** none. **Response:** 204. Closes the session, marks the `jti` revoked, revokes the impersonation refresh family.
 **Status codes:** 204; 401 `IMPERSONATION_EXPIRED`; 403 `FORBIDDEN` (token has no `act`).
 **Refresh (TASK-003 D-02):** `POST /auth/refresh` on an impersonation family keeps `act`, is refused once the session is closed or the admin is no longer an active super_admin, and the access token is capped at the session end (`expires_in` can be below the default).
+A successful refresh of an impersonation family (grace replay included) writes `impersonation.request` (method, path) in the rotation transaction and returns `X-Impersonated-By`. If that write fails the response is `500` and the presented token stays usable. Refused refreshes write no such row and carry no header.
 
 ### [TASK-001] POST /auth/email-change/confirm (2026-12-14)
 
