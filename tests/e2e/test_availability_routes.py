@@ -1,4 +1,6 @@
+from datetime import timedelta
 from http import HTTPStatus
+from uuid import uuid4
 
 from httpx import AsyncClient
 from pytest import mark
@@ -212,6 +214,41 @@ async def test__availability__admin_route_refuses_impersonation_and_hides_from_b
         (HTTPStatus.FORBIDDEN, "IMPERSONATION_FORBIDDEN"),
         (HTTPStatus.NOT_FOUND, "NOT_FOUND"),
     ]
+
+
+@mark.parametrize("ending", ["exited", "expired"])
+@mark.parametrize(
+    "url",
+    ["/api/v1/admin/users/{id}/availability", "/api/v1/trainer/coaches/{id}/availability"],
+)
+async def test__availability__hidden_route_reports_an_ended_impersonation(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    clock: FrozenClock,
+    url: str,
+    ending: str,
+) -> None:
+    trainer = await create_trainer(db_session, hasher)
+    admin = await create_admin(db_session, hasher)
+    trainer_id = trainer.id
+    started = await client.post(
+        f"/api/v1/admin/users/{trainer_id}/impersonate",
+        json={"reason": "ticket 4711"},
+        headers=await _headers(client, admin.email),
+    )
+    impersonated = bearer(started.json()["access_token"])
+    if ending == "exited":
+        await client.post("/api/v1/auth/impersonation/exit", headers=impersonated)
+    else:
+        clock.advance(timedelta(minutes=60))
+
+    response = await client.get(url.format(id=uuid4()), headers=impersonated)
+
+    assert (response.status_code, response.json()["error_code"]) == (
+        HTTPStatus.UNAUTHORIZED,
+        "IMPERSONATION_EXPIRED",
+    )
 
 
 async def test__availability__admin_reads_a_suspended_coach_week(

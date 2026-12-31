@@ -1010,7 +1010,7 @@ Deactivate: `status=inactive`, all refresh families revoked, principal cache ent
 ### [TASK-001] GET /admin/users/{user_id}/availability (2026-12-28)
 
 **FR:** FR-041. `user_id` is `users.id`. **Response:** `200 AvailabilityResponse`.
-**Status codes:** 200; 404 for a target that is not an active coach (`coach_profiles.is_active`, so a suspended user's week stays readable) and for every refused caller (anonymous, bad or expired token, wrong role, pending password change), so the route is not disclosed; `403 IMPERSONATION_FORBIDDEN` for an impersonated caller (01.07#7); 422; 429; 503. A super_admin with an expired token therefore gets no refresh signal here.
+**Status codes:** 200; 404 for a target that is not an active coach (`coach_profiles.is_active`, so a suspended user's week stays readable) and for every refused caller (anonymous, bad or expired token, wrong role, pending password change), so the route is not disclosed; `403 IMPERSONATION_FORBIDDEN` for an impersonated caller (01.07#7); `401 IMPERSONATION_EXPIRED` once the impersonation session has ended (01.07#4); 422; 429; 503. A super_admin with an expired token therefore gets no refresh signal here.
 
 ### [TASK-001] DELETE /admin/users/{user_id} (2026-12-14)
 

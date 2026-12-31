@@ -25,6 +25,7 @@ from src.api.deps import (
     require_parent,
     require_tenant_scope,
 )
+from src.api.hidden import DISCLOSED_CODES
 from src.api.openapi_examples import EXAMPLES
 from src.core.errors import ErrorCode, status_for
 
@@ -101,7 +102,7 @@ def _rewrite_errors(operation: dict[str, Any], guard_codes: set[str]) -> None:
         codes = {
             code
             for code in codes
-            if code == ErrorCode.IMPERSONATION_FORBIDDEN.value
+            if ErrorCode(code) in DISCLOSED_CODES
             or status_for(ErrorCode(code)) not in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN)
         }
     grouped: dict[HTTPStatus, list[ErrorCode]] = {}
