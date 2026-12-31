@@ -2,6 +2,7 @@ from http import HTTPStatus
 
 from httpx import AsyncClient
 from pytest import mark
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.config import Settings
@@ -11,11 +12,33 @@ from src.core.security import PasswordHasher
 from tests.conftest import STRONG_PASSWORD
 from tests.e2e.conftest import bearer, login
 from tests.fakes.queue import InMemoryJobQueue
-from tests.helpers import create_admin, create_user, reveal_token
+from tests.helpers import create_admin, create_user, read, reveal_token
 
 pytestmark = mark.integration
 
 _IP_LIMIT_PER_MINUTE = 300  # decision A3
+
+
+async def test__email_change__confirm_records_the_replaced_address(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    hasher: PasswordHasher,
+    settings: Settings,
+    job_queue: InMemoryJobQueue,
+) -> None:
+    await create_user(db_session, hasher, email="old@example.com")
+    session = await login(client, "old@example.com")
+    await client.post(
+        "/api/v1/me/email-change",
+        json={"new_email": "new@example.com", "current_password": STRONG_PASSWORD},
+        headers=bearer(session["access_token"]),
+    )
+    token = await reveal_token(db_session, settings, job_queue, JobName.SEND_EMAIL_CHANGE)
+
+    await client.post("/api/v1/auth/email-change/confirm", json={"token": token})
+
+    rows = await read(db_session, lambda s: s.scalars(text("SELECT email FROM user_email_history")))
+    assert list(rows) == ["old@example.com"]
 
 
 async def test__email_change__new_address_logs_in_and_old_sessions_are_revoked(

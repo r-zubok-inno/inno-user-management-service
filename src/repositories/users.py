@@ -1,10 +1,11 @@
+from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import case, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.models.enums import Role, UserStatus
-from src.models.identity import Profile, User
+from src.models.identity import Profile, User, UserEmailHistory
 
 
 class UserRepository:
@@ -16,6 +17,9 @@ class UserRepository:
         self._session.add(user)
         await self._session.flush()
         self._session.add(profile)
+
+    def add_replaced_email(self, user_id: UUID, email: str, replaced_at: datetime) -> None:
+        self._session.add(UserEmailHistory(user_id=user_id, email=email, replaced_at=replaced_at))
 
     async def get_by_id(self, user_id: UUID) -> User | None:
         return await self._session.get(User, user_id)

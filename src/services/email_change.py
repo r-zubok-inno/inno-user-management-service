@@ -102,6 +102,7 @@ class EmailChangeService:
             if ott is None or ott.payload is None:
                 raise _token_invalid()
             # uq_users_email decides the race; UnitOfWork turns it into EMAIL_TAKEN.
+            self._users.add_replaced_email(user.id, user.email, now)
             user.email = ott.payload["new_email"]
             user.is_email_verified = True
             for purpose in _OLD_ADDRESS_PURPOSES:
