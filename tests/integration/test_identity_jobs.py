@@ -408,6 +408,39 @@ async def test__notify_parent_approval_request__mails_only_while_pending(
     assert sender.sent == expected
 
 
+@mark.parametrize(("is_charge_unconfirmed", "mails"), [(False, 0), (True, 1)])
+async def test__notify_parent_approval_request__inactive_trainer_mails_only_unconfirmed_charge(
+    db_session: AsyncSession,
+    settings: Settings,
+    clock: FrozenClock,
+    hasher: PasswordHasher,
+    session_factory_for_jobs: object,
+    is_charge_unconfirmed: bool,
+    mails: int,
+) -> None:
+    trainer = await create_trainer(db_session, hasher)
+    parent = await create_user(db_session, hasher, email="parent@example.com")
+    child = await create_player_profile(db_session, parent, is_dependent=True)
+    approval = await create_approval(db_session, trainer, child, requested_at=clock.now())
+    approval.charge_unconfirmed_at = clock.now() if is_charge_unconfirmed else None
+    trainer.status = UserStatus.INACTIVE
+    await db_session.commit()
+    sender = RecordingEmailSender()
+    expected = [
+        SentEmail(
+            "parent@example.com",
+            EmailTemplate.APPROVAL_REQUEST,
+            f"{settings.frontend_base_url}/approvals",
+        )
+    ][:mails]
+
+    await notify_parent_approval_request(
+        _ctx(session_factory_for_jobs, sender, settings, clock), approval_id=str(approval.id)
+    )
+
+    assert sender.sent == expected
+
+
 @mark.parametrize(
     ("child_email", "mails"),
     [("kid@example.com", 1), ("child+1@users.invalid", 0)],

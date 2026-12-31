@@ -1,4 +1,4 @@
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 from secrets import token_urlsafe
@@ -71,6 +71,7 @@ class AdminService:
         erasure: ErasureService,
         clock: Clock,
         settings: Settings,
+        forget_public_branding: Callable[[str], Awaitable[None]],
     ) -> None:
         self._uow = uow
         self._users = users
@@ -86,6 +87,7 @@ class AdminService:
         self._erasure = erasure
         self._clock = clock
         self._settings = settings
+        self._forget_public_branding = forget_public_branding
 
     async def list_users(
         self, user_filter: UserFilter, page: PageRequest
@@ -284,6 +286,8 @@ class AdminService:
             user_count=len(affected),
             trainer_id=user_id if is_trainer else None,
         )
+        if view.trainer is not None:  # the public branding answer depends on the status
+            await self._forget_public_branding(view.trainer.slug)
         return view
 
     async def _view(self, user: User) -> AdminUserView:

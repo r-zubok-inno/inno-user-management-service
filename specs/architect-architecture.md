@@ -608,7 +608,7 @@ and the previous `logo_key` compared when the new key is saved. SVG parsing runs
 per process.
 
 **Branding cache.** Redis `public_branding:{slug}`, 300 s, deleted on branding change, logo publish and erasure, not
-on deactivation (P4-D10). Misses are not cached; a Redis failure falls back to the database.
+on deactivation (P4-D10; H-2 below changes this). Misses are not cached; a Redis failure falls back to the database.
 
 **Before camp conversion can be built** (Epic-08 and product owner): payload; proof of ownership (a bare
 `camp_submission_id` on a public route is a non-expiring bearer credential to personal data, including minors';
@@ -943,3 +943,75 @@ No new module, route, migration or dependency.
 **Open item**
 
 - **CONFIRM (product owner):** one hour as the merge window (L-2). It is one constant.
+
+### [TASK-001] Deactivated trainer hidden from players: 01.12#3 (2026-12-30)
+
+**Status:** implemented. **Source:** `tasks/TASK-001/writing-plans-plan-epic01-012-3.md` (not repeated here). The plan
+is accepted except for H-1. Where the two differ, this section wins; "Plan deltas" lists the edits.
+
+No new module, route, migration, index or dependency.
+
+#### H-1. Pending approvals (plan Task 1, changed)
+
+- **Accepted:** the filter is an `EXISTS` on an active trainer inside `ApprovalRepository.list_for_parent`. It writes nothing, so
+  reactivation restores the row, and keyset pages stay full. Only the `pending` list and the
+  `notify_parent_approval_request` job change: the job mails only for a request that this list shows.
+- **Changed: a row with `charge_unconfirmed_at` stays visible.** Money may have been taken, and such a row never expires (P4-D2). If
+  it is hidden, the parent cannot find the id needed to settle it. The condition is: pending, and either unconfirmed, or not
+  overdue with an active trainer.
+- **The visible row can be settled.** For an inactive trainer, approve on a marked row makes no new charge: it only asks the gateway
+  what happened to the earlier one. Deny works as before. The response holds `trainer_id` but no trainer name or branding.
+- **Listing is not authorization.** Approve and deny keep their own checks under lock. An unmarked row of an inactive trainer gives
+  `409 INVALID_STATE_TRANSITION` on approve, so a client with an old list cannot start a charge.
+- **Expiry continues while the trainer is inactive.** A trainer reactivated after `expires_at` does not bring the request back as
+  `pending`; it is listed under `expired`, and the child asks again.
+
+#### H-2. Public branding cache (plan Task 2, accepted; replaces the deactivation part of P4-D10)
+
+- `AdminService` gets `forget_public` as a callable, as `ErasureService` does, so it does not depend on `BrandingService`.
+- The delete runs after the commit and is best effort: a Redis failure is logged and the status change stands.
+- **Bounds after a deactivation:** the service itself answers `404` at once. Browsers and proxies may reuse an earlier answer for
+  5 min (`Cache-Control: max-age=300`), which no server-side delete can shorten. If the Redis delete fails, or a read in flight
+  writes the old answer back, the bound is 10 min in total.
+- Accepted because the data is public and holds only name, logo and colours.
+
+| Rejected alternative | Reason |
+|:---|:---|
+| Hide marked rows too (plan as written) | a possible charge that nobody can see or settle, with no expiry |
+| Change the status of pending rows on deactivation | loses the state that reactivation must restore; needs parent locks for a whole tenant |
+| Filter in the service after the query | short pages, and a cursor over rows that the caller cannot see |
+| Generation guard for the branding cache | extra Redis calls on a public read to close a 5 min window on public data |
+| Read the trainer status on every public read | a database query per request, which the cache exists to avoid |
+
+**Security checklist (delta)**
+
+- [x] Authorization unchanged: the list stays scoped to the parent, decisions are checked under lock (H-1)
+- [x] No possible charge is hidden from the person who pays (H-1)
+- [x] Deactivation stays audited; no new audit action
+
+**Scalability:** one primary key lookup on `users` per candidate row of one parent and one per notice job (H-1); one Redis `DEL` per trainer status change (H-2).
+
+**Plan deltas (for `writing-plans-plan-epic01-012-3.md`)**
+
+1. Task 1, step 3: use this condition, and remove the limit that says marked rows are hidden:
+
+   ```python
+   # An unconfirmed charge never expires, so its parent must always see it.
+   condition = and_(
+       pending,
+       or_(unconfirmed, and_(PurchaseApproval.expires_at > now, trainer_is_active)),
+   )
+   ```
+
+2. Task 1: add an integration test in `tests/integration/test_approval_service.py`. Set `purchases.error_after_call`, approve once to
+   mark a row, add a second unmarked request, and set the trainer inactive. Only the marked row is listed; a retry of approve
+   closes it as approved with one gateway call. In a throwaway copy this test passes with delta 1 and fails with the plan's condition.
+3. Task 3: the approvals sentence in `api-designer-spec.md` must name the exception for unconfirmed charges. The branding sentence must
+   state both bounds from H-2.
+4. Task 3: the expected count becomes 1515.
+
+**Open items**
+
+- **CONFIRM (product owner):** a request with an unconfirmed charge stays visible for a deactivated trainer (H-1).
+- **Closed:** `notify_parent_approval_request` follows the H-1 rule. For an inactive trainer it mails only for a request with an
+  unconfirmed charge, so no mail points to a hidden request.

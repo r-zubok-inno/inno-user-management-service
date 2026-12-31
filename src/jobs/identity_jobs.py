@@ -118,7 +118,13 @@ async def notify_parent_approval_request(ctx: Mapping[str, Any], *, approval_id:
         approval = await ApprovalRepository(session).get(UUID(approval_id))
         recipient = None
         if approval and effective_status(approval, clock.now()) is ApprovalStatus.PENDING:
-            recipient = await _active_email(session, approval.parent_user_id)
+            trainer_status = await UserRepository(session).get_status(approval.trainer_id)
+            # Same visibility as the pending list (H-1): no mail that points to a hidden request.
+            is_listed = (
+                trainer_status is UserStatus.ACTIVE or approval.charge_unconfirmed_at is not None
+            )
+            if is_listed:
+                recipient = await _active_email(session, approval.parent_user_id)
     await _send_notice(
         ctx,
         recipient,

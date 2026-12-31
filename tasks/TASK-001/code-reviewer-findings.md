@@ -3382,3 +3382,163 @@ Both Minor findings of the previous review are fixed, and the fixes add no new i
 - Mutation in a scratch copy: with the `is_active` check removed, only `test__notify_parent_share_link_blocked__inactive_profile_sends_nothing` fails (34 others pass). Unmodified copy: 35 passed.
 - Not run: coverage, k6, `pip-audit`. The ARQ probe and the other mutations of the previous review were not repeated.
 - DoD: 22 modified files (this one included) and the new plan file are uncommitted. Commit them before merge.
+
+---
+
+# Review of the deactivated trainer fixes: 01.12#3 (uncommitted on `61379ae`, worktree `epic-01-012-3`) — 2026-12-31
+
+## Summary
+The change meets the criterion and matches H-1 and H-2. No Critical or Major findings, 2 Minor. Every gate passes.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [x] **The approval notice ignores the trainer status** - `src/jobs/identity_jobs.py:120`. A `notify_parent_approval_request`
+  job that runs or retries after the deactivation still mails the parent, whose list is now empty. The architecture section
+  records it as a known gap. The window is short, because `request` needs an active trainer.
+  **Fix:** also require an active trainer before choosing the recipient, with a job test; or keep the gap as accepted.
+- [x] **The best-effort promise of H-2 has no test on this path** - `src/services/admin.py:289-290`. The existing
+  Redis-failure test for `_set_active` uses a player and patches only `PrincipalCache`, so it never reaches the branding
+  delete. If `forget_public` stopped catching `RedisError`, a committed deactivation would answer 500 unnoticed.
+  **Fix:** deactivate a trainer with the Redis `delete` call raising `RedisError`; assert the view and the committed status.
+
+### Decision still to confirm
+- **Product owner:** a request with an unconfirmed charge stays visible for a deactivated trainer (open item in H-1).
+
+### Positive Notes
+- The filter is in the query, so pages stay full and reactivation needs no data repair.
+- Unconfirmed charges stay visible and can be settled without a new charge. Approve still checks the trainer under lock, so
+  hiding a row is not used as authorization.
+- The cache delete runs after the commit and reuses the callable pattern of `ErasureService`.
+- The other player and public reads checked (links, contexts, public coach, share link preview, branding query) already
+  require an active trainer. Events and content are read by the tenant in the caller's context.
+
+## Verification Evidence
+- `uv run --no-sync pytest -q`: 1515 passed, 1 warning (236 s).
+- `ruff check .` passed; `ruff format --check .` 278 files formatted; `mypy src tests` no issues in 274 files; `git diff --check` clean.
+- Mutations in a scratch copy, on the 3 changed test files (66 passed unmodified): cache delete removed (2 tests fail), delete
+  only on deactivate (1 fails), trainer filter removed (2 fail), unconfirmed rows hidden too (1 fails).
+- Not run: coverage, k6, `pip-audit`.
+- DoD: 10 modified files (this one included) and the new plan file are uncommitted. Commit them before merge.
+
+---
+
+# Re-review: approval notice and Redis failure test (uncommitted on `61379ae`, worktree `epic-01-012-3`) — 2026-12-31
+
+## Summary
+Both Minor findings of the previous review are fixed, with no code defects found in the fixes. No Critical or Major findings,
+2 Minor, both in documents. Every gate passes.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [x] **The commit steps leave a file behind** - `tasks/TASK-001/writing-plans-plan-epic01-012-3.md`, Task 3, step 3. `git add` does
+  not name `tasks/TASK-001/code-reviewer-findings.md`, which is modified, so the expected empty `git status --short` cannot occur.
+  The recorded gate count (1515) is also out of date: the tree now has 1518 tests.
+  **Fix:** add the findings file to step 3 and update the count.
+- [x] **H-1 still says that only the list changes** - `specs/architect-architecture.md`, H-1, first bullet: "Only the `pending` list
+  changes". The notice job now follows the same rule, and only the "Open items" section says so.
+  **Fix:** name the notice job in that bullet.
+
+### Decision still to confirm
+- **Product owner:** a request with an unconfirmed charge stays visible for a deactivated trainer (H-1). The notice job now
+  depends on the same decision.
+
+### Positive Notes
+- The job reads the status at send time, so a retry after the deactivation is covered too.
+- The job and the list apply the same rule, including the exception for an unconfirmed charge. The rule exists once in SQL and once
+  in Python; the comment links them and both sides are tested.
+- The Redis test makes the real client call fail, so it covers `forget_public` itself. It checks the exact key, the returned view and
+  the committed status.
+
+## Verification Evidence
+- `uv run pytest -q`: 1518 passed, 1 warning (238 s).
+- `ruff check .` passed; `ruff format --check .` 278 files formatted; `mypy src tests` no issues in 274 files; `git diff --check` clean.
+- Mutations in a scratch copy, on the 2 test files changed by the fixes (44 passed unmodified): trainer status ignored in the job,
+  exception for unconfirmed charges removed, `RedisError` no longer caught in `forget_public`. Each one fails exactly 1 test, the
+  new one for that behaviour.
+- Not run: coverage, k6, `pip-audit`.
+- DoD: 12 modified files (this one included) and the new plan file are uncommitted. Commit them before merge.
+
+---
+
+# Re-review: plan commit step, test count and H-1 wording (uncommitted on `61379ae`, worktree `epic-01-012-3`) — 2026-12-31
+
+## Summary
+Both Minor document findings of the previous review are fixed. No Critical or Major findings, 1 new Minor in the plan text.
+Every gate passes.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- [x] **Two plan passages do not reflect the closed notice-job item** - `tasks/TASK-001/writing-plans-plan-epic01-012-3.md`. The "Done"
+  table (line 21) omits `src/jobs/identity_jobs.py` and `tests/integration/test_identity_jobs.py` from task 1, and Task 3, step 4
+  (line 70) asks for "both open items" in the pull request although only one is still open.
+  **Fix:** add the two files to the row, and ask for the one open product owner decision.
+
+### Decision still to confirm
+- **Product owner:** a request with an unconfirmed charge stays visible for a deactivated trainer (H-1), unchanged.
+
+### Positive Notes
+- The commit steps now name every changed file. The only extra path is `verify-report.md`, which `/verify` updates before the first commit.
+- The new H-1 sentence matches the code: `effective_status` plus the trainer check in the job gives the same rule as the `pending` query,
+  including overdue rows and unconfirmed charges.
+- The recorded count (1518) matches this run. The 1515 in "Plan deltas" of the architecture section is the target of that earlier step.
+
+## Verification Evidence
+- `uv run pytest -q`: 1518 passed, 1 warning (225 s).
+- `ruff check .` passed; `ruff format --check .` 278 files formatted; `mypy .` no issues in 274 files; `git diff --check` clean.
+- `git status --short` compared with the paths in the plan's `git add` commands: no changed file is missing.
+- Not run: coverage, k6, `pip-audit`. The mutations of the previous reviews were not repeated.
+- DoD: 12 modified files (this one included) and the new plan file are uncommitted. Commit them before merge.
+
+---
+
+# Re-review: plan "Done" table and step 4 (uncommitted on `61379ae`, worktree `epic-01-012-3`) — 2026-12-31
+
+## Summary
+The Minor plan finding of the previous review is fixed. No Critical, Major or Minor findings. Every gate passes.
+
+## Issues Found
+
+### Critical (Must Fix)
+- None.
+
+### Major (Should Fix)
+- None.
+
+### Minor (Consider)
+- None.
+
+### Decision still to confirm
+- **Product owner:** a request with an unconfirmed charge stays visible for a deactivated trainer (H-1), unchanged.
+
+### Positive Notes
+- The "Done" table names every changed source, test and spec file, including the notice job and its test.
+- Step 4 asks for the one open product owner decision and points to "Open items", which lists the same one.
+
+## Verification Evidence
+- `uv run pytest -q`: 1518 passed, 1 warning (223 s), the count recorded in the plan.
+- `ruff check .` passed; `ruff format --check .` 278 files formatted; `mypy src tests` no issues in 274 files; `git diff --check` clean.
+- `git status --short` compared with the plan's `git add` paths: no changed file is missing. The one extra path is `verify-report.md`,
+  which has no change yet; `/verify` updates it before the first commit.
+- Not run: coverage, k6, `pip-audit`. The mutations of the earlier reviews were not repeated.
+- DoD: 12 modified files (this one included) and the new plan file are uncommitted. Commit them before merge.

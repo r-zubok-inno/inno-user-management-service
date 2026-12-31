@@ -1,12 +1,13 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, exists, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.pagination import PageRequest
 from src.models.approvals import PurchaseApproval
-from src.models.enums import ApprovalStatus
+from src.models.enums import ApprovalStatus, UserStatus
+from src.models.identity import User
 from src.repositories.keyset import keyset_after
 
 
@@ -60,7 +61,15 @@ class ApprovalRepository:
         unconfirmed = PurchaseApproval.charge_unconfirmed_at.is_not(None)
         match status:
             case ApprovalStatus.PENDING:
-                condition = and_(pending, or_(PurchaseApproval.expires_at > now, unconfirmed))
+                # Hidden, not deleted: reactivating the trainer shows the request again.
+                trainer_is_active = exists().where(
+                    User.id == PurchaseApproval.trainer_id, User.status == UserStatus.ACTIVE
+                )
+                # An unconfirmed charge never expires, so its parent must always see it.
+                condition = and_(
+                    pending,
+                    or_(unconfirmed, and_(PurchaseApproval.expires_at > now, trainer_is_active)),
+                )
             case ApprovalStatus.EXPIRED:
                 condition = or_(
                     PurchaseApproval.status == ApprovalStatus.EXPIRED,

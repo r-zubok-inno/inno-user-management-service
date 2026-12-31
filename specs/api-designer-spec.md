@@ -661,7 +661,7 @@ class CreateChildLogin(StrictRequest):
 **Status codes:** 201; 403 `CHILD_FORBIDDEN`, `FORBIDDEN` (direct super_admin token, TASK-002 R-01), `IMPERSONATION_FORBIDDEN` (token carries `act`); 404; 409 `USERNAME_TAKEN`, `EMAIL_TAKEN`, `INVALID_STATE_TRANSITION` (dependent already has a login); 422 (`VALIDATION_ERROR`, `WEAK_PASSWORD`).
 **Removal:** `DELETE /me/players/{player_id}` sets the child's login to `inactive` and revokes its refresh tokens.
 
-### [TASK-001] GET /me/approvals, POST /me/approvals/{approval_id}/approve|deny (2026-12-14)
+### [TASK-001] GET /me/approvals, POST /me/approvals/{approval_id}/approve|deny (2026-12-14; amended 2026-12-30)
 
 **Roles:** player (parent). **FR:** FR-035 (P4). Required header `Idempotency-Key` on approve/deny.
 
@@ -691,8 +691,8 @@ class DenyApprovalRequest(StrictRequest):
     parent_note: str | None = Field(default=None, max_length=500)
 ```
 
-`GET`: query `status` (default `pending`), `cursor`, `limit`; `CursorPage[ApprovalResponse]`. `approve` has no body; calls the owning service (Epic-02/05 Protocol, which does not share the caller's database session); 10 parallel calls yield one effect.
-**Status codes:** GET 200; 401 `UNAUTHENTICATED`; 403 `PASSWORD_CHANGE_REQUIRED`, `FORBIDDEN`, `CHILD_FORBIDDEN`; 422 `VALIDATION_ERROR` (bad `status`, `limit` or `cursor`). POST 200 `ApprovalResponse`; 422 `VALIDATION_ERROR` (missing `Idempotency-Key`, 1-200 characters) or `IDEMPOTENCY_KEY_REUSED` (key used for another request); 401 `UNAUTHENTICATED`; 403 `PASSWORD_CHANGE_REQUIRED`, `CHILD_FORBIDDEN` (child login), `FORBIDDEN` (direct super_admin token, TASK-002 R-01); 404 (other parent's row); 409 `APPROVAL_NOT_PENDING` (also past `expires_at`, TASK-002 R-03); 409 `INVALID_STATE_TRANSITION` (approve: player no longer with the trainer; deny: an earlier approve did not confirm and the charge turns out to exist, so the row is now `approved`); 502 `NOT_AVAILABLE`.
+`GET`: query `status` (default `pending`), `cursor`, `limit`; `CursorPage[ApprovalResponse]`. `approve` has no body; calls the owning service (Epic-02/05 Protocol, which does not share the caller's database session); 10 parallel calls yield one effect. The `pending` list omits requests of a trainer who is not `active` (01.12#3), except those with an unconfirmed charge, which stay listed so the parent can settle them; hidden rows are kept and return on reactivation unless they have expired. Listing does not authorize: for an inactive trainer, approve on an unlisted request returns `409 INVALID_STATE_TRANSITION`, and approve on a listed (unconfirmed) one makes no new charge, it only settles the earlier one.
+**Status codes:** GET 200; 401 `UNAUTHENTICATED`; 403 `PASSWORD_CHANGE_REQUIRED`, `FORBIDDEN`, `CHILD_FORBIDDEN`; 422 `VALIDATION_ERROR` (bad `status`, `limit` or `cursor`). POST 200 `ApprovalResponse`; 422 `VALIDATION_ERROR` (missing `Idempotency-Key`, 1-200 characters) or `IDEMPOTENCY_KEY_REUSED` (key used for another request); 401 `UNAUTHENTICATED`; 403 `PASSWORD_CHANGE_REQUIRED`, `CHILD_FORBIDDEN` (child login), `FORBIDDEN` (direct super_admin token, TASK-002 R-01); 404 (other parent's row); 409 `APPROVAL_NOT_PENDING` (also past `expires_at`, TASK-002 R-03); 409 `INVALID_STATE_TRANSITION` (approve: player no longer with the trainer, or the trainer is not `active`; deny: an earlier approve did not confirm and the charge turns out to exist, so the row is now `approved`); 502 `NOT_AVAILABLE`.
 Only a successful `200` is stored under the key, for at least 24 h, until the next nightly purge (up to about 48 h); `404`, `409` and `502` release it, so the same key can be retried (P4-D5, D6).
 `GET` with `status=pending` excludes rows past `expires_at`; `status=expired` includes them (TASK-002 R-03, see `architect-architecture.md`).
 
@@ -874,7 +874,7 @@ class ShareLinkPreview(BaseModel):
 
 Unknown/inactive/expired/exhausted returns `404 SHARE_LINK_INVALID` (same body for all four). **Status codes:** 200, 404, 429.
 
-### [TASK-001] GET /public/trainers/{slug}/branding (2026-12-14)
+### [TASK-001] GET /public/trainers/{slug}/branding (2026-12-14; amended 2026-12-30)
 
 **FR:** FR-053. Cached 5 min (`Cache-Control: public, max-age=300`).
 
@@ -887,6 +887,7 @@ class PublicBranding(BaseModel):
 ```
 
 **Status codes:** 200; 404 `NOT_FOUND` (unknown slug or inactive trainer); 422 (malformed slug); 429 `RATE_LIMITED`.
+Deactivating or reactivating a trainer deletes the cache key `public_branding:{slug}` (01.12#3). After a deactivation, browsers and proxies may reuse an earlier answer for up to 5 min (`max-age=300`); if the Redis delete fails, or a read in flight writes the old answer back, the bound is 10 min in total.
 
 ### [TASK-001] GET /public/coaches/{coach_id} (2026-12-14)
 
@@ -1001,7 +1002,7 @@ class AdminUpdateUser(StrictRequest):
 
 **FR:** FR-023. **Request:** `{"reason": str | None (max 500)}`. **Response:** `200 AdminUserDetail`.
 `status` is read from the database on every authenticated request and is not served from the principal cache (01.12#1).
-Deactivate: `status=inactive`, all refresh families revoked, principal cache entry `principal:{user_id}` deleted after commit. Deactivating a trainer also invalidates the `principal:{user_id}` hash of every user linked to that trainer (a hash holds one field per tenant context, so no `principal:*:{trainer_id}` keys exist and no `SCAN` is used); anything missed is bounded by the 30 s TTL. Historical rows untouched.
+Deactivate: `status=inactive`, all refresh families revoked, principal cache entry `principal:{user_id}` deleted after commit. Deactivating a trainer also invalidates the `principal:{user_id}` hash of every user linked to that trainer (a hash holds one field per tenant context, so no `principal:*:{trainer_id}` keys exist and no `SCAN` is used); anything missed is bounded by the 30 s TTL. Historical rows untouched. For a trainer target, deactivate and reactivate also clear the public branding cache (see `GET /public/trainers/{slug}/branding`), and pending approvals are hidden while the trainer is inactive (see `GET /me/approvals`).
 **Reason storage (TASK-003, D-10):** the free-text `reason` is stored in `user_status_changes.reason`, never in `audit_log` (append-only, cannot be scrubbed). The `audit_log` row holds only `{"status_change_id": "<uuid>", "reason_provided": "true"|"false"}`. The reason is scrubbed (set to `NULL`) when the target user is erased.
 **Status codes:** 200; 401; 403 `FORBIDDEN` (caller is not `super_admin`), `IMPERSONATION_FORBIDDEN` (token carries `act`), `PASSWORD_CHANGE_REQUIRED`; 404; 409 `USER_ERASED` (reactivate a deleted user), `INVALID_STATE_TRANSITION`; 422.
 

@@ -35,6 +35,7 @@ _BASE = "/api/v1/me/approvals"
 @dataclass(frozen=True)
 class Pending:
     parent: User
+    trainer_id: UUID
     approval_id: UUID
 
 
@@ -55,7 +56,7 @@ async def pending(
     )
     view = await builder.approvals().request(child.id, purchase)
     assert view is not None
-    return Pending(parent, view.id)
+    return Pending(parent, trainer.id, view.id)
 
 
 async def test__approvals_list__shows_the_pending_row(
@@ -69,6 +70,26 @@ async def test__approvals_list__shows_the_pending_row(
     assert [(item["id"], item["status"]) for item in response.json()["items"]] == [
         (str(pending.approval_id), "pending")
     ]
+
+
+async def test__approvals_list__hides_a_deactivated_trainers_pending_row_until_reactivation(
+    client: AsyncClient, db_session: AsyncSession, hasher: PasswordHasher, pending: Pending
+) -> None:
+    expected_hidden_ids: list[str] = []
+    expected_restored_ids = [str(pending.approval_id)]
+    await create_admin(db_session, hasher)
+    admin = bearer((await login(client, "admin@example.com"))["access_token"])
+    parent = bearer((await login(client, pending.parent.email))["access_token"])
+    trainer_url = f"/api/v1/admin/users/{pending.trainer_id}"
+
+    deactivated = await client.post(f"{trainer_url}/deactivate", json={}, headers=admin)
+    hidden = await client.get(_BASE, headers=parent)
+    reactivated = await client.post(f"{trainer_url}/reactivate", json={}, headers=admin)
+    restored = await client.get(_BASE, headers=parent)
+
+    assert (deactivated.status_code, reactivated.status_code) == (HTTPStatus.OK, HTTPStatus.OK)
+    assert [item["id"] for item in hidden.json()["items"]] == expected_hidden_ids
+    assert [item["id"] for item in restored.json()["items"]] == expected_restored_ids
 
 
 async def test__approvals_approve__replay_returns_the_identical_body(

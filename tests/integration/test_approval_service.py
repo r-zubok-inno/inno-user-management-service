@@ -1,5 +1,5 @@
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from uuid import UUID, uuid7
 
@@ -469,6 +469,37 @@ async def test__deny__after_a_charge_records_the_row_as_approved(
     assert await _status_of(db_session, pending.id) is ApprovalStatus.APPROVED
     assert job_queue.sent[-1].job is JobName.NOTIFY_CHILD_DECISION
     assert "approval.approved" in await _audit_actions(db_session, pending.id)
+    assert purchases.calls == [pending.id]
+
+
+async def test__list_approvals__inactive_trainer_keeps_only_the_unconfirmed_row_listed(
+    builder: ServiceBuilder,
+    db_session: AsyncSession,
+    family: Family,
+    pending: ApprovalView,
+    purchases: FakePurchaseGateway,
+) -> None:
+    parent_id = family.parent.id
+    trainer_id = family.trainer.id
+    child_id = family.child.id
+    unmarked = replace(_purchase(family, amount_cents=pending.amount_cents), subject_id=uuid7())
+    purchases.error_after_call = ConnectionError("dropped")
+    service = builder.approvals()
+    with raises(DomainError):
+        await service.approve(parent_id, pending.id, idempotency_key="k1")
+    purchases.error_after_call = None
+    assert await service.request(child_id, unmarked) is not None
+    async with db_session.begin():
+        trainer = await db_session.get_one(User, trainer_id)
+        trainer.status = UserStatus.INACTIVE
+
+    rows, _ = await service.list_approvals(
+        parent_id, ApprovalStatus.PENDING, PageRequest(limit=10, after=None)
+    )
+    settled = await service.approve(parent_id, pending.id, idempotency_key="k1")
+
+    assert [view.id for view in rows] == [pending.id]
+    assert settled.status is ApprovalStatus.APPROVED
     assert purchases.calls == [pending.id]
 
 
