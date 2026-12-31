@@ -1412,3 +1412,31 @@ Notes (non-blocking):
 
 ### Not run
 - Full-tier CI and PR items, `pip-audit`. `git diff --check` is clean; no TODO/FIXME/HACK in added lines.
+
+---
+
+## Verification Report: erasure review fixes (US-01.13), shared-address invite test
+
+**Tier:** Standard
+**Date:** 2026-12-31
+**Branch:** feature/epic-01-last-gaps (uncommitted on `d5f2325`, worktree `epic-01-last-gaps`)
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | WARN | 13 modified files before this append (this report makes 14) and untracked `tests/integration/test_erasure_reason_races.py`; all must be committed |
+| 2 | File naming | PASS | `tasks/` and `specs/` files are skill-prefixed (README/MANIFEST exempt) |
+| 3 | Context Summary | PASS | Provided in chat |
+| 4 | Tests | PASS | `uv run pytest --cov`: 1560 passed, 1 warning (226 s) |
+| 5 | Lint | PASS | `ruff check .`: all checks passed; `git diff --check` clean |
+| 6 | Format | PASS | `ruff format --check .`: 281 files already formatted |
+| 7 | mypy | PASS | `mypy .`: no issues in 277 source files |
+| 8 | Coverage | PASS | 99% total; `services/erasure.py` 100%, `repositories/erasure.py` 99% |
+| 9 | OWASP review | PASS | Manual, diff only: queries are parameterised, the redaction pattern escapes the address, no route or auth guard added, no tracked `.env` or `secrets/` |
+| 10 | GOLDEN-PRINCIPLES review | PASS | Relies on the recorded code review (no open findings) and a read of the diff |
+
+**Result:** PASS for commit (0 blocking issues)
+
+Not run: k6, `pip-audit` (not part of the Standard tier). Full-tier checks not run.
+
+### Open items
+- DPO: confirm retention of `user_email_history`; state it in the PR description.

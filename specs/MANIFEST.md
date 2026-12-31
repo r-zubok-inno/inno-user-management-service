@@ -31,7 +31,7 @@ Identity, authentication, RBAC and trainer-tenancy service (Epic-01). It issues 
 - Last three criteria (TASK-001, L-1..L-3 in `architect-architecture.md`; implemented): the parent's own trainer link is needed only to create or restore a child's link; every blocked child redemption enqueues a notice and ARQ merges repeats per child and link for one hour (replaces P4-D7); `X-Impersonated-By` is added where errors are rendered, so 500 and 503 carry it
 - Deactivated trainer (TASK-001, H-1/H-2 in `architect-architecture.md`; implemented): `GET /me/approvals` hides pending requests of an inactive trainer, except those with an unconfirmed charge; deactivate and reactivate delete the public branding cache key (changes P4-D10)
 - Impersonation audit gaps (TASK-001, M-1/M-2 in `architect-architecture.md`; implemented): the audit middleware and `HTTPBearer` share one header parser; a refresh of an impersonation session is audited in the rotation transaction
-- Last gaps (TASK-001; implemented): hidden routes keep `401 IMPERSONATION_EXPIRED`; coach invites match by CITEXT; replaced emails are kept in `user_email_history` and erasure removes every known address
+- Last gaps (TASK-001; implemented): hidden routes keep `401 IMPERSONATION_EXPIRED`; coach invites match by CITEXT; replaced emails are kept in `user_email_history` and erasure removes every known address (limits: `architect-architecture.md`)
 
 ## Tech Stack
 

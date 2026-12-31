@@ -1036,6 +1036,12 @@ No new module, route, migration, index or dependency.
 
 - **Hidden routes:** `IMPERSONATION_FORBIDDEN` and `IMPERSONATION_EXPIRED` keep their own answer (`DISCLOSED_CODES`).
 - **Coach invites:** matched by `share_links.target_email` CITEXT equality, the identity rule of `users.email`.
+- **Erasure concurrency:** erasures run one at a time (transaction advisory lock, taken before any row lock).
 - **Erasure limits:** addresses replaced before migration 0011 are recovered only from redeemed coach invites (DPO
   decision needed if such data exists); `user_email_history` is new personal data (inform the DPO); other free text is
-  not scanned; an email change to an erased address requested during the erasure can survive until the token purge.
+  not scanned; an email change to an erased address requested during the erasure can survive until the token purge;
+  a status change or impersonation reason that quotes an erased address and is saved during the erasure keeps it, as
+  does one typed afterwards;
+  an address that another user replaced earlier stays in that user's `user_email_history`; in a reason, an address
+  followed directly by a dot or a hyphen and a letter or digit (`<address>.Duplicate`, `<address>-dup`) reads as a
+  longer domain and is not redacted.
