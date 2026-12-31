@@ -1227,3 +1227,36 @@ Notes (non-blocking):
 
 ### Not run
 - Full-tier CI and PR items (no CI configuration in the repo), k6, `pip-audit`. `git diff --check` is clean; no TODO/FIXME/HACK in `src/` or `tests/`.
+
+---
+
+## Verification Report: deactivated trainer hiding (01.12#3)
+
+**Tier:** Standard
+**Date:** 2026-12-31
+**Branch:** feature/epic-01-012-3 (worktree `.worktrees/epic-01-012-3`, uncommitted on `61379ae`)
+**Scope:** the whole uncommitted change; gates run on the whole project.
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | FAIL | 12 modified files and the untracked `writing-plans-plan-epic01-012-3.md` before this report; this report makes 13 modified |
+| 2 | File naming | PASS | All files in `tasks/TASK-*/` and `specs/` are skill-prefixed, or README/MANIFEST |
+| 3 | Context Summary present | PASS | Emitted in chat |
+| 4 | Tests | PASS | `uv run pytest -q --cov=src --cov-branch`: 1518 passed, 1 warning, 238 s |
+| 5 | Lint | PASS | `uv run ruff check .`: all checks passed |
+| 6 | Format | PASS | `uv run ruff format --check .`: 278 files already formatted |
+| 7 | Types | PASS | `uv run mypy .`: no issues in 274 source files |
+| 8 | Coverage | PASS | TOTAL 98% with branches; no missed line or branch falls in the changed code of `identity_jobs.py`, `approvals.py`, `admin.py` or `factory.py` |
+| 9 | OWASP (manual, `src` diff) | PASS | List stays scoped to the parent; queries are parameterised; hiding a row is not used as authorization; the cache key uses the stored slug |
+| 10 | Code review | PASS | Last recorded review ran at 1518 tests: no findings |
+
+**Result:** FAIL on the DoD Minimum only (uncommitted files); all code gates pass
+
+### Blocking Issues
+- Commit the changes: Task 3 of `writing-plans-plan-epic01-012-3.md`.
+
+### Open
+- Product owner to confirm that a request with an unconfirmed charge stays visible for a deactivated trainer (H-1).
+
+### Not run
+- Full-tier CI and PR items (no CI configuration in the repo), k6, `pip-audit`. `git diff --check` is clean; no TODO/FIXME/HACK in `src/` or `tests/`.

@@ -6,8 +6,8 @@ Identity, authentication, RBAC and trainer-tenancy service (Epic-01). It issues 
 
 | File | Purpose | Depends On | Last Updated |
 |------|---------|------------|--------------|
-| architect-architecture.md | System design, components, data flow | - | 2026-12-28 (TASK-001, Epic-01 audit gap fixes G-1..G-6, load results; NFR-001/004 not met; admin coach availability and OpenAPI error codes A-1, A-2, implemented; 2026-12-29 S3 and local commerce adapters; 2026-12-30 final Epic-01 criteria; last three criteria L-1..L-3, implemented) |
-| api-designer-spec.md | Endpoints, schemas, authentication | architect-architecture | 2026-12-28 (TASK-001, P4 contract, logo limits, SVG rules; gap fixes, register locking; admin coach availability, generated error codes and examples; 2026-12-29 Epic-01 partial criteria: events, RSVP, payment methods, `PUT /me/avatar`; 2026-12-30 `GET /content`, child erasure, 403/404 rules) |
+| architect-architecture.md | System design, components, data flow | - | 2026-12-28 (TASK-001, Epic-01 audit gap fixes G-1..G-6, load results; NFR-001/004 not met; admin coach availability and OpenAPI error codes A-1, A-2, implemented; 2026-12-29 S3 and local commerce adapters; 2026-12-30 final Epic-01 criteria; last three criteria L-1..L-3, implemented; deactivated trainer H-1, H-2, implemented) |
+| api-designer-spec.md | Endpoints, schemas, authentication | architect-architecture | 2026-12-28 (TASK-001, P4 contract, logo limits, SVG rules; gap fixes, register locking; admin coach availability, generated error codes and examples; 2026-12-29 Epic-01 partial criteria: events, RSVP, payment methods, `PUT /me/avatar`; 2026-12-30 `GET /content`, child erasure, 403/404 rules; deactivated trainer: pending approvals list and branding cache, 01.12#3) |
 | docs-generator-implementation.md | Build process, deployment, tooling | - | - |
 
 ## Key Decisions
@@ -29,6 +29,7 @@ Identity, authentication, RBAC and trainer-tenancy service (Epic-01). It issues 
 - Epic-01 gap fixes (TASK-001, G-1..G-6 in `architect-architecture.md`; implemented): object purge tracked by `user_erasures.objects_purged_at`; audit of expired impersonation tokens (unbounded since 2026-12-30); token purge with `SKIP LOCKED`; verified parent required for every approve; a signup locks the static share link last
 - Remaining gaps (TASK-001, A-1/A-2 in `architect-architecture.md`; implemented): super_admin reads a coach's week through its own `/admin` route; guard error codes in OpenAPI are derived from the dependency tree, service codes stay on the route
 - Last three criteria (TASK-001, L-1..L-3 in `architect-architecture.md`; implemented): the parent's own trainer link is needed only to create or restore a child's link; every blocked child redemption enqueues a notice and ARQ merges repeats per child and link for one hour (replaces P4-D7); `X-Impersonated-By` is added where errors are rendered, so 500 and 503 carry it
+- Deactivated trainer (TASK-001, H-1/H-2 in `architect-architecture.md`; implemented): `GET /me/approvals` hides pending requests of an inactive trainer, except those with an unconfirmed charge; deactivate and reactivate delete the public branding cache key (changes P4-D10)
 
 ## Tech Stack
 
