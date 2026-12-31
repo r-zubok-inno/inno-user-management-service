@@ -1293,3 +1293,122 @@ Notes (non-blocking):
 
 ### Not run
 - Full-tier CI and PR items (no CI configuration found), k6, `pip-audit`. `git diff --check` is clean; no TODO/FIXME/HACK in `src/` or `tests/`.
+
+---
+
+## Verification Report: hidden routes keep 401 IMPERSONATION_EXPIRED (01.07#4)
+
+**Tier:** Standard
+**Date:** 2026-12-31
+**Branch:** feature/epic-01-last-gaps (worktree `.worktrees/epic-01-last-gaps`, uncommitted on `22c57df`)
+**Scope:** `src/api/hidden.py`, `src/api/openapi.py`, `tests/e2e/test_availability_routes.py`; gates run on the whole project.
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | PENDING | Expected (pre-commit): 3 modified files, untracked plan file, and now this report |
+| 2 | File naming | PASS | Files in `tasks/TASK-001/` and `specs/` are skill-prefixed, or README/MANIFEST |
+| 3 | Context Summary present | PASS | Emitted in chat |
+| 4 | Tests | PASS | `uv run pytest -q --cov`: 1538 passed, 1 warning, 225 s |
+| 5 | Lint | PASS | `uv run ruff check .`: all checks passed |
+| 6 | Format | PASS | `uv run ruff format --check .`: 278 files already formatted |
+| 7 | Types | PASS | `uv run mypy .`: no issues in 274 source files |
+| 8 | Coverage | PASS | TOTAL 99%; the new e2e test (4 cases) covers both hidden routes, exited and expired sessions |
+| 9 | OWASP (manual, diff) | PASS | Only the two impersonation codes pass through; other 401/403 stay 404. A holder of an ended impersonation token now gets 401 on these routes, which shows they exist (intended by plan D1) |
+| 10 | GOLDEN-PRINCIPLES (manual) | PASS | No deviation seen in the diff |
+
+**Result:** PASS for commit (0 blocking issues)
+
+### Non-blocking
+- `specs/api-designer-spec.md` line 1013 still says a bad or expired token gets 404 and names only the 403 exception. Add `401 IMPERSONATION_EXPIRED` (it already follows from line 73).
+
+### Not run
+- Full-tier CI and PR items, `pip-audit`. `git diff --check` is clean; no TODO/FIXME/HACK in the changed files.
+
+---
+
+## Verification Report: coach invites match by CITEXT, not casefold() (01.08#2)
+
+**Tier:** Standard
+**Date:** 2026-12-31
+**Branch:** feature/epic-01-last-gaps (worktree `.worktrees/epic-01-last-gaps`, uncommitted)
+**Scope:** `src/repositories/share_links.py`, `src/services/registration.py`, `tests/integration/test_registration_service.py`; gates run on the whole project.
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | PENDING | Expected (pre-commit): 3 modified source/test files, this report, untracked plan file |
+| 2 | File naming | PASS | `tasks/TASK-001/` files are skill-prefixed; `specs/` adds only README/MANIFEST as unprefixed |
+| 3 | Context Summary present | PASS | Emitted in chat |
+| 4 | Tests | PASS | `uv run pytest -q --cov=src`: 1540 passed, 1 warning, 223 s |
+| 5 | Lint | PASS | `uv run ruff check .`: all checks passed |
+| 6 | Format | PASS | `uv run ruff format --check .`: 278 files already formatted |
+| 7 | Types | PASS | `uv run mypy .`: no issues in 274 source files |
+| 8 | Coverage | PASS | 99% total; `is_addressed_to` and `_require_target` lines are not in the missed lists |
+| 9 | OWASP | PASS | Parameterized query; invite check is still before the account lookup on register. Manual review of the diff |
+| 10 | Self-review (GOLDEN-PRINCIPLES) | PASS | Layering kept: query in the repository, error in the service |
+
+**Result:** PASS (0 blocking issues)
+
+### Notes
+- A temporary integration test (removed afterwards) confirmed on PostgreSQL that `is_addressed_to` ignores letter case and rejects another address. The committed tests have no case-only variant; adding one is optional.
+- The new test was not re-run against the old code in this verification.
+
+---
+
+## Verification Report: record replaced email addresses (01.13#7, write side)
+
+**Tier:** Standard
+**Date:** 2026-12-31
+**Branch:** feature/epic-01-last-gaps (worktree `.worktrees/epic-01-last-gaps`, uncommitted)
+**Scope:** `user_email_history` model, migration 0011, users repository, email_change service, 2 test files; gates run on the whole project.
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | PENDING | Expected (pre-commit): 5 modified source/test files, untracked migration and plan file, this report |
+| 2 | File naming | PASS | `tasks/TASK-001/` files are skill-prefixed |
+| 3 | Context Summary present | PASS | Emitted in chat |
+| 4 | Tests | PASS | `uv run pytest -q --cov=src`: 1541 passed, 1 warning, 234 s |
+| 5 | Lint | PASS | `uv run ruff check .`: all checks passed |
+| 6 | Format | FAIL | `uv run ruff format --check .`: `tests/e2e/test_email_change.py` (line 40) would be reformatted |
+| 7 | Types | PASS | `uv run mypy .`: no issues in 275 source files |
+| 8 | Coverage | PASS | 99% total; model and users repository 100%; the new e2e test asserts the recorded row |
+| 9 | OWASP (manual, diff) | PASS | ORM insert, no new input surface; row is added in the confirm unit of work |
+| 10 | Self-review (GOLDEN-PRINCIPLES) | PASS | Query in the repository, call in the service |
+
+**Result:** FAIL (1 blocking issue)
+
+### Blocking Issues
+- Format: run `uv run ruff format tests/e2e/test_email_change.py`, then re-check.
+
+### Notes
+- Erasure does not yet delete `user_email_history` rows, so replaced addresses survive erasure until that later task lands.
+
+---
+
+## Verification Report: pre-commit 01.13#7 erasure, final gate for the branch
+
+**Tier:** Standard
+**Date:** 2026-12-31
+**Branch:** feature/epic-01-last-gaps (worktree `.worktrees/epic-01-last-gaps`): 3 commits over `origin/development` plus the uncommitted erasure change
+**Scope:** `src/repositories/erasure.py`, `src/services/erasure.py`, 2 test files, `specs/`; gates run on the whole project.
+
+| # | Check | Status | Details |
+|---|-------|--------|---------|
+| 1 | Uncommitted changes | PENDING | Expected (pre-commit): 7 modified files, untracked plan file and `tests/unit/test_erasure_redaction.py` |
+| 2 | File naming | PASS | `tasks/TASK-001/` files are skill-prefixed; `specs/` adds only README/MANIFEST as unprefixed |
+| 3 | Context Summary present | PASS | Emitted in chat |
+| 4 | Tests | PASS | `uv run pytest --cov -q`: 1550 passed, 1 warning, 233 s |
+| 5 | Lint | PASS | `uv run ruff check .`: all checks passed |
+| 6 | Format | PASS | `uv run ruff format --check .`: 280 files already formatted (the earlier format failure is fixed) |
+| 7 | Types | PASS | `uv run mypy .`: no issues in 276 source files |
+| 8 | Coverage | PASS | 99% total; `services/erasure.py` 100%, `repositories/erasure.py` 99% (line 223, the unreachable NULL guard) |
+| 9 | OWASP (manual, diff) | PASS | Parameterized queries, `autoescape` on LIKE, `re.escape` on the pattern; blanket app-role grants include UPDATE on the reason tables |
+| 10 | GOLDEN-PRINCIPLES (manual) | PASS | Queries in the repository, orchestration in the service |
+
+**Result:** PASS (0 blocking issues)
+
+### Non-blocking
+- `specs/api-designer-spec.md` line 756 still says an expired or closed impersonation gets 404 on hidden routes. The branch returns `401 IMPERSONATION_EXPIRED` (line 1013, admin availability, is already correct). Fix before the PR (Full tier: specs updated).
+- The limits in the plan (addresses replaced before migration 0011, free text, concurrent email change) and informing the DPO about `user_email_history` belong in the PR description.
+
+### Not run
+- Full-tier CI and PR items, `pip-audit`. `git diff --check` is clean; no TODO/FIXME/HACK in added lines.
